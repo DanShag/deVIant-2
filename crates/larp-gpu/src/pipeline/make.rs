@@ -1103,6 +1103,10 @@ fn first_ready(p: &Arc<Pending>) -> Option<&Option<HostPipeline>> {
 }
 
 fn wait_until_ready(p: &Arc<Pending>, frame: u64) {
+    if async_mesh(p) {
+        // Made by a worker; its draws are dropped until then (`LARP_ASYNC_MESH`).
+        return;
+    }
     if p.culls() {
         wait_for(p, frame);
     } else if p.slow.load(Ordering::Relaxed) {
@@ -1121,6 +1125,25 @@ fn wait_until_ready(p: &Arc<Pending>, frame: u64) {
             wait_lasting(p, frame);
         }
     }
+}
+
+/// `LARP_ASYNC_MESH` (GTX 10 pack, any value but `0`; off by default): a
+/// pipeline with a mesh stage is never waited for on the title's thread: a
+/// worker makes it, and its draws are dropped until it is made. Under the
+/// mesh shader patch an emulated mesh pipeline takes 0.1 to 2.7 s to make on
+/// a GTX 1080; each one the world met first held the frame that long, and the
+/// object now shows a few frames late instead. Compute and lasting pipelines
+/// are always waited for.
+fn async_mesh(p: &Pending) -> bool {
+    static ON: OnceLock<bool> = OnceLock::new();
+    let on = *ON.get_or_init(|| {
+        let on = std::env::var("LARP_ASYNC_MESH").is_ok_and(|v| !matches!(v.trim(), "" | "0"));
+        if on {
+            tracing::info!("pipelines: mesh pipelines are made by the workers, their draws dropped until made (LARP_ASYNC_MESH)");
+        }
+        on
+    });
+    on && !p.lasting() && p.shaders.iter().any(|s| s.stage == "mesh")
 }
 
 /// `LARP_WAIT_PIPELINES=1` forces synchronous waits even on depth-tested world

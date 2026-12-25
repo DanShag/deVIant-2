@@ -471,6 +471,33 @@ const RUNTIME_ONLY: &[&str] = &[
     // Window placement only. Resolution and HDR still count separately.
     "LARP_DISPLAY",
     "LARP_WINDOW_MEMORY",
+    // Pascal line runtime knobs: frame generation, shadows, meshes left out,
+    // corner batching, async mesh, ambient stand-in, exposure and launch toggles
+    // change no title pipeline.
+    "LARP_FRAME_GENERATION",
+    "LARP_FRAME_GENERATOR",
+    "LARP_FG_HUDLESS",
+    "LARP_FG_TURN_RESET",
+    "LARP_SKIP_SHADOW_MESH",
+    "LARP_LEAVE_OUT",
+    "LARP_AMBIENT",
+    "LARP_AMBIENT_ASIDE",
+    "LARP_AMBIENT_LIVE",
+    "LARP_AMBIENT_SPECULAR",
+    "LARP_AMBIENT_SCENE",
+    "LARP_AMBIENT_DIAG",
+    "LARP_EXPOSURE",
+    "LARP_EXPOSURE_SOFT",
+    "LARP_TEXTURE_DETAIL",
+    "LARP_ASYNC_MESH",
+    "LARP_MESH_CORNER",
+    "LARP_PERF_OVERLAY_COMPACT",
+    "LARP_RENDER_SCALE",
+    "LARP_SKIP_INTRO",
+    "LARP_RESERVE_F5",
+    "LARP_RESERVE_F7",
+    "LARP_RESERVE_F8",
+    "LARP_RESERVE_F9",
 ];
 /// Nor do those with these prefixes.
 const RUNTIME_ONLY_PREFIXES: [&str; 3] = ["LARP_PRELOAD_", "LARP_LOG_", "LARP_FRAME_WARP"];
@@ -1710,6 +1737,46 @@ mod tests {
         for name in ["LARP_VIEW_AGE", "LARP_RTAS_COPY_BARRIER"] {
             assert!(RUNTIME_ONLY.contains(&name));
             assert!(!affects_blobs(OsStr::new(name)));
+        }
+    }
+
+    #[test]
+    fn pascal_runtime_switches_preserve_the_warm_manifest() {
+        let base = parts();
+        let bytes = encode(&base.identity(), vec![(name(1), name(2))]);
+        for key in [
+            "LARP_FRAME_GENERATION",
+            "LARP_FRAME_GENERATOR",
+            "LARP_FG_HUDLESS",
+            "LARP_FG_TURN_RESET",
+            "LARP_SKIP_SHADOW_MESH",
+            "LARP_LEAVE_OUT",
+            "LARP_AMBIENT",
+            "LARP_AMBIENT_ASIDE",
+            "LARP_AMBIENT_LIVE",
+            "LARP_AMBIENT_SPECULAR",
+            "LARP_AMBIENT_SCENE",
+            "LARP_AMBIENT_DIAG",
+            "LARP_EXPOSURE",
+            "LARP_EXPOSURE_SOFT",
+            "LARP_TEXTURE_DETAIL",
+            "LARP_ASYNC_MESH",
+            "LARP_MESH_CORNER",
+            "LARP_PERF_OVERLAY_COMPACT",
+            "LARP_RENDER_SCALE",
+            "LARP_SKIP_INTRO",
+            "LARP_RESERVE_F5",
+            "LARP_RESERVE_F7",
+            "LARP_RESERVE_F8",
+            "LARP_RESERVE_F9",
+        ] {
+            assert!(RUNTIME_ONLY.contains(&key), "{key}");
+            assert!(!affects_blobs(OsStr::new(key)), "{key}");
+            assert!(affects_blobs(OsStr::new(&format!("{key}_EXTRA"))), "{key}_EXTRA");
+            let mut changed = base.clone();
+            changed.env.extend(blob_env([(OsString::from(key), OsString::from("1"))].into_iter()));
+            assert_eq!(base.identity(), changed.identity(), "{key}");
+            assert_eq!(decode(&bytes, &changed.identity()).unwrap().get(&name(1)), Some(&name(2)));
         }
     }
 

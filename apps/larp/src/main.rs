@@ -7,6 +7,8 @@ mod agility;
 mod batch_contexts;
 mod census;
 mod copyback;
+#[cfg(windows)]
+mod delayload;
 mod evidence;
 mod first_person_fov;
 mod heap_events;
@@ -309,6 +311,7 @@ fn main() -> Result<()> {
         .as_ref()
         .is_ok_and(|cli| cli.command.starts_title())
         .then(larp_hle::modules::xmem::reserve_low4g_cushion);
+    agility::choose();
     larp_gpu::overlay::set_version(env!("CARGO_PKG_VERSION"));
     larp_core::logging::init();
     struct LogFlushGuard;
@@ -459,6 +462,11 @@ fn main() -> Result<()> {
         } => {
             // Mods load before the title is mapped and started, as LarpCity's do.
             if execute {
+                // Load the mesh shader proxy beside the exe before mods: if a
+                // mod or plugin loads System32's d3d12.dll first, Windows'
+                // loader binds the delay-loaded d3d12.dll imports to that one
+                // and the proxy is skipped (#76, #79).
+                larp_gpu::preload_mesh_proxy();
                 run::remember_window(&exe);
                 mods::start_ultrawide(exe.parent());
                 mods::load_mods();

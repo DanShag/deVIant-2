@@ -852,6 +852,10 @@ pub(crate) struct State {
     /// descriptors since.
     target_views: Vec<crate::descriptor::RtvRecord>,
     depth_view: Option<crate::descriptor::RtvRecord>,
+    /// The depth texture's size when only a depth target is bound (a
+    /// shadow map), `(0, 0)` otherwise: [`State::far_shadow_mesh`] reads
+    /// the cascade from where the viewport sits in it.
+    depth_only_size: (u32, u32),
     viewports: Vec<D3D12_VIEWPORT>,
     scissors: Vec<RECT>,
     blend: Option<[f32; 4]>,
@@ -994,6 +998,10 @@ pub(crate) struct State {
     /// Cached zero-GS `TOPO(19)` expanded indirect argument buffer for the
     /// current `(host_list_id, host_list_indirect_epoch, kind, stride, max, arguments, count)`.
     rect_indirect_cache: Option<RectIndirectCache>,
+    /// The open batch of indirect mesh records drawn as corners
+    /// (`crate::meshemu::Batch`): ended by whatever may write arguments or
+    /// waits for writes ([`State::corner_close`]).
+    corner: Option<crate::meshemu::Batch>,
     clamp_run: Option<crate::indirect::ClampRun>,
     /// `(list.id(), Arc::as_ptr(fed_copy))` once this list has already held
     /// the fed heap copy, avoiding redundant `Shadow::refresh` calls on
@@ -5581,6 +5589,44 @@ fn inc_dispatched() {
     my_counter_shard().dispatched.fetch_add(1, Ordering::Relaxed);
 }
 
+/// Mesh draws to far shadow cascades left out since the last frame line
+/// ([`State::far_shadow_mesh`]).
+static SHADOW_LEFT_OUT: AtomicU64 = AtomicU64::new(0);
+
+/// `LARP_SKIP_SHADOW_MESH`: the sun's shadow cascades whose mesh draws are
+/// kept (the nearest ones), `None` for all of them (unset, `0`, `off`).
+/// `far` (or `1`, `on`) keeps two, `keep=N` keeps N, `all` none. Read once.
+fn far_shadow_keep() -> Option<u32> {
+    static KEEP: std::sync::OnceLock<Option<u32>> = std::sync::OnceLock::new();
+    *KEEP.get_or_init(|| {
+        let raw = std::env::var("LARP_SKIP_SHADOW_MESH").ok()?;
+        let v = raw.trim().to_ascii_lowercase();
+        let keep = match v.as_str() {
+            "" | "0" | "off" | "false" | "none" => None,
+            "1" | "on" | "true" | "far" | "near" | "smart" => Some(2),
+            "all" => Some(0),
+            _ => v.strip_prefix("keep=").or_else(|| v.strip_prefix("near=")).and_then(|n| n.parse().ok()),
+        };
+        match keep {
+            Some(keep) => tracing::info!(keep, "shadows: the sun's far cascades left out for mesh draws (LARP_SKIP_SHADOW_MESH)"),
+            None if !matches!(v.as_str(), "" | "0" | "off" | "false" | "none") => {
+                tracing::warn!(value = raw, "LARP_SKIP_SHADOW_MESH: not a value (off, far, all, keep=N), ignored");
+            }
+            None => {}
+        }
+        keep
+    })
+}
+
+/// The frame line's part for [`SHADOW_LEFT_OUT`], if any are left out.
+#[allow(dead_code)] // wired into host.rs report in step 6
+pub(crate) fn shadow_line(frames: f64) {
+    let left_out = SHADOW_LEFT_OUT.swap(0, Ordering::Relaxed);
+    if left_out != 0 && frames > 0.0 {
+        tracing::info!("shadows: {:.0} mesh draws a frame left out in far cascades", left_out as f64 / frames);
+    }
+}
+
 /// Draws run on the host so far.
 pub(crate) fn drawn() -> u64 {
     DRAW_COUNTERS.iter().map(|s| s.drawn.load(Ordering::Relaxed)).sum()
@@ -7133,6 +7179,7 @@ impl State {
             targets_set,
             target_views,
             depth_view,
+            depth_only_size,
             viewports,
             scissors,
             blend,
@@ -7188,6 +7235,7 @@ impl State {
             input_copies,
             carried_inputs,
             rect_indirect_cache,
+            corner,
             clamp_run,
             fed_held,
             kept_list,
@@ -7250,6 +7298,7 @@ impl State {
         *targets_set = false;
         target_views.reuse();
         *depth_view = None;
+        *depth_only_size = (0, 0);
         viewports.reuse();
         scissors.reuse();
         *blend = None;
@@ -7310,6 +7359,7 @@ impl State {
         input_copies.clear();
         carried_inputs.clear();
         *rect_indirect_cache = None;
+        *corner = None;
         *clamp_run = None;
         *fed_held = (0, 0);
         *kept_list = 0;
@@ -7411,6 +7461,7 @@ impl State {
             targets_set,
             target_views,
             depth_view,
+            depth_only_size,
             viewports,
             scissors,
             blend,
@@ -7468,6 +7519,7 @@ impl State {
             input_copies,
             carried_inputs,
             rect_indirect_cache: _,
+            corner,
             clamp_run,
             fed_held: _,
             kept_list: _,
@@ -7544,6 +7596,7 @@ impl State {
         *targets_set = false;
         target_views.reuse();
         *depth_view = None;
+        *depth_only_size = (0, 0);
         viewports.reuse();
         scissors.reuse();
         *blend = None;
@@ -7562,8 +7615,104 @@ impl State {
         views.reuse();
         // The tables the title bound: a new list has none bound.
         table_slots.iter_mut().flatten().for_each(SlotTable::forget);
-        // Only adjacent indirect executions of one recording share a clamp.
+        // Only adjacent indirect executions of one recording share a clamp or corner batch.
+        *depth_only_size = (0, 0);
+        *corner = None;
         *clamp_run = None;
+    }
+
+    /// The title's list may write buffers from here on, or waits for
+    /// earlier writes (a copy, a barrier, a pipeline sync, a dispatch, a
+    /// draw that stores): the open batch of corner records ends, and the
+    /// next indirect mesh draw opens one whose pass reads its records after
+    /// all of that.
+    pub(crate) fn corner_close(&mut self) {
+        self.corner = None;
+    }
+
+    /// As [`State::corner_close`] if the bound pipeline's shaders can store
+    /// to buffers (asked only while a batch is open).
+    fn corner_close_if_stores(&mut self) {
+        if self.corner.is_some()
+            && crate::pipeline::host_pipeline(self.pipeline as This).is_none_or(|p| p.indirect.writes_buffers)
+        {
+            self.corner = None;
+        }
+    }
+
+    /// Where the draw record of the mesh record at `offset` of the host
+    /// copy `args`, drawn as `vertices` vertices a group, is once converted
+    /// (`crate::meshemu::Batch`): the buffer, the offset, and whether the
+    /// pass of a new batch was recorded for it (it bound its own compute
+    /// pipeline). `None` if it cannot be converted.
+    fn corner_place(
+        &mut self,
+        list: &HostList,
+        args: &std::sync::Arc<crate::shadow::Shadow>,
+        offset: u64,
+        vertices: u32,
+    ) -> Option<(ID3D12Resource, u64, bool)> {
+        // Another host list (a part after a cut, or this one after its
+        // reset): the batch's table and places are the other one's.
+        const CORNER_USE: usize = usize::MAX - 0x79;
+        if list.first_use(CORNER_USE) {
+            self.corner = None;
+        }
+        if let Some(b) = &mut self.corner
+            && let Some(at) = b.place(args.id(), offset, vertices)
+        {
+            return Some((b.scratch.clone(), at, false));
+        }
+        self.corner = None;
+        let mut b = crate::meshemu::Batch::open(list, args)?;
+        self.host_pipeline = 0;
+        self.host_roots[1] = 0;
+        let at = b.place(args.id(), offset, vertices);
+        let scratch = b.scratch.clone();
+        self.corner = Some(b);
+        Some((scratch, at?, true))
+    }
+
+    /// Executes an indirect mesh record whose pipeline the mesh shader patch
+    /// draws as corners (`crate::meshemu`), converting it on the card with the
+    /// others of its batch into a draw record and issuing `ExecuteIndirect`
+    /// with the cached draw signature. Returns `Some(ok)` if handled.
+    #[allow(clippy::too_many_arguments)]
+    fn corner_execute(
+        &mut self,
+        list: &HostList,
+        p: &HostPipeline,
+        args: &Arc<crate::shadow::Shadow>,
+        arguments: u64,
+        len: u64,
+        offset: u64,
+        vertices: u32,
+        #[cfg(feature = "diagnostics")] why: impl FnOnce(&str),
+    ) -> Option<bool> {
+        const DRAW: u32 = 0;
+        let draw = host_signature_cloned(DRAW, crate::meshemu::SLOT)?;
+        args.refresh(list, arguments, len, Ask::sized(Who::Indirect, len));
+        let (scratch, at, _opened) = self.corner_place(list, args, offset, vertices)?;
+        if !self.prepare_with(
+            list,
+            p,
+            false,
+            #[cfg(feature = "diagnostics")]
+            PrepPath::Indirect,
+        ) {
+            #[cfg(feature = "diagnostics")]
+            why("prepare failed");
+            return Some(false);
+        }
+        list.note_gpu_work();
+        #[cfg(not(feature = "diagnostics"))]
+        list.note_program(|| self.program_text("indirect corner"));
+        // SAFETY: an open list with everything set; the scratch
+        // buffer is the list's, the signature cached.
+        unsafe { list.list.ExecuteIndirect(&draw, 1, &scratch, at, None, 0) };
+        crate::meshemu::DRAWN.fetch_add(1, Ordering::Relaxed);
+        inc_drawn();
+        Some(true)
     }
 
     /// Flushes buffered COM holds into `list`'s deferred holds under one lock
@@ -8085,12 +8234,18 @@ impl State {
         self.depth = 0;
         self.depth_state = DEPTH_WRITE;
         let mut gb_depth_fmt = 0u32;
+        self.depth_only_size = (0, 0);
         let dsv = self.depth_view.and_then(|record| {
             let texture = crate::resource::host_resource(record.resource)?;
             self.depth = record.resource as usize;
             let dd = record.depth_desc();
             gb_depth_fmt = dd.as_ref().map_or(0, |d| d.Format.0 as u32);
             self.depth_state = depth_state(texture, dd.as_ref());
+            if self.targets.is_empty() && far_shadow_keep().is_some() {
+                // SAFETY: a live host texture.
+                let desc = unsafe { texture.GetDesc() };
+                self.depth_only_size = (desc.Width as u32, desc.Height);
+            }
             #[cfg(feature = "diagnostics")]
             crate::capture::note_target(record.resource);
             Some(host.dsv(texture, dd.as_ref()))
@@ -10386,6 +10541,7 @@ impl State {
     /// (`DispatchX` with the hardware's `USE_THREAD_DIMENSIONS`), else
     /// thread groups.
     pub(crate) fn dispatch(&mut self, list: &HostList, x: u32, y: u32, z: u32, threads: bool, rr_frame: u64) {
+        self.corner = None;
         if crate::pipeline::is_skipped(self.pipeline as This) {
             DROPPED.fetch_add(1, Ordering::Relaxed);
             #[cfg(feature = "diagnostics")]
@@ -11355,12 +11511,38 @@ impl State {
         out
     }
 
+    /// Whether this mesh draw goes to a far cascade of the sun's shadow
+    /// atlas that `LARP_SKIP_SHADOW_MESH` leaves out (counted for the frame
+    /// line).
+    fn far_shadow_mesh(&self) -> bool {
+        let Some(keep) = far_shadow_keep() else {
+            return false;
+        };
+        let (w, h) = self.depth_only_size;
+        let Some(vp) = self.viewports.first() else {
+            return false;
+        };
+        if w == 0 || !(vp.Width >= 1.0 && vp.Width == vp.Height) || (w as f32) < vp.Width * 1.5 && (h as f32) < vp.Height * 1.5 {
+            return false;
+        }
+        let cols = ((w as f32 / vp.Width).round() as u32).max(1);
+        let cell = ((vp.TopLeftY / vp.Height).round().max(0.0) as u32)
+            .saturating_mul(cols)
+            .saturating_add((vp.TopLeftX / vp.Width).round().max(0.0) as u32);
+        if cell < keep {
+            return false;
+        }
+        SHADOW_LEFT_OUT.fetch_add(1, Ordering::Relaxed);
+        true
+    }
+
     /// Runs a mesh dispatch of `x` groups on the host (the title's mesh
     /// programs are one-dimensional).
     pub(crate) fn dispatch_mesh(&mut self, list: &HostList, x: u32) {
         if self.masked_out() {
             return;
         }
+        self.corner_close_if_stores();
         // More than 65,535 groups in a dimension is undefined on the host
         // (D3D12's limit); cut to that, said once.
         let x = if x > 65_535 {
@@ -11370,6 +11552,9 @@ impl State {
         } else {
             x
         };
+        if self.far_shadow_mesh() {
+            return;
+        }
         #[cfg(feature = "diagnostics")]
         self.trace("mesh", x, 0);
         let ran = self.prepare_for(list, true).is_some();
@@ -15499,6 +15684,7 @@ impl State {
         if self.masked_out() {
             return;
         }
+        self.corner_close_if_stores();
         #[cfg(feature = "diagnostics")]
         self.trace("draw", vertices, first);
         let prepared = self.prepare_for(list, false);
@@ -15684,6 +15870,7 @@ impl State {
         if self.masked_out() {
             return;
         }
+        self.corner_close_if_stores();
         #[cfg(feature = "diagnostics")]
         self.trace("indexed", indices, first);
         let draw = resolve_indexed(self.topology, || {
@@ -16010,6 +16197,9 @@ impl State {
             why(what);
         };
         let (arguments, len, count) = (records.address, records.bytes, records.counter);
+        if kind == MESH && self.far_shadow_mesh() {
+            return true;
+        }
         // Keep the refresh, bounds checks, capture and dispatch on the same record.
         let water = if kind == DISPATCH && max == 1 && count.is_none() {
             self.water_arguments(p, &records, args.span())
@@ -16021,6 +16211,35 @@ impl State {
         if !crate::indirect::aligned_offsets(offset, counter.as_ref().map(|(s, at)| s.offset(*at))) {
             setup_failed("unaligned host argument or count offset");
             return false;
+        }
+        // What may write arguments ends the open batch of corner records.
+        if kind == DISPATCH {
+            self.corner = None;
+        } else {
+            self.corner_close_if_stores();
+        }
+        // A mesh record whose pipeline the mesh shader patch draws as corners
+        // (`crate::meshemu`): converted on the card with the others of its
+        // batch into a draw record, and executed with a draw signature while
+        // the mesh pipeline is bound, where the patch puts its corner
+        // pipeline: one step on the card, not three (ported from AMRIATO).
+        if kind == MESH && max == 1 && count.is_none() {
+            let vertices = crate::meshemu::corner(&p.pso);
+            if vertices != 0
+                && let Some(ran) = self.corner_execute(
+                    list,
+                    p,
+                    args,
+                    arguments,
+                    len,
+                    offset,
+                    vertices,
+                    #[cfg(feature = "diagnostics")]
+                    why,
+                )
+            {
+                return ran;
+            }
         }
         // A dispatch by a program that takes the number of its first group,
         // which may have more groups than the host runs in one dimension:

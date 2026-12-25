@@ -36,6 +36,8 @@ fn main() {
     if std::env::var("CARGO_CFG_TARGET_ENV").as_deref() == Ok("msvc") {
         println!("cargo:rustc-link-arg-bins=/EXPORT:D3D12SDKVersion,DATA");
         println!("cargo:rustc-link-arg-bins=/EXPORT:D3D12SDKPath,DATA");
+        println!("cargo:rustc-link-arg-bins=/DELAYLOAD:d3d12.dll");
+        println!("cargo:rustc-link-arg-bins=delayimp.lib");
     }
     replacements();
     build_id();
@@ -102,12 +104,35 @@ fn dxc() -> PathBuf {
     "dxc".into()
 }
 
+/// Whether `source` has a miss form (`<16 hex>.<stage>.miss.dxil`, compiled
+/// with `-D LARP_RT_MISS`, which the layer takes under `LARP_RT_MISS=1`): the
+/// text names `LARP_RT_MISS`, itself or in an include of the same folder.
+fn has_miss_form(source: &Path) -> bool {
+    let Ok(text) = std::fs::read_to_string(source) else {
+        return false;
+    };
+    if text.contains("LARP_RT_MISS") {
+        return true;
+    }
+    let dir = source.parent().unwrap_or(Path::new("."));
+    text.lines()
+        .filter_map(|l| l.trim().strip_prefix("#include"))
+        .filter_map(|rest| rest.trim().strip_prefix('"').and_then(|r| r.split('"').next()))
+        .any(|inc| std::fs::read_to_string(dir.join(inc)).is_ok_and(|t| t.contains("LARP_RT_MISS")))
+}
+
 /// One file compiled; written beside the output and renamed, so a reader
-/// never sees half a file, and on failure the old output stays.
-fn compile(dxc: &Path, from: &Path, to: &Path, profile: &str, opt: &str) -> Result<(), String> {
+/// never sees half a file, and on failure the old output stays. `opt` is the
+/// optimisation argument (`-O3`, or `-Od` for the shader a driver cannot
+/// compile optimised); `miss` compiles the miss form (`-D LARP_RT_MISS=1`).
+fn compile(dxc: &Path, from: &Path, to: &Path, profile: &str, opt: &str, miss: bool) -> Result<(), String> {
     let part = to.with_extension("dxil.part");
-    let run = Command::new(dxc)
-        .args(["-nologo", "-T", profile, "-E", "main", "-HV", "2021", opt, "-Qstrip_reflect"])
+    let mut cmd = Command::new(dxc);
+    cmd.args(["-nologo", "-T", profile, "-E", "main", "-HV", "2021", opt, "-Qstrip_reflect"]);
+    if miss {
+        cmd.args(["-D", "LARP_RT_MISS=1"]);
+    }
+    let run = cmd
         .arg(from)
         .arg("-Fo")
         .arg(&part)
@@ -153,7 +178,7 @@ fn stage_replacements(out: &Path, built: &[PathBuf]) {
 // The output directory is locked across builds. Within a build every job
 // owns a distinct destination (and staging file). Limit parallel DXC memory
 // use even on large machines, and keep cargo -j1 serial.
-fn compile_pending(jobs: Vec<(&Path, PathBuf, &str, &str)>, failed: &mut Vec<String>) {
+fn compile_pending(jobs: Vec<(&Path, PathBuf, &str, &str, bool)>, failed: &mut Vec<String>) {
     if jobs.is_empty() {
         return;
     }
@@ -167,7 +192,7 @@ fn compile_pending(jobs: Vec<(&Path, PathBuf, &str, &str)>, failed: &mut Vec<Str
     let queue = std::sync::Mutex::new(jobs.into_iter());
     let worker = || {
         std::iter::from_fn(|| queue.lock().unwrap().next())
-            .filter_map(|(from, to, profile, opt)| compile(&compiler, from, &to, profile, opt).err())
+            .filter_map(|(from, to, profile, opt, miss)| compile(&compiler, from, &to, profile, opt, miss).err())
             .collect::<Vec<_>>()
     };
     std::thread::scope(|scope| {
@@ -233,7 +258,7 @@ fn replacements() {
         }
         let fresh = |to: &Path| modified(to).is_some_and(|made| Some(made) >= from && Some(made) >= include);
         if !fresh(&to) {
-            jobs.push((path.as_path(), to, profile, "-O3"));
+            jobs.push((path.as_path(), to.clone(), profile, "-O3", false));
         }
         if name == "191ecaed66eea3b1.compute" {
             let dir = out.join("nvidia-od");
@@ -241,7 +266,14 @@ fn replacements() {
             println!("cargo:rerun-if-changed={}", dir.display());
             let od = dir.join(format!("{name}.dxil"));
             if !fresh(&od) {
-                jobs.push((path.as_path(), od, profile, "-Od"));
+                jobs.push((path.as_path(), od, profile, "-Od", false));
+            }
+        }
+        if has_miss_form(path) {
+            let miss_to = out.join(format!("{name}.miss.dxil"));
+            built.push(miss_to.clone());
+            if !fresh(&miss_to) {
+                jobs.push((path.as_path(), miss_to, profile, "-O3", true));
             }
         }
     }

@@ -2519,24 +2519,58 @@ fn parse_skip_hashes(value: &str) -> Vec<String> {
         .collect()
 }
 
+/// Shader hashes skipped while the title runs (`skip=` in `LARP_AMBIENT_LIVE`,
+/// for measuring what a program costs): draws and dispatches of pipelines with
+/// one of them are dropped, as with `LARP_SKIP_PIPELINES`.
+static LIVE_SKIPS: std::sync::RwLock<Vec<String>> = std::sync::RwLock::new(Vec::new());
+static LIVE_SKIPS_ON: std::sync::atomic::AtomicBool = std::sync::atomic::AtomicBool::new(false);
+
+/// Sets the live skips from `skip=`'s value (an empty one clears them).
+#[allow(dead_code)] // wired by ambient.rs in step 5
+pub(crate) fn set_live_skips(value: &str) {
+    let hashes = parse_skip_hashes(value);
+    let n = hashes.len();
+    *LIVE_SKIPS.write().unwrap_or_else(|e| e.into_inner()) = hashes;
+    LIVE_SKIPS_ON.store(n > 0, Ordering::Relaxed);
+    tracing::info!(n, "pipelines skipped live (skip= in LARP_AMBIENT_LIVE): updated");
+}
+
 #[inline(always)]
 fn skipped_shader(shaders: &[Arc<Shader>]) -> Option<&str> {
     static HAS_SKIPPED_SHADERS: AtomicU8 = AtomicU8::new(0);
     static HASHES: OnceLock<Vec<String>> = OnceLock::new();
-    // This byte only answers "empty". The cell still synchronizes all
-    // accesses to the actual hashes, including racing first lookups.
-    if HAS_SKIPPED_SHADERS.load(Ordering::Relaxed) == 1 {
-        return None;
-    }
-    let hashes = HASHES.get_or_init(|| {
-        let value = std::env::var("LARP_SKIP_PIPELINES").unwrap_or_default();
-        let hashes = parse_skip_hashes(&value);
-        if hot_flags_cache() {
-            HAS_SKIPPED_SHADERS.store(if hashes.is_empty() { 1 } else { 2 }, Ordering::Relaxed);
+    // This byte only answers "empty" for the static env list; Pascal hang
+    // skips and live `skip=` overrides are still checked below.
+    if HAS_SKIPPED_SHADERS.load(Ordering::Relaxed) != 1 {
+        let hashes = HASHES.get_or_init(|| {
+            let value = std::env::var("LARP_SKIP_PIPELINES").unwrap_or_default();
+            let mut hashes = parse_skip_hashes(&value);
+            // Pack GTX10 port: vodka has no leave-out of its own, so the pack's
+            // `LARP_LEAVE_OUT` list drops their draws the same way.
+            let leave_out = std::env::var("LARP_LEAVE_OUT").unwrap_or_default();
+            hashes.extend(parse_skip_hashes(&leave_out.replace("0x", "")));
+            if !leave_out.is_empty() {
+                tracing::info!(n = hashes.len(), "pipelines skipped: LARP_SKIP_PIPELINES and LARP_LEAVE_OUT");
+            }
+            if hot_flags_cache() {
+                HAS_SKIPPED_SHADERS.store(if hashes.is_empty() { 1 } else { 2 }, Ordering::Relaxed);
+            }
+            hashes
+        });
+        if let Some(hit) = find_skipped(shaders, hashes) {
+            return Some(hit);
         }
-        hashes
-    });
-    find_skipped(shaders, hashes)
+    }
+    // Pack GTX10: compute programs that hang a GTX 10 card under the mesh
+    // shader patch (TEX LAYOUT, DEVICE_HUNG); `LARP_PASCAL_HANGS=1` keeps them.
+    if let Some(shader) = shaders.iter().find(|shader| crate::meshemu::pascal_left_out(&shader.hash)) {
+        return Some(shader.hash.as_str());
+    }
+    if LIVE_SKIPS_ON.load(Ordering::Relaxed) {
+        let live = LIVE_SKIPS.read().unwrap_or_else(|e| e.into_inner());
+        return shaders.iter().find(|shader| live.contains(&shader.hash)).map(|shader| shader.hash.as_str());
+    }
+    None
 }
 
 fn find_skipped<'a>(shaders: &'a [Arc<Shader>], hashes: &[String]) -> Option<&'a str> {
