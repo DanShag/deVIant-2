@@ -250,6 +250,13 @@ pub(crate) fn set_live(spec: &str) {
     tracing::info!(?parsed, "ambient stand-in: updated live from F1 menu");
 }
 
+/// Whether the indirect-light stand-in is active for the diffuse resolve
+/// (used by `rt::lighting` to silence the false "Ray tracing has not started"
+/// advisor warning on non-RT GPUs where the stand-in covers indirect lighting).
+pub(crate) fn stand_in_active() -> bool {
+    on(Role::Resolve)
+}
+
 /// Whether the stand-in runs after the title's program of `role`: set, and
 /// the title's rays find nothing; or, with them, the band asked for, the
 /// estimate on and the program one of the diffuse light's ([`runs`]). With
@@ -260,6 +267,11 @@ pub(crate) fn on(role: Role) -> bool {
     let set = set();
     if set == Set::Off && specular().is_none() {
         return false;
+    }
+    match role {
+        Role::Air if air() <= 0.0 => return false,
+        Role::Miss if specular().is_none() => return false,
+        _ => {}
     }
     let builder = builder_runs();
     runs(role, true, matches!(set, Set::Estimate(_)), builder, builder && band_now().is_some())

@@ -196,6 +196,7 @@ pub(crate) struct HostPolicy {
     /// own priority. LARP_RESIDENCY_ALIAS_POOL overrides both paths.
     pub committed_target_priority: bool,
     pub drop_unbuilt_rt: bool,
+    drop_unbuilt_rt_override: Option<bool>,
     pub keep_blas_compaction: bool,
     pub full_tlas_builds: bool,
     pub compact_prebuilt_rt: bool,
@@ -288,6 +289,7 @@ impl HostPolicy {
                 None => !nvidia_wine,
             },
             drop_unbuilt_rt: drop_unbuilt_for(amd, setting("LARP_DROP_UNBUILT_RT").as_deref()),
+            drop_unbuilt_rt_override: drop_unbuilt_override(setting("LARP_DROP_UNBUILT_RT").as_deref()),
             keep_blas_compaction: amd,
             full_tlas_builds: match setting("LARP_RT_FULL_TLAS").as_deref().map(str::trim) {
                 Some("0") => false,
@@ -519,11 +521,27 @@ pub(crate) fn blackwell_gpu() -> bool {
     policy().family == GpuFamily::NvidiaBlackwell
 }
 
+static RT_SUPPORTED: std::sync::atomic::AtomicBool = std::sync::atomic::AtomicBool::new(true);
+
+/// Whether the selected host device supports hardware ray-tracing tier 1.1.
+pub(crate) fn rt_supported() -> bool {
+    RT_SUPPORTED.load(std::sync::atomic::Ordering::Acquire)
+}
+
 /// Tells the shader translator whether this device supports hardware
 /// ray-tracing tier 1.1: below 1.1 (GTX 10 / Pascal, Polaris, Vega, RDNA 1),
 /// substituted RT sites lower to synthetic misses instead of being dropped.
 pub(crate) fn set_rt_supported(supported: bool) {
+    RT_SUPPORTED.store(supported, std::sync::atomic::Ordering::Release);
     emit::sites::set_host_no_rt(!supported);
+}
+
+/// Whether dispatches over unbuilt console RT structures are dropped:
+/// respects an explicit `LARP_DROP_UNBUILT_RT` override, otherwise enabled
+/// on AMD and on any non-RT GPU (below tier 1.1, where nothing ever builds
+/// RT structures and walking unbuilt memory wastes GPU cycles or hangs).
+pub(crate) fn drop_unbuilt_rt() -> bool {
+    drop_unbuilt_effective(policy().drop_unbuilt_rt, rt_supported(), policy().drop_unbuilt_rt_override)
 }
 
 /// Before any worker, heap probe or cache key (vodka-rdna 830c64b, 48f5910).
@@ -632,12 +650,20 @@ fn compiler_guard(amd: bool, wine: bool, value: Option<&str>) -> bool {
     amd && !wine && !value.is_some_and(|v| ["0", "off", "false"].iter().any(|s| v.trim().eq_ignore_ascii_case(s)))
 }
 
-fn drop_unbuilt_for(amd: bool, asked: Option<&str>) -> bool {
+fn drop_unbuilt_override(asked: Option<&str>) -> Option<bool> {
     match asked.map(str::trim).map(str::to_ascii_lowercase).as_deref() {
-        Some("1" | "on" | "true") => true,
-        Some("0" | "off" | "false") => false,
-        _ => amd,
+        Some("1" | "on" | "true") => Some(true),
+        Some("0" | "off" | "false") => Some(false),
+        _ => None,
     }
+}
+
+fn drop_unbuilt_for(amd: bool, asked: Option<&str>) -> bool {
+    drop_unbuilt_override(asked).unwrap_or(amd)
+}
+
+fn drop_unbuilt_effective(policy_default: bool, rt_supported: bool, override_val: Option<bool>) -> bool {
+    override_val.unwrap_or(policy_default || !rt_supported)
 }
 
 fn glass_override(value: Result<String, std::env::VarError>) -> (Option<bool>, &'static str) {
@@ -718,6 +744,14 @@ mod tests {
         assert!(!drop_unbuilt_for(true, Some(" OFF ")));
         assert!(drop_unbuilt_for(false, Some("1")));
         assert!(!drop_unbuilt_for(false, Some("invalid")));
+        assert_eq!(drop_unbuilt_override(None), None);
+        assert_eq!(drop_unbuilt_override(Some("0")), Some(false));
+        assert_eq!(drop_unbuilt_override(Some("1")), Some(true));
+        // Non-RT GPUs (e.g. Pascal) enable the guard unless explicitly turned off.
+        assert!(drop_unbuilt_effective(false, false, None));
+        assert!(!drop_unbuilt_effective(false, true, None));
+        assert!(!drop_unbuilt_effective(false, false, Some(false)));
+        assert!(drop_unbuilt_effective(false, true, Some(true)));
     }
 
     #[test]

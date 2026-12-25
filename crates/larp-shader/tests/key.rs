@@ -626,6 +626,7 @@ const GLOBALS: &[(&str, &str, &str, Class)] = &[
     ),
     ("emit/by_hash.rs", "tls", "CURRENT", ThreadScope),
     ("emit/by_hash.rs", "tls", "HASH", ThreadScope),
+    ("emit/by_hash.rs", "tls", "PHONE_EMISSIVE_ON", ThreadScope),
     (
         "emit/by_hash.rs",
         "env_profiles",
@@ -754,6 +755,7 @@ const GLOBALS: &[(&str, &str, &str, Class)] = &[
         EnvCache("LARP_PROMOTE_CBVS"),
     ),
     ("emit/lower.rs", "valu_op", "LOCAL", EnvCache("LARP_LOCAL_LANE_READS")),
+    ("emit/lower.rs", "nan_scrub", "ON", EnvCache("LARP_NAN_SCRUB")),
     (
         "emit/meshexact.rs",
         "mesh_exact_setting",
@@ -788,6 +790,9 @@ const GLOBALS: &[(&str, &str, &str, Class)] = &[
     ),
     ("emit/shader.rs", "module", "VIEW_LIMIT", Setting("view_heap")),
     ("emit/shader.rs", "module", "TITLE_LIMIT", Setting("view_title")),
+    ("emit/sites.rs", "module", "HOST_NO_RT", Setting("rt_missed")),
+    ("emit/sites.rs", "missed", "ON", EnvCache("LARP_RT_MISS")),
+    ("emit/sites.rs", "soft_rt", "SOFT", EnvCache("LARP_SOFT_RT")),
     (
         "emit/shader.rs",
         "early_depth_recover",
@@ -834,7 +839,7 @@ fn classified(path: &str, name: &str) -> bool {
         || LATER_SWITCHES.contains(&name)
         || matches!(
             (path, name),
-            ("emit/host.rs", "LARP_D3D12_DEBUG" | "LARP_WARP")
+            ("emit/host.rs", "LARP_ADAPTER" | "LARP_D3D12_DEBUG" | "LARP_WARP")
                 | ("emit/validator.rs" | "emit/buffer_tests.rs", "LARP_DXIL")
         )
         || (path == "emit/key.rs" && EMULATION.contains(&name))
@@ -906,6 +911,7 @@ fn globals_are_registered() {
         "set_host_rdna2",
         "set_host_max_wave",
         "set_host_rx_9000",
+        "set_host_no_rt",
         "set_view_heap_limit",
         "set_view_title_limit",
         "set_translator_facts",

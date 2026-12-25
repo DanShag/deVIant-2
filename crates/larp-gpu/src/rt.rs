@@ -218,6 +218,9 @@ pub(crate) enum Lighting {
 }
 
 pub(crate) fn lighting() -> Lighting {
+    if !crate::vendor::rt_supported() && crate::ambient::stand_in_active() {
+        return Lighting::Healthy;
+    }
     lighting_status(
         off(),
         matches!(READY.get(), Some(None)),
@@ -2924,7 +2927,7 @@ fn in_structure_memory(at: u64) -> bool {
 /// for its first build (vodka-rdna 48c2cb4, SousaTrashBin 747eec1).
 /// Other adapters retain the existing empty-TLAS fallback by default.
 fn drop_unbuilt() -> bool {
-    crate::vendor::policy().drop_unbuilt_rt
+    crate::vendor::drop_unbuilt_rt()
 }
 
 /// A dispatch of the program `hash` dropped by [`drop_unbuilt`]'s rule: said once per program.

@@ -1434,6 +1434,7 @@ impl LeanStages {
         matches!((self, i), (Self::All, _) | (Self::Vertex, 0) | (Self::Pixel, 1))
     }
 
+    #[cfg(test)]
     fn retry(
         self,
         cost: u32,
@@ -1442,7 +1443,19 @@ impl LeanStages {
         promoted: &[bool],
         available: impl Fn(usize) -> bool,
     ) -> Option<Self> {
-        if !guarded || cost <= larp_shader::emit::ROOT_SIGNATURE_DWORDS || !promoted.contains(&true) {
+        self.retry_under(cost, larp_shader::emit::ROOT_SIGNATURE_DWORDS, guarded, pair, promoted, available)
+    }
+
+    fn retry_under(
+        self,
+        cost: u32,
+        cap: u32,
+        guarded: bool,
+        pair: bool,
+        promoted: &[bool],
+        available: impl Fn(usize) -> bool,
+    ) -> Option<Self> {
+        if !guarded || cost <= cap || !promoted.contains(&true) {
             return None;
         }
         // Mesh signatures link together. Compute and single-stage pipelines
@@ -1823,7 +1836,8 @@ impl HostPipeline {
                 promoted_uav_bundle: None,
                 root_srvs: Vec::new(),
                 root_uavs: Vec::new(),
-                walks_listed: !t.root_srvs.iter().any(|&s| larp_shader::emit::sites::is_rtas_slot(s))
+                walks_listed: !larp_shader::emit::sites::missed()
+                    && !t.root_srvs.iter().any(|&s| larp_shader::emit::sites::is_rtas_slot(s))
                     && u64::from_str_radix(&shader.hash, 16).is_ok_and(larp_shader::emit::sites::listed),
                 heap_structures: !stage_fallback
                     && !stage_lean
@@ -2209,20 +2223,25 @@ impl HostPipeline {
             compute.is_none() && mesh.is_none() && !zero_gs_rect && g.is_some_and(|g| !g.inputs.is_empty());
         let flags = root_flags(compute.is_some(), mesh.is_some(), has_pixel, has_inputs, host.mesh_shaders());
         let root_dwords = root_param_dwords(&params);
+        let root_cap = if mesh.is_some() && crate::meshemu::patch() {
+            larp_shader::emit::MESHEMU_ROOT_DWORDS
+        } else {
+            larp_shader::emit::ROOT_SIGNATURE_DWORDS
+        };
         let can_reduce = bound.iter().any(|stage| !stage.lean && stage.translated().host.has_promotions());
-        if root_dwords > larp_shader::emit::ROOT_SIGNATURE_DWORDS {
+        if root_dwords > root_cap {
             if lean != LeanStages::All && larp_shader::emit::root_budget_guard() {
                 let pair = mesh.is_none() && compute.is_none() && find("pixel").is_some();
                 let promoted: Vec<_> = stages.iter().map(|&(s, _, masked)| {
                     translation(s, masked, fallback, false).is_some_and(|t| t.host.has_promotions())
                 }).collect();
-                if let Some(next) = lean.retry(root_dwords, true, pair, &promoted, |i| {
+                if let Some(next) = lean.retry_under(root_dwords, root_cap, true, pair, &promoted, |i| {
                     let (s, _, masked) = stages[i];
                     s.dxil_bytes_for(masked, fallback, true).is_some()
                 }) {
                     static SAID: std::sync::Once = std::sync::Once::new();
                     SAID.call_once(|| {
-                        tracing::warn!(?shaders, root_dwords, ?next, "host root signature: retrying over-budget layout");
+                        tracing::warn!(?shaders, root_dwords, root_cap, ?next, "host root signature: retrying over-budget layout");
                     });
                     return Self::build(shaders, g, quad, fallback, next);
                 }
@@ -2230,7 +2249,9 @@ impl HostPipeline {
                     return Self::build(shaders, g, quad, true, LeanStages::None);
                 }
             }
-            return refuse("root signature still exceeds 64 DWORDs", shaders);
+            if root_dwords > larp_shader::emit::ROOT_SIGNATURE_DWORDS {
+                return refuse("root signature still exceeds 64 DWORDs", shaders);
+            }
         }
         let (root, root_blob) = match root_signature(&host.device, &params, &samplers, flags) {
             Ok(root) => root,
@@ -3403,6 +3424,18 @@ pub(super) mod tests {
         // Within budget, or nothing promoted: built as is.
         assert_eq!(root_budget_chain(&[true, true], false, |_| max), [none]);
         assert_eq!(root_budget_chain(&[false, false], false, |_| max + 9), [none]);
+    }
+
+    #[test]
+    fn meshemu_root_cap_retries_promoted_mesh_pipelines_over_54_dwords() {
+        let cap = larp_shader::emit::MESHEMU_ROOT_DWORDS;
+        assert_eq!(cap, 54);
+        assert_eq!(LeanStages::None.retry_under(cap, cap, true, false, &[true, true], |_| true), None);
+        assert_eq!(
+            LeanStages::None.retry_under(cap + 2, cap, true, false, &[true, true], |_| true),
+            Some(LeanStages::All)
+        );
+        assert_eq!(LeanStages::All.retry_under(cap + 2, cap, true, false, &[true, true], |_| true), None);
     }
 
     #[test]

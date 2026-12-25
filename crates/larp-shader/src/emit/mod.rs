@@ -528,6 +528,12 @@ pub const EVERY_ENTRY: u32 = u32::MAX;
 /// The most DWORDs a D3D12 root signature holds.
 pub const ROOT_SIGNATURE_DWORDS: u32 = 64;
 
+/// Maximum combined root-signature DWORDs for mesh pipelines under `meshemu`
+/// (`d3d12.dll` proxy): meshemu injects its emulation parameters into mesh
+/// pipeline root signatures and rejects signatures >= 56 DWORDs, so 54 leaves
+/// 10 DWORDs of guaranteed headroom.
+pub const MESHEMU_ROOT_DWORDS: u32 = 54;
+
 /// The most root-signature DWORDs one stage's parameters may take while it
 /// carries promoted bindings (`LARP_ROOT_BUDGET_GUARD`).
 pub fn stage_root_cap(stage: HwStage) -> u32 {

@@ -1,4 +1,4 @@
-// PHONE_EMISSIVE: code rules applied only to the phone-screen pair (mesh 5cbcffe7dfa18da4, pixel 909d7b7af414d9e0).
+// The entries of PHONE_EMISSIVE: code rules applied only to the phone-screen pair (mesh 5cbcffe7dfa18da4, pixel 909d7b7af414d9e0).
 // Kept apart from CODE so other 909d draws (lamps, taillights, other screens) keep the title's 1/L.
 // Ported from CheatoOfficial/PascalVODKA (fix/phone-emissive-source, GPL-3.0-or-later).
 [

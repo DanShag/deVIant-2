@@ -4618,6 +4618,15 @@ fn create(
                 "host device: ray-tracing tier (below 1.1: the substituted sites miss)"
             );
         }
+        // Log the meshemu root-signature cap enforced per over-budget mesh
+        // pipeline in `pipeline::host::Pipeline::build` (keeping full root
+        // promotion on all pipelines that already fit <= 54 DWORDs).
+        if crate::meshemu::patch() {
+            tracing::info!(
+                max_mesh_root_dwords = larp_shader::emit::MESHEMU_ROOT_DWORDS,
+                "mesh shaders: capping mesh pipeline root signatures for meshemu emulation params"
+            );
+        }
         // Gameplay can initialize Streamline below. Prime before any SDK
         // has a chance to compile a pipeline, just as in offline preparation.
         let sampler_pipelines = if policy.sampler_priming == crate::vendor::SamplerPriming::WinePipelines {
