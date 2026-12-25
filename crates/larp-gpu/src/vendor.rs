@@ -519,6 +519,13 @@ pub(crate) fn blackwell_gpu() -> bool {
     policy().family == GpuFamily::NvidiaBlackwell
 }
 
+/// Tells the shader translator whether this device supports hardware
+/// ray-tracing tier 1.1: below 1.1 (GTX 10 / Pascal, Polaris, Vega, RDNA 1),
+/// substituted RT sites lower to synthetic misses instead of being dropped.
+pub(crate) fn set_rt_supported(supported: bool) {
+    emit::sites::set_host_no_rt(!supported);
+}
+
 /// Before any worker, heap probe or cache key (vodka-rdna 830c64b, 48f5910).
 pub(crate) fn init(
     vendor_id: u32,
@@ -1570,6 +1577,7 @@ mod tests {
                 "resolve_host_float_bits(bits, HOST_NVIDIA.load(std::sync::atomic::Ordering::Relaxed))",
             ),
             ("shader/emit/lower.rs", "pub fn set_host_max_wave(lanes: u32) {"),
+            ("shader/emit/sites.rs", "pub fn set_host_no_rt(on: bool) {"),
             (
                 "shader/emit/lower.rs",
                 "let (is_buffer, cbv) = heap_load_kind(&mut self.s, self.cur, stride, host_is_amd());",

@@ -4612,7 +4612,7 @@ fn create(
                 size_of_val(&options) as u32,
             );
             let tier = if asked.is_ok() { options.RaytracingTier.0 } else { 0 };
-            larp_shader::emit::sites::set_host_no_rt(tier < D3D12_RAYTRACING_TIER_1_1.0);
+            crate::vendor::set_rt_supported(tier >= D3D12_RAYTRACING_TIER_1_1.0);
             tracing::info!(
                 tier = format_args!("{}.{}", tier / 10, tier % 10),
                 "host device: ray-tracing tier (below 1.1: the substituted sites miss)"
