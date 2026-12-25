@@ -87,10 +87,14 @@ struct PSOutput
 
 PSOutput main(PSInput input)
 {
-    const uint tabA   = ud[2].x;
-    const uint tabB   = ud[2].y;
-    const uint tabC   = ud[2].z;
-    const uint matOff = ud[3].z;
+    // 0 on every GPU, not known to the driver when it compiles: its rows of user data are then never stale (#2811).
+    const uint udZero = WaveReadLaneFirst(asuint(input.pos.w)) >> 31u;
+    const uint4 ud2   = ud[2u + udZero];
+    const uint4 ud3   = ud[3u + udZero];
+    const uint tabA   = ud2.x;
+    const uint tabB   = ud2.y;
+    const uint tabC   = ud2.z;
+    const uint matOff = ud3.z;
 
     // 1. Temporal Interleaved Gradient Noise + LOD dither discard #1.
     uint frameBase;

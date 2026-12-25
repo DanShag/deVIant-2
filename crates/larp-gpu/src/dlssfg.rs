@@ -92,7 +92,8 @@ use windows::Win32::Graphics::Dxgi::{DXGI_ERROR_DEVICE_REMOVED, IDXGISwapChain3}
 use windows::core::Interface;
 
 use crate::host::{
-    HITCH_FG_LOCK, HITCH_FG_PRESENT, HITCH_FG_SUBMIT, Host, HostList, time_hitch, transition,
+    HITCH_FG_LOCK, HITCH_FG_PACER_PRESENT, HITCH_FG_PRESENT, HITCH_FG_SUBMIT, Host, HostList,
+    time_hitch, transition,
 };
 use crate::object::This;
 
@@ -762,6 +763,213 @@ static UNSUBMITTED: AtomicU64 = AtomicU64::new(0);
 static FEATURES: AtomicU64 = AtomicU64::new(0);
 static COPIES_MADE: AtomicU64 = AtomicU64::new(0);
 
+// Lightweight 5-second release pacing telemetry (independent of diagnostics `report()`).
+static PACING_TITLE: AtomicU64 = AtomicU64::new(0);
+static PACING_GEN_SHOWN: AtomicU64 = AtomicU64::new(0);
+static PACING_DROPPED_PERMIT: AtomicU64 = AtomicU64::new(0);
+static PACING_DROPPED_CATCHUP: AtomicU64 = AtomicU64::new(0);
+static PACING_LATE: AtomicU64 = AtomicU64::new(0);
+static PACING_RESETS: AtomicU64 = AtomicU64::new(0);
+static PACING_TURN_RESETS: AtomicU64 = AtomicU64::new(0);
+static PACING_TITLE_PRES_US: AtomicU64 = AtomicU64::new(0);
+static PACING_TITLE_PRES_N: AtomicU64 = AtomicU64::new(0);
+static PACING_TITLE_PRES_MAX_US: AtomicU64 = AtomicU64::new(0);
+static PACING_PACER_PRES_US: AtomicU64 = AtomicU64::new(0);
+static PACING_PACER_PRES_N: AtomicU64 = AtomicU64::new(0);
+static PACING_PACER_PRES_MAX_US: AtomicU64 = AtomicU64::new(0);
+static PACING_GPU_PACE_US: AtomicU64 = AtomicU64::new(0);
+static PACING_GPU_PACE_N: AtomicU64 = AtomicU64::new(0);
+static PACING_GPU_PACE_MAX_US: AtomicU64 = AtomicU64::new(0);
+static PACING_INTERVAL_US: AtomicU64 = AtomicU64::new(0);
+
+fn note_present_us(on_pacer: bool, us: u64) {
+    if on_pacer {
+        PACING_PACER_PRES_US.fetch_add(us, Relaxed);
+        PACING_PACER_PRES_N.fetch_add(1, Relaxed);
+        PACING_PACER_PRES_MAX_US.fetch_max(us, Relaxed);
+    } else {
+        PACING_TITLE_PRES_US.fetch_add(us, Relaxed);
+        PACING_TITLE_PRES_N.fetch_add(1, Relaxed);
+        PACING_TITLE_PRES_MAX_US.fetch_max(us, Relaxed);
+    }
+}
+
+/// Logs a lightweight 5-second pacing summary in release and diagnostics builds
+/// while FSR or MVFG frame generation is active.
+pub(crate) fn pacing_line() {
+    let title = PACING_TITLE.swap(0, Relaxed);
+    let gen_shown = PACING_GEN_SHOWN.swap(0, Relaxed);
+    let dropped_permit = PACING_DROPPED_PERMIT.swap(0, Relaxed);
+    let dropped_catchup = PACING_DROPPED_CATCHUP.swap(0, Relaxed);
+    let late = PACING_LATE.swap(0, Relaxed);
+    let resets = PACING_RESETS.swap(0, Relaxed);
+    let turn_resets = PACING_TURN_RESETS.swap(0, Relaxed);
+    let title_pres_us = PACING_TITLE_PRES_US.swap(0, Relaxed);
+    let title_pres_n = PACING_TITLE_PRES_N.swap(0, Relaxed);
+    let title_pres_max_us = PACING_TITLE_PRES_MAX_US.swap(0, Relaxed);
+    let pacer_pres_us = PACING_PACER_PRES_US.swap(0, Relaxed);
+    let pacer_pres_n = PACING_PACER_PRES_N.swap(0, Relaxed);
+    let pacer_pres_max_us = PACING_PACER_PRES_MAX_US.swap(0, Relaxed);
+    let gpu_pace_us = PACING_GPU_PACE_US.swap(0, Relaxed);
+    let gpu_pace_n = PACING_GPU_PACE_N.swap(0, Relaxed);
+    let gpu_pace_max_us = PACING_GPU_PACE_MAX_US.swap(0, Relaxed);
+    let interval_us = PACING_INTERVAL_US.load(Relaxed);
+    if title == 0 && gen_shown == 0 && title_pres_n == 0 && pacer_pres_n == 0 {
+        return;
+    }
+    let Some(generator) = running() else {
+        return;
+    };
+    if !matches!(generator, Generator::Fsr | Generator::Mvfg) {
+        return;
+    }
+    let mult = generated_each() + 1;
+    let avg_ms = |sum_us: u64, n: u64| if n > 0 { sum_us as f64 / 1e3 / n as f64 } else { 0.0 };
+    tracing::info!(
+        generator = generator.name(),
+        mult,
+        title,
+        gen_shown,
+        dropped_permit,
+        dropped_catchup,
+        late,
+        resets,
+        turn_resets,
+        interval_ms = format_args!("{:.1}", interval_us as f64 / 1e3),
+        title_present_ms = format_args!("{:.2}", avg_ms(title_pres_us, title_pres_n)),
+        title_present_max_ms = format_args!("{:.1}", title_pres_max_us as f64 / 1e3),
+        pacer_present_ms = format_args!("{:.2}", avg_ms(pacer_pres_us, pacer_pres_n)),
+        pacer_present_max_ms = format_args!("{:.1}", pacer_pres_max_us as f64 / 1e3),
+        gpu_pace_ms = format_args!("{:.2}", avg_ms(gpu_pace_us, gpu_pace_n)),
+        gpu_pace_max_ms = format_args!("{:.1}", gpu_pace_max_us as f64 / 1e3),
+        "frame generation pacing (5s)"
+    );
+}
+
+/// Whether MVFG was asked for via env at startup (used to pre-compile its 8
+/// compute passes on a background thread during loading).
+pub(crate) fn mvfg_selected_at_start() -> bool {
+    let (generator, count) = wanted();
+    generator == Generator::Mvfg && count != 0
+}
+
+const DEFAULT_MVFG_MAX_INFLIGHT: usize = 0;
+
+fn parse_mvfg_max_inflight(raw: Option<&str>) -> usize {
+    let Some(s) = raw else {
+        return DEFAULT_MVFG_MAX_INFLIGHT;
+    };
+    let s = s.trim().to_ascii_lowercase();
+    if s.is_empty() {
+        return DEFAULT_MVFG_MAX_INFLIGHT;
+    }
+    if matches!(s.as_str(), "0" | "off" | "false" | "no") {
+        return 0;
+    }
+    s.parse::<usize>().map_or(DEFAULT_MVFG_MAX_INFLIGHT, |n| n.min(4))
+}
+
+/// Optional cap on prior MVFG frames in flight on the host graphics queue before
+/// the next title present waits lock-free on the oldest submitted `Kept` fence.
+/// Defaults to `0` (off): on 4-buffer swap chains (`LARP_SWAPCHAIN_BUFFERS=4`),
+/// stalling inside `present()` after submission delays only Present while RAGE
+/// prepares frame N+1, creating a 2-cycle 17/85 ms `catch_up` oscillator.
+/// Set `LARP_MVFG_MAX_INFLIGHT=1..4` only for explicit A/B diagnostics.
+fn mvfg_max_inflight() -> usize {
+    static LIMIT: OnceLock<usize> = OnceLock::new();
+    *LIMIT.get_or_init(|| {
+        let limit = parse_mvfg_max_inflight(std::env::var("LARP_MVFG_MAX_INFLIGHT").ok().as_deref());
+        if limit != DEFAULT_MVFG_MAX_INFLIGHT {
+            tracing::info!(max_inflight = limit, "MVFG GPU fence pacing override (LARP_MVFG_MAX_INFLIGHT)");
+        }
+        limit
+    })
+}
+
+/// Returns the already-signaled `Kept` fence value to wait on when the number of
+/// in-flight MVFG frames (`kept_fences` + any pending `waiting` kept picture)
+/// exceeds `max_inflight`. Never returns an unsignaled fence.
+fn excess_kept_fence(
+    kept_fences: &mut std::collections::VecDeque<u64>,
+    waiting_nonempty: bool,
+    completed: u64,
+    max_inflight: usize,
+) -> Option<u64> {
+    if max_inflight == 0 || completed == u64::MAX {
+        return None;
+    }
+    while kept_fences.front().is_some_and(|&f| f <= completed) {
+        kept_fences.pop_front();
+    }
+    let in_flight = kept_fences.len() + usize::from(waiting_nonempty);
+    if in_flight <= max_inflight {
+        return None;
+    }
+    let excess = in_flight - max_inflight;
+    let idx = (excess - 1).min(kept_fences.len().checked_sub(1)?);
+    Some(kept_fences[idx])
+}
+
+/// Waits for `fence >= target` without holding `PRESENTING`, bounded to 200 ms so
+/// device removal or driver stalls can never deadlock the title thread.
+fn wait_fence_bounded(fence: &ID3D12Fence, target: u64) -> Duration {
+    use windows_sys::Win32::Foundation::{CloseHandle, HANDLE};
+    use windows_sys::Win32::System::Threading::{CreateEventW, WaitForSingleObject};
+
+    struct FenceEvent(HANDLE);
+    impl Drop for FenceEvent {
+        fn drop(&mut self) {
+            if !self.0.is_null() {
+                // SAFETY: owned Win32 event handle created by this thread.
+                unsafe { CloseHandle(self.0) };
+            }
+        }
+    }
+    thread_local! {
+        static EVENT: FenceEvent = {
+            // SAFETY: null security, auto-reset, initially unsignaled, unnamed event.
+            FenceEvent(unsafe { CreateEventW(std::ptr::null(), 0, 0, std::ptr::null()) })
+        };
+    }
+
+    // SAFETY: live D3D12 fence cloned before releasing `PRESENTING`.
+    let done = unsafe { fence.GetCompletedValue() };
+    if done >= target || done == u64::MAX {
+        return Duration::ZERO;
+    }
+    let started = Instant::now();
+    EVENT.with(|ev| {
+        if ev.0.is_null() {
+            return;
+        }
+        // SAFETY: `fence` is live and `ev.0` is a valid Win32 event handle.
+        let ok = unsafe {
+            fence.SetEventOnCompletion(target, windows::Win32::Foundation::HANDLE(ev.0))
+        };
+        if ok.is_ok() {
+            // SAFETY: valid event handle, bounded 200 ms wait.
+            unsafe { WaitForSingleObject(ev.0, 200) };
+        }
+    });
+    started.elapsed()
+}
+
+/// `LARP_FG_STRICT_CADENCE=1` forces the strict `v0.8.0` FSR cadence gate on MVFG too.
+/// By default MVFG uses low-FPS-resilient pacing (matching PascalVODKA 0.7): routine
+/// driving frame-time variance and single streaming hitches never drop/cut MVFG.
+fn mvfg_relaxed_cadence() -> bool {
+    static RELAXED: OnceLock<bool> = OnceLock::new();
+    *RELAXED.get_or_init(|| {
+        let strict = std::env::var("LARP_FG_STRICT_CADENCE")
+            .ok()
+            .is_some_and(|v| matches!(v.trim().to_ascii_lowercase().as_str(), "1" | "on" | "true" | "yes"));
+        if strict {
+            tracing::info!("MVFG pacing: strict cadence forced (LARP_FG_STRICT_CADENCE=1)");
+        }
+        !strict
+    })
+}
+
 fn describe(texture: &ID3D12Resource) -> (D3D12_RESOURCE_DESC, (u64, u32, i32)) {
     // SAFETY: a live resource.
     let desc = unsafe { texture.GetDesc() };
@@ -1343,26 +1551,49 @@ struct Made {
     flags: u32,
 }
 
-/// `LARP_FG_TURN_RESET` (degrees, default off): when the camera's forward
-/// axis turns more than this between two of the title's frames, the
-/// generation is reset, so the generated frames show the title's picture
-/// instead of a warp whose motion is too large to fill (smeared blocks on a
-/// fast mouse flick at a low base rate).
-fn turned_too_far(earlier: &View, view: &View) -> bool {
-    static LIMIT: OnceLock<f32> = OnceLock::new();
-    let limit = *LIMIT.get_or_init(|| {
+/// Maximum per-frame turn limit when rate-based (`LARP_FG_TURN_RESET_RATE`) is active,
+/// so instant cutscene camera cuts still reset MVFG history.
+const TURN_RESET_RATE_CAP_DEG: f32 = 25.0;
+
+fn turn_threshold_degrees(per_frame_deg: f32, deg_per_sec: f32, step: Duration) -> f32 {
+    if deg_per_sec > 0.0 {
+        let dt = step.as_secs_f32().clamp(0.004, 0.25);
+        (deg_per_sec * dt).clamp(per_frame_deg.max(0.0), TURN_RESET_RATE_CAP_DEG)
+    } else {
+        per_frame_deg
+    }
+}
+
+/// `LARP_FG_TURN_RESET` (degrees/frame, default off) or `LARP_FG_TURN_RESET_RATE`
+/// (degrees/second, default off): when the camera's forward axis turns more than the
+/// threshold between two of the title's frames, the generation is reset, so the
+/// generated frames show the title's picture instead of a warp whose motion is too
+/// large to fill (smeared blocks on a fast mouse flick at a low base rate).
+fn turned_too_far(earlier: &View, view: &View, step: Duration) -> bool {
+    static LIMITS: OnceLock<(f32, f32)> = OnceLock::new();
+    let (per_frame, per_sec) = *LIMITS.get_or_init(|| {
         let degrees = std::env::var("LARP_FG_TURN_RESET")
             .ok()
             .and_then(|v| v.trim().parse::<f32>().ok())
             .filter(|d| d.is_finite() && *d > 0.0)
             .unwrap_or(0.0);
-        if degrees > 0.0 {
+        let rate = std::env::var("LARP_FG_TURN_RESET_RATE")
+            .ok()
+            .and_then(|v| v.trim().parse::<f32>().ok())
+            .filter(|d| d.is_finite() && *d > 0.0)
+            .unwrap_or(0.0);
+        if rate > 0.0 {
+            tracing::info!(
+                "frame generation: reset when the camera turns faster than {rate} deg/s (LARP_FG_TURN_RESET_RATE, floor {degrees} deg/frame, cap {TURN_RESET_RATE_CAP_DEG} deg/frame)"
+            );
+        } else if degrees > 0.0 {
             tracing::info!(
                 "frame generation: reset when the camera turns more than {degrees} degrees a frame (LARP_FG_TURN_RESET)"
             );
         }
-        degrees
+        (degrees, rate)
     });
+    let limit = turn_threshold_degrees(per_frame, per_sec, step);
     if limit <= 0.0 {
         return false;
     }
@@ -1460,23 +1691,36 @@ struct Cadence {
 }
 
 impl Cadence {
+    #[cfg(test)]
     fn arrive(&mut self, now: Instant, focused: bool) -> Option<Duration> {
+        self.arrive_with(now, focused, false)
+    }
+
+    fn arrive_with(&mut self, now: Instant, focused: bool, relaxed: bool) -> Option<Duration> {
         if !focused {
             *self = Self::default();
             return None;
         }
         let step = now.saturating_duration_since(self.arrival.replace(now)?);
-        if step > Duration::from_millis(100) {
+        let wipe_limit = if relaxed { Duration::from_millis(500) } else { Duration::from_millis(100) };
+        if step > wipe_limit {
             *self = Self { arrival: Some(now), ..Self::default() };
             return None;
         }
-        let sample = step.max(Duration::from_millis(4));
+        let sample = step.clamp(Duration::from_millis(4), Duration::from_millis(100));
         self.interval = Some(self.interval.map_or(sample, |prev| (prev + sample) / 2));
         Some(step)
     }
 
     fn permit(&self, now: Instant, caught_up: bool) -> bool {
+        self.permit_with(now, caught_up, false)
+    }
+
+    fn permit_with(&self, now: Instant, caught_up: bool, relaxed: bool) -> bool {
         let Some(interval) = self.interval else { return false };
+        if relaxed {
+            return true;
+        }
         if caught_up { return false; }
         let Some(kept) = self.kept else { return true };
         let elapsed = now.saturating_duration_since(kept);
@@ -1501,6 +1745,15 @@ impl Show {
     fn due(self, interval: Duration, previous: Option<Instant>) -> Option<Instant> {
         match self {
             Self::Called { entered, hr: 0, .. } => Some(cadence_due(previous, entered, interval / 2)),
+            _ => None,
+        }
+    }
+
+    /// Anchor the kept deadline to when `Present` returned rather than entered,
+    /// so a blocking `Present` never causes `Kept` to fire 0 ms later.
+    fn due_from_return(self, interval: Duration, previous: Option<Instant>) -> Option<Instant> {
+        match self {
+            Self::Called { returned, hr: 0, .. } => Some(cadence_due(previous, returned, interval / 2)),
             _ => None,
         }
     }
@@ -1554,6 +1807,10 @@ struct Presenting {
     /// picture at 2x (FSR / MVFG 2x), or remaining generated pictures followed
     /// by the kept picture at 3x-4x (MVFG).
     waiting: smallvec::SmallVec<[(Instant, Shown); 4]>,
+    /// Already-signaled GPU fence values of submitted `Kept` pictures (oldest first),
+    /// used by MVFG lock-free backpressure to cap GPU queue depth before `Present(Kept)`
+    /// stalls inside DXGI.
+    kept_fences: std::collections::VecDeque<u64>,
     cadence: Cadence,
     /// The last frame's camera, if the frame before this one was generated to.
     earlier: Option<View>,
@@ -1592,6 +1849,7 @@ impl Presenting {
             stretched: None,
             retiring: Vec::new(),
             waiting: smallvec::SmallVec::new(),
+            kept_fences: std::collections::VecDeque::with_capacity(8),
             cadence: Cadence::default(),
             earlier: None,
             anew: true,
@@ -1639,6 +1897,7 @@ impl Presenting {
             CANCELED.fetch_add(1, Relaxed);
         }
         self.reset_cadence();
+        self.kept_fences.clear();
         self.release_images();
         self.field_refused = false;
         self.feature = None;
@@ -1724,10 +1983,24 @@ impl Presenting {
         self.retiring.push((self.sent, thing));
     }
 
+    fn relaxed_cadence(&self) -> bool {
+        self.owner == Generator::Mvfg && mvfg_relaxed_cadence()
+    }
+
+    fn mvfg_fence_to_wait(&mut self, max_inflight: usize) -> Option<(ID3D12Fence, u64)> {
+        if !self.relaxed_cadence() {
+            return None;
+        }
+        let done = self.observe();
+        let target = excess_kept_fence(&mut self.kept_fences, !self.waiting.is_empty(), done, max_inflight)?;
+        Some((self.fence.clone(), target))
+    }
+
     /// Shows one of our pictures: put into the swap chain's buffer on a
     /// list of ours, with the planes over it, then presented.
-    fn show(&mut self, host: &Host, shown: Shown, mark_reflex: bool) -> Show {
+    fn show(&mut self, host: &Host, shown: Shown, mark_reflex: bool, on_pacer: bool) -> Show {
         let Some(pictures) = self.pictures.clone() else { return Show::NotSubmitted };
+        let relaxed = self.relaxed_cadence();
         let source = match shown {
             Shown::Kept => &pictures.kept,
             Shown::Generated(i) => &pictures.generated[i],
@@ -1775,7 +2048,7 @@ impl Presenting {
                 }
                 to(&mut state, D3D12_RESOURCE_STATE_PRESENT);
             }
-        }, |cadence| shown == Shown::Kept || cadence.permit(Instant::now(), false));
+        }, |cadence| shown == Shown::Kept || relaxed || cadence.permit(Instant::now(), false));
         if !ran {
             return Show::NotSubmitted;
         }
@@ -1786,7 +2059,7 @@ impl Presenting {
         let (sync_interval, flags) = crate::host::present_params();
         let reflex_frame = reflex_present_frame(mark_reflex, crate::reflex::presenting_frame());
         crate::reflex::present_call_begin(reflex_frame);
-        // fg_present_ms includes the wait for present_lock as well as Present.
+        // fg_present_ms / fg_pacer_present_ms include the wait for present_lock as well as Present.
         let entered = Instant::now();
         let hr = {
             let _guard = host.present_lock.lock().unwrap_or_else(|e| e.into_inner());
@@ -1795,21 +2068,24 @@ impl Presenting {
         };
         let returned = Instant::now();
         crate::reflex::present_call_end(reflex_frame);
+        let present_us = returned.duration_since(entered).as_micros() as u64;
         crate::host::note_hitch_us(
-            HITCH_FG_PRESENT,
-            returned.duration_since(entered).as_micros() as u64,
+            if on_pacer { HITCH_FG_PACER_PRESENT } else { HITCH_FG_PRESENT },
+            present_us,
         );
+        note_present_us(on_pacer, present_us);
         crate::host::presented(hr);
         ATTEMPTS.fetch_add(1, Relaxed);
         if hr.0 == 0 && matches!(shown, Shown::Generated(_)) {
             GENERATED_PRESENTED.fetch_add(1, Relaxed);
+            PACING_GEN_SHOWN.fetch_add(1, Relaxed);
         }
         match hr.0 {
             0 => &PRESENTED,
             n if n > 0 => &STATUS,
             _ => &ERRORS,
         }.fetch_add(1, Relaxed);
-        tracing::trace!(?entered, ?returned, kept = shown == Shown::Kept, hr = hr.0, "FSR Present");
+        tracing::trace!(?entered, ?returned, kept = shown == Shown::Kept, on_pacer, hr = hr.0, "FSR Present");
         Show::Called { entered, returned, hr: hr.0 }
     }
 
@@ -1829,18 +2105,31 @@ impl Presenting {
     fn real_only(&mut self, host: &Host, reason: &'static str) -> bool {
         tracing::trace!(reason, "FSR real frame only");
         self.cut();
-        if let Some(at) = self.cadence.earliest_real() {
+        if !self.relaxed_cadence()
+            && let Some(at) = self.cadence.earliest_real()
+        {
             wait_for_picture(at);
         }
-        self.kept(host, false)
+        self.kept(host, false, false)
     }
 
-    fn kept(&mut self, host: &Host, paired: bool) -> bool {
+    fn kept(&mut self, host: &Host, paired: bool, on_pacer: bool) -> bool {
+        let relaxed = self.relaxed_cadence();
         // Paired pictures belong to an earlier frame, whether the pacer
         // delivers them or the title catches up during its next present.
-        match deliver_kept(paired, || self.show(host, Shown::Kept, !paired)) {
-            Show::Called { entered, hr, .. } => {
-                self.cadence.kept = Some(entered);
+        match deliver_kept(paired, || self.show(host, Shown::Kept, !paired, on_pacer)) {
+            Show::Called { entered, returned, hr } => {
+                if relaxed {
+                    let done = self.observe();
+                    while self.kept_fences.front().is_some_and(|&f| f <= done) {
+                        self.kept_fences.pop_front();
+                    }
+                    if self.kept_fences.len() >= 8 {
+                        self.kept_fences.pop_front();
+                    }
+                    self.kept_fences.push_back(self.sent);
+                }
+                self.cadence.kept = Some(if relaxed { returned } else { entered });
                 self.cadence.paired = paired && hr == 0;
                 self.kept_failures = if hr < 0 { self.kept_failures.saturating_add(1) } else { 0 };
                 if self.kept_failures >= FAILURES_TO_GIVE_UP {
@@ -1884,10 +2173,13 @@ impl Presenting {
             }
         }
         if let Some(due) = kept_due {
-            wait_for_picture(due);
+            if !self.relaxed_cadence() {
+                wait_for_picture(due);
+            }
             LATE.fetch_add(1, Relaxed);
+            PACING_LATE.fetch_add(1, Relaxed);
             tracing::trace!(?due, wake = ?Instant::now(), "kept picture claimed by title");
-            self.kept(host, true);
+            self.kept(host, true, false);
         }
         true
     }
@@ -2226,6 +2518,27 @@ pub(crate) fn present(
     if target.0 == Generator::Dlss {
         return streamline_frame(host, swap_chain, shown, over, size, window, format, plain, target.1);
     }
+    let mut arrival = arrival;
+    if target.0 == Generator::Mvfg && mvfg_relaxed_cadence() {
+        let limit = mvfg_max_inflight();
+        if limit > 0 {
+            let wait_target = {
+                let mut guard = time_hitch(HITCH_FG_LOCK, || held(&PRESENTING));
+                guard.as_mut().and_then(|p| p.mvfg_fence_to_wait(limit))
+            };
+            if let Some((fence, fence_val)) = wait_target {
+                let waited = wait_fence_bounded(&fence, fence_val);
+                let us = waited.as_micros() as u64;
+                if us > 0 {
+                    crate::host::note_hitch_us(crate::host::HITCH_GPU_WAIT, us);
+                    PACING_GPU_PACE_US.fetch_add(us, Relaxed);
+                    PACING_GPU_PACE_N.fetch_add(1, Relaxed);
+                    PACING_GPU_PACE_MAX_US.fetch_max(us, Relaxed);
+                }
+                arrival = Instant::now();
+            }
+        }
+    }
     let mut presenting = time_hitch(HITCH_FG_LOCK, || held(&PRESENTING));
     tracing::trace!(?arrival, acquired = ?Instant::now(), "FSR title presenter lock");
     let _zone = larp_tracy::zone!("frame generation: present");
@@ -2252,13 +2565,20 @@ pub(crate) fn present(
     }
     p.window = (window, format);
     TITLE_FRAMES.fetch_add(1, Relaxed);
-    let step = p.cadence.arrive(arrival, focused_window(swap_chain));
+    PACING_TITLE.fetch_add(1, Relaxed);
+    let relaxed = p.relaxed_cadence();
+    let step = p.cadence.arrive_with(arrival, focused_window(swap_chain), relaxed);
+    if let Some(interval) = p.cadence.interval {
+        PACING_INTERVAL_US.store(interval.as_micros() as u64, Relaxed);
+    }
     let inputs = take_submitted();
     // Why this frame is presented as it is, if it is.
     let aside = |p: &mut Presenting, counter: &AtomicU64| {
         counter.fetch_add(1, Relaxed);
         p.cut();
-        if let Some(at) = p.cadence.earliest_real() {
+        if !relaxed
+            && let Some(at) = p.cadence.earliest_real()
+        {
             wait_for_picture(at);
         }
         p.cadence.paired = false;
@@ -2272,6 +2592,21 @@ pub(crate) fn present(
         p.cut();
         return false;
     };
+    if !p.cadence.permit_with(Instant::now(), caught_up, relaxed) {
+        DROPPED.fetch_add(u64::from(each), Relaxed);
+        if caught_up {
+            PACING_DROPPED_CATCHUP.fetch_add(u64::from(each), Relaxed);
+        } else {
+            PACING_DROPPED_PERMIT.fetch_add(u64::from(each), Relaxed);
+        }
+        p.cut();
+        if let Some(at) = p.cadence.earliest_real() {
+            wait_for_picture(at);
+        }
+        p.cadence.kept = Some(Instant::now());
+        p.cadence.paired = false;
+        return false;
+    }
     let Some(inputs) = inputs else { return aside(p, &NO_INPUTS) };
     let Some(view) = inputs.camera.as_ref().and_then(|camera| View::of(camera, &inputs)) else {
         static SAID: AtomicBool = AtomicBool::new(false);
@@ -2324,14 +2659,13 @@ pub(crate) fn present(
         give_up(generator, format_args!("no textures for the generated frames"));
         return aside(p, failed);
     };
-    let reset = p.anew
-        || inputs.reset
-        || p.earlier.is_none()
-        || p.earlier.as_ref().is_some_and(|e| turned_too_far(e, &view));
+    let turned = p.earlier.as_ref().is_some_and(|e| turned_too_far(e, &view, step));
+    let reset = p.anew || inputs.reset || p.earlier.is_none() || turned;
     let mut feature = p.feature.clone().filter(|f| f.made_for == wanted && f.generator == generator);
     let mut made = None;
     // Why the generation failed, if it did.
     let mut failure: Option<String> = None;
+    let mut retired_mvfg_history: Option<Box<dyn std::any::Any + Send>> = None;
     let swap_chain = p.swap_chain.as_raw();
     let frame_ms = step.as_secs_f32() * 1000.0;
     let ran = p.run(host, |list| {
@@ -2410,6 +2744,7 @@ pub(crate) fn present(
                         let frame = crate::mvfg::Frame {
                             depth: &inputs.copies.depth,
                             vectors: &inputs.copies.vectors,
+                            inputs_hold: Some(inputs.copies.clone()),
                             picture: bare.unwrap_or(&pictures.kept),
                             outputs: &pictures.generated,
                             size,
@@ -2420,7 +2755,10 @@ pub(crate) fn present(
                             depth_inverted: inputs.depth_inverted,
                             reset,
                         };
-                        failure = context.generate(list, &frame).err();
+                        match context.generate(list, &frame) {
+                            Ok(retired) => retired_mvfg_history = retired,
+                            Err(why) => failure = Some(why),
+                        }
                         if let Some(bare) = bare {
                             if failure.is_none() {
                                 failure = crate::mvfg::interface(
@@ -2451,8 +2789,8 @@ pub(crate) fn present(
             list.ResourceBarrier(&[transition(&pictures.kept, D3D12_RESOURCE_STATE_NON_PIXEL_SHADER_RESOURCE, PICTURE_REST)]);
         }
     });
-    // What the list names, until it has run.
-    p.retire(Box::new((pictures.clone(), inputs.copies.clone(), feature.clone(), hudless)));
+    // What the list names, until it has run (including any displaced MVFG history inputs read by this list).
+    p.retire(Box::new((pictures.clone(), inputs.copies.clone(), feature.clone(), hudless, retired_mvfg_history)));
     // NR can release its output on the very next present. Its own fence
     // covers evaluation, while this list has a later, independent fence.
     if shown.rest().is_some() {
@@ -2496,24 +2834,40 @@ pub(crate) fn present(
     p.anew = false;
     p.earlier = Some(view);
     RESETS.fetch_add(u64::from(reset), Relaxed);
+    PACING_RESETS.fetch_add(u64::from(reset), Relaxed);
+    if turned {
+        PACING_TURN_RESETS.fetch_add(1, Relaxed);
+    }
     GENERATED[generator.index()].fetch_add(u64::from(each), Relaxed);
-    if !p.cadence.permit(Instant::now(), caught_up) {
+    if !p.cadence.permit_with(Instant::now(), caught_up, relaxed) {
         DROPPED.fetch_add(u64::from(each), Relaxed);
+        if caught_up {
+            PACING_DROPPED_CATCHUP.fetch_add(u64::from(each), Relaxed);
+        } else {
+            PACING_DROPPED_PERMIT.fetch_add(u64::from(each), Relaxed);
+        }
         return p.real_only(host, if caught_up { "catch-up" } else { "spacing" });
     }
-    let first = p.show(host, Shown::Generated(0), true);
+    let first = p.show(host, Shown::Generated(0), true, false);
     let previous = p.cadence.kept_due.filter(|_| p.cadence.paired);
     let interval = p.cadence.interval;
     let kept_due = if each == 1 {
-        interval.and_then(|interval| first.due(interval, previous))
+        interval.and_then(|interval| {
+            if relaxed {
+                first.due_from_return(interval, previous)
+            } else {
+                first.due(interval, previous)
+            }
+        })
     } else {
         match (first, interval) {
-            (Show::Called { entered, hr: 0, .. }, Some(interval)) => {
+            (Show::Called { entered, returned, hr: 0 }, Some(interval)) => {
+                let anchor = if relaxed { returned } else { entered };
                 let slice = interval / (each + 1);
                 for i in 1..each {
-                    p.waiting.push((entered + slice * i, Shown::Generated(i as usize)));
+                    p.waiting.push((anchor + slice * i, Shown::Generated(i as usize)));
                 }
-                Some(entered + slice * each)
+                Some(anchor + slice * each)
             }
             _ => None,
         }
@@ -3316,11 +3670,11 @@ fn pacer(host: &'static Host) {
             match kind {
                 Shown::Generated(i) => {
                     tracing::trace!(?due, i, late_us = (now - due).as_micros() as u64, "worker generated picture");
-                    let _ = p.show(host, Shown::Generated(i), false);
+                    let _ = p.show(host, Shown::Generated(i), false, true);
                 }
                 Shown::Kept => {
                     tracing::trace!(?due, late_us = (now - due).as_micros() as u64, "worker kept picture");
-                    p.kept(host, true);
+                    p.kept(host, true, true);
                 }
             }
         }
@@ -4012,6 +4366,96 @@ mod tests {
         // Occluded or failed base Present must never fabricate generated frames on F9.
         assert_eq!(super::shown_extra(false, 0, 2, true, 0, 1), 0);
         assert_eq!(super::shown_extra(false, 0, 1, true, 3, 2), 0);
+    }
+
+    #[test]
+    fn mvfg_relaxed_cadence_survives_driving_jitter_and_hitches() {
+        use super::{Cadence, Duration, Instant};
+        let mut c = Cadence::default();
+        let t = Instant::now();
+        let ms = Duration::from_millis;
+        assert_eq!(c.arrive_with(t, true, true), None);
+        assert!(!c.permit_with(t, false, true));
+        // 18 FPS base (56 ms), followed by 250 ms streaming hitch: clamped to 100 ms, never wiped.
+        assert_eq!(c.arrive_with(t + ms(56), true, true), Some(ms(56)));
+        assert_eq!(c.interval, Some(ms(56)));
+        assert_eq!(c.arrive_with(t + ms(306), true, true), Some(ms(250)));
+        assert_eq!(c.interval, Some(ms(78)));
+        // Routine driving variance and catch-up still permit MVFG (no 2-3 frame cut cascade).
+        c.kept = Some(t + ms(334));
+        c.paired = true;
+        assert!(c.permit_with(t + ms(410), false, true));
+        assert!(c.permit_with(t + ms(360), true, true));
+        // Genuine >500 ms pause or alt-tab still reseeds cleanly.
+        assert_eq!(c.arrive_with(t + ms(900), true, true), None);
+        assert_eq!(c.interval, None);
+    }
+
+    #[test]
+    fn due_from_return_prevents_zero_ms_bunching_after_blocking_present() {
+        use super::{Duration, Instant, Show};
+        let t = Instant::now();
+        let ms = Duration::from_millis;
+        // 18 FPS (56 ms interval, 28 ms half-step); Present blocked for 29 ms.
+        let show = Show::Called { entered: t, returned: t + ms(29), hr: 0 };
+        let old_due = show.due(ms(56), None).unwrap();
+        assert!(old_due <= t + ms(29), "old entry-anchored due fires immediately");
+        let new_due = show.due_from_return(ms(56), None).unwrap();
+        assert_eq!(new_due, t + ms(29) + ms(28));
+        // Even with a lagging previous kept deadline, floor stays >= 3/4 step after return.
+        let lagged = show.due_from_return(ms(56), Some(t)).unwrap();
+        assert!(lagged >= t + ms(29) + ms(21));
+    }
+
+    #[test]
+    fn turn_threshold_rate_scales_with_frame_time_and_caps_cuts() {
+        use super::{Duration, TURN_RESET_RATE_CAP_DEG, turn_threshold_degrees};
+        let ms = Duration::from_millis;
+        // Legacy per-frame mode unchanged when rate is 0.
+        assert_eq!(turn_threshold_degrees(8.0, 0.0, ms(56)), 8.0);
+        // Rate mode (260 deg/s): 8.67 deg at 30 FPS, 14.56 deg at 18 FPS, capped at 25 deg on hitches.
+        let at_30 = turn_threshold_degrees(8.0, 260.0, ms(33));
+        let at_18 = turn_threshold_degrees(8.0, 260.0, ms(56));
+        assert!((at_30 - 8.58).abs() < 0.05, "{at_30}");
+        assert!((at_18 - 14.56).abs() < 0.05, "{at_18}");
+        assert_eq!(turn_threshold_degrees(8.0, 260.0, ms(200)), TURN_RESET_RATE_CAP_DEG);
+        // Floor prevents tiny thresholds at 120+ FPS.
+        assert_eq!(turn_threshold_degrees(8.0, 260.0, ms(8)), 8.0);
+    }
+
+    #[test]
+    fn mvfg_excess_kept_fence_bounds_queue_and_allows_pacer_delivery() {
+        use std::collections::VecDeque;
+        use super::{DEFAULT_MVFG_MAX_INFLIGHT, excess_kept_fence, parse_mvfg_max_inflight};
+
+        assert_eq!(parse_mvfg_max_inflight(None), DEFAULT_MVFG_MAX_INFLIGHT);
+        assert_eq!(DEFAULT_MVFG_MAX_INFLIGHT, 0);
+        assert_eq!(parse_mvfg_max_inflight(Some("0")), 0);
+        assert_eq!(parse_mvfg_max_inflight(Some("off")), 0);
+        assert_eq!(parse_mvfg_max_inflight(Some("1")), 1);
+        assert_eq!(parse_mvfg_max_inflight(Some("2")), 2);
+        assert_eq!(parse_mvfg_max_inflight(Some("99")), 4);
+
+        let mut q = VecDeque::new();
+        // Empty queue or single pending kept never deadlocks or blocks.
+        assert_eq!(excess_kept_fence(&mut q, false, 0, 1), None);
+        assert_eq!(excess_kept_fence(&mut q, true, 0, 1), None);
+
+        // One submitted kept + one pending kept in pacer waiting -> wait on already-signaled K1.
+        q.push_back(10);
+        assert_eq!(excess_kept_fence(&mut q, false, 0, 1), None);
+        assert_eq!(excess_kept_fence(&mut q, true, 0, 1), Some(10));
+
+        // Once K1 completes on GPU, pruned cleanly and no wait needed.
+        assert_eq!(excess_kept_fence(&mut q, true, 10, 1), None);
+        assert!(q.is_empty());
+
+        // Backlog of 3 submitted kept frames with limit=1 -> wait directly on K2 to drain K1 & K2.
+        q.extend([20, 30, 40]);
+        assert_eq!(excess_kept_fence(&mut q, false, 10, 1), Some(30));
+        // Limit 0 or device-removed (u64::MAX) disables waiting.
+        assert_eq!(excess_kept_fence(&mut q, true, 10, 0), None);
+        assert_eq!(excess_kept_fence(&mut q, true, u64::MAX, 1), None);
     }
 }
 

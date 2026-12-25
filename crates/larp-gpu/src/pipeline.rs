@@ -1687,12 +1687,31 @@ pub(crate) struct Translated {
     pub(crate) threads: Option<[u32; 3]>,
     /// Its code is a replacement's (`crate::shader_replace`), not the translation's.
     pub(crate) replaced: bool,
+    /// Verified `(writes_buffers, writes_images)` for a replaced shader from
+    /// `shader_replace::apply` (`None` for non-replaced or unanalyzed synthetic
+    /// replacements, which fail closed).
+    pub(crate) replaced_stores: Option<(bool, bool)>,
     /// Host DXIL bytecode; shed after warmup ([`shed_dxil`]) and reloaded from the on-disk shader cache on demand.
     dxil: Mutex<Option<Arc<[u8]>>>,
     plan: OnceLock<Arc<host::Plan>>,
 }
 
 impl Translated {
+    /// Whether this shader's executed host code can write to buffer UAVs.
+    /// Read-only graphics replacements verified from DXIL bitcode + PSV0 return
+    /// `false` so indirect mesh batching and epoch caches stay warm; unverified
+    /// replacements (`replaced_stores == None`) fail closed to `true`.
+    #[inline]
+    pub(crate) fn writes_buffers(&self) -> bool {
+        self.replaced_stores.map_or(self.stores || self.replaced, |(buf, _)| buf)
+    }
+
+    /// Whether this shader's executed host code can write to texture UAVs.
+    #[inline]
+    pub(crate) fn writes_images(&self) -> bool {
+        self.replaced_stores.map_or(self.stores_images || self.replaced, |(_, img)| img)
+    }
+
     /// Moves `host.dxil` into the sheddable slot and records its bytes in `KEPT`.
     fn store_dxil(&mut self) {
         let bytes: Arc<[u8]> = Arc::from(std::mem::take(&mut self.host.dxil));
@@ -1837,7 +1856,14 @@ impl Shader {
                 match &mut done {
                     Ok(t) => {
                         match replace(&self.container, &self.hash, self.stage, &mut t.host, without) {
-                            Ok(replaced) => t.replaced = replaced,
+                            Ok(Some((buf, img))) => {
+                                t.replaced = true;
+                                t.replaced_stores = Some((buf, img));
+                            }
+                            Ok(None) => {
+                                t.replaced = false;
+                                t.replaced_stores = None;
+                            }
                             Err(e) => done = Err(e),
                         }
                     }
@@ -2153,6 +2179,7 @@ pub(crate) fn quad_mask_stage(first: &Shader) -> Option<Arc<Shader>> {
         stores_images: false,
         threads: None,
         replaced: false,
+        replaced_stores: None,
         dxil: Mutex::new(Some(dxil)),
         plan: OnceLock::new(),
     }));
@@ -2182,7 +2209,7 @@ fn replace(
     stage: &str,
     host: &mut larp_shader::emit::HostShader,
     without: bool,
-) -> Result<bool, String> {
+) -> Result<Option<(bool, bool)>, String> {
     let stripped = !without && crate::shader_cache::postfx_strips(container).any();
     if stripped && crate::shader_replace::has(hash, stage) {
         tracing::info!(
@@ -2192,14 +2219,21 @@ fn replace(
              its replacement has them; the translation without them is used"
         );
     }
-    let replaced = select_replacement(without, stripped, || crate::shader_replace::apply(hash, stage, host).is_some())?;
+    let mut stores = None;
+    let replaced = select_replacement(without, stripped, || {
+        let Some(applied) = crate::shader_replace::apply_with_stores(hash, stage, host) else {
+            return false;
+        };
+        stores = Some((applied.writes_buffers, applied.writes_images));
+        true
+    })?;
     if stage == "compute" && !without && !replaced && !stripped
         && let Some(s) = inline_cs::specialize(container, hash, host)
             .or_else(|| inline_v2::specialize(container, hash, host))
     {
         *host = s;
     }
-    Ok(replaced)
+    Ok(replaced.then(|| stores.unwrap_or((true, true))))
 }
 
 fn select_replacement(
@@ -2333,7 +2367,7 @@ fn native_half(host: larp_shader::emit::HostShader, programs: Vec<larp_shader::N
         })
         .map(|p| p.used)
         .unwrap_or_default();
-    Translated { host, used, stores, stores_by_address, stores_images, threads, replaced: false, dxil: Mutex::new(None), plan: OnceLock::new() }
+    Translated { host, used, stores, stores_by_address, stores_images, threads, replaced: false, replaced_stores: None, dxil: Mutex::new(None), plan: OnceLock::new() }
 }
 
 /// The console's ray-tracing structure builder (`XboxBvhBuilder.dll`; its programs are the
@@ -3211,7 +3245,7 @@ mod shed_tests {
         }
     }
     fn translated(dxil: Vec<u8>, replaced: bool) -> Translated {
-        let mut t = Translated { host: host_shader(dxil), used: Vec::new(), stores: false, stores_by_address: false, stores_images: false, threads: None, replaced, dxil: Mutex::new(None), plan: OnceLock::new() };
+        let mut t = Translated { host: host_shader(dxil), used: Vec::new(), stores: false, stores_by_address: false, stores_images: false, threads: None, replaced, replaced_stores: None, dxil: Mutex::new(None), plan: OnceLock::new() };
         t.store_dxil();
         t
     }
@@ -3258,7 +3292,7 @@ mod shed_tests {
     #[test]
     fn store_dxil_moves_host_dxil_into_sheddable_slot() {
         let _fixture = DXIL_FIXTURES.lock().unwrap_or_else(|e| e.into_inner());
-        let mut t = Translated { host: host_shader(vec![1, 2, 3, 4]), used: Vec::new(), stores: false, stores_by_address: false, stores_images: false, threads: None, replaced: false, dxil: Mutex::new(None), plan: OnceLock::new() };
+        let mut t = Translated { host: host_shader(vec![1, 2, 3, 4]), used: Vec::new(), stores: false, stores_by_address: false, stores_images: false, threads: None, replaced: false, replaced_stores: None, dxil: Mutex::new(None), plan: OnceLock::new() };
         let before = kept();
         t.store_dxil();
         assert!(t.host.dxil.is_empty());

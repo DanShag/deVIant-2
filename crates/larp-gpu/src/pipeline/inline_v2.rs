@@ -571,11 +571,11 @@ pub(super) mod diagnostics {
     pub(crate) use pipeline_warning as warn;
 }
 
-fn pairs(a: &[Choice], b: &[Choice]) -> Vec<[Choice; 2]> {
+fn pairs(a: &[Choice], b: &[Choice], max_root_dwords: u32) -> Vec<[Choice; 2]> {
     let mut r = Vec::new();
     for &left in a {
         for &right in b {
-            if left.cost + right.cost <= 64 && left.count() + right.count() != 0 {
+            if left.cost + right.cost <= max_root_dwords && left.count() + right.count() != 0 {
                 r.push([left, right])
             }
         }
@@ -628,6 +628,7 @@ fn owned(shader: &Shader, t: &Translated, mut host: HostShader) -> Arc<Shader> {
         stores_images: t.stores_images,
         threads: t.threads,
         replaced: false,
+        replaced_stores: None,
         dxil: Mutex::new(Some(dxil)),
         plan: OnceLock::new(),
     };
@@ -714,10 +715,15 @@ fn graphics_stages(shaders: &[Arc<Shader>]) -> Result<Vec<Arc<Shader>>, Reason> 
         }
         bases.push(t);
     }
-    if bases.iter().map(|t| t.host.root_dwords()).sum::<u32>() > 64 {
+    let max_root_dwords = if first.stage == "mesh" && crate::meshemu::patch() {
+        emit::MESHEMU_ROOT_DWORDS
+    } else {
+        64
+    };
+    if bases.iter().map(|t| t.host.root_dwords()).sum::<u32>() > max_root_dwords {
         return Err(Reason::Root);
     }
-    let candidates = pairs(&options[0], &options[1]);
+    let candidates = pairs(&options[0], &options[1], max_root_dwords);
     if candidates.is_empty() {
         return Err(if options.iter().any(|o| o.len() > 1) {
             Reason::Root
@@ -846,6 +852,7 @@ mod tests {
                 pairs(
                     &options,
                     &choices(&partner.translated().unwrap().host, &mut Census::default()),
+                    64,
                 ),
                 |i, x| {
                     assert_eq!(i, 0);
@@ -910,12 +917,22 @@ mod tests {
         };
         let a = [x(28, 0), x(37, 3)];
         let b = [x(26, 0), x(25, 2)];
-        assert_eq!(pairs(&a, &b)[0], [a[1], b[1]]);
-        assert_eq!(pairs(&a, &[x(27, 0)]).len(), 1);
-        assert!(pairs(&a, &[x(28, 0)]).is_empty());
+        assert_eq!(pairs(&a, &b, 64)[0], [a[1], b[1]]);
+        assert_eq!(pairs(&a, &[x(27, 0)], 64).len(), 1);
+        assert!(pairs(&a, &[x(28, 0)], 64).is_empty());
         assert_eq!(
-            pairs(&[x(26, 0), x(25, 3)], &[x(35, 0), x(42, 8)]),
+            pairs(&[x(26, 0), x(25, 3)], &[x(35, 0), x(42, 8)], 64),
             [[x(25, 3), x(35, 0)]]
+        );
+        // Under meshemu (54-DW mesh root cap), pairs above 54 DW are excluded while <= 54 DW fit.
+        assert!(pairs(&[x(30, 0), x(30, 3)], &[x(26, 0), x(25, 2)], emit::MESHEMU_ROOT_DWORDS).is_empty());
+        assert_eq!(
+            pairs(&[x(28, 0), x(30, 3)], &[x(26, 0), x(25, 2)], emit::MESHEMU_ROOT_DWORDS),
+            [[x(28, 0), x(25, 2)]]
+        );
+        assert_eq!(
+            pairs(&[x(28, 0), x(27, 3)], &[x(26, 0), x(27, 2)], emit::MESHEMU_ROOT_DWORDS),
+            [[x(27, 3), x(27, 2)], [x(27, 3), x(26, 0)]]
         );
     }
     fn mixed() -> HostShader {
@@ -1091,7 +1108,7 @@ mod tests {
                         out
                     );
                     let mut live = s.clone();
-                    assert!(!super::super::replace(bytes, hash, "compute", &mut live, false).unwrap());
+                    assert!(super::super::replace(bytes, hash, "compute", &mut live, false).unwrap().is_none());
                     assert_eq!(live, out);
                 }
                 if matches!(stage, HwStage::Vs | HwStage::Ms) && graphics() {

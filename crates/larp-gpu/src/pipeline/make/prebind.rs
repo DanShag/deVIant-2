@@ -1,16 +1,19 @@
 //! Optional CPU-side startup experiment. Record just SetPipelineState on a
 //! private direct list. Nothing here is submitted or shared with gameplay.
 
+use std::collections::HashSet;
 use std::sync::atomic::Ordering;
-use std::sync::{LazyLock, Mutex, OnceLock};
+use std::sync::{Arc, Condvar, LazyLock, Mutex, OnceLock};
 use std::time::{Duration, Instant};
 
 use anyhow::{Context, Result, ensure};
 use windows::Win32::Graphics::Direct3D12::{
-    D3D12_COMMAND_LIST_TYPE_DIRECT, ID3D12CommandAllocator, ID3D12Device, ID3D12GraphicsCommandList,
+    D3D12_COMMAND_LIST_TYPE_DIRECT, ID3D12CommandAllocator, ID3D12Device,
+    ID3D12GraphicsCommandList, ID3D12PipelineState,
 };
 use windows::core::Interface;
 
+use super::super::host::FirstBind;
 use super::{HostPipeline, Pending, startup_active};
 
 const SLOW: Duration = Duration::from_millis(1);
@@ -208,6 +211,228 @@ pub(super) fn finish() {
     }
 }
 
+/// Bounded queue of mesh PSOs that `meshemu` returned as `null: not converted`
+/// stubs (`MeshemuCorner == 0`) while `meshemu-conv.exe` converts them in the
+/// background. A single low-priority worker touches them on a private,
+/// unsubmitted direct command list so `meshemu`'s synchronous `late-built
+/// emulation` compile happens off the gameplay thin-list replay threads.
+const MESHEMU_STUB_CAP: usize = 512;
+const MESHEMU_STUB_TTL: Duration = Duration::from_secs(90);
+const MESHEMU_STUB_POLL: Duration = Duration::from_millis(500);
+
+fn parse_meshemu_warm(raw: Option<&str>) -> bool {
+    !raw.map(str::trim).is_some_and(|v| {
+        ["0", "off", "false", "no"].iter().any(|off| v.eq_ignore_ascii_case(off))
+    })
+}
+
+fn meshemu_warm_enabled() -> bool {
+    static ON: OnceLock<bool> = OnceLock::new();
+    *ON.get_or_init(|| {
+        let on = parse_meshemu_warm(std::env::var("LARP_MESHEMU_WARM").ok().as_deref());
+        if !on {
+            tracing::info!("meshemu stub warmer: disabled (LARP_MESHEMU_WARM=0)");
+        }
+        on
+    })
+}
+
+struct StubEntry<T> {
+    key: usize,
+    item: T,
+    added: Instant,
+}
+
+struct StubQueue<T> {
+    entries: Vec<StubEntry<T>>,
+    seen: HashSet<usize>,
+    started: bool,
+    warmed_total: u64,
+}
+
+impl<T> Default for StubQueue<T> {
+    fn default() -> Self {
+        Self { entries: Vec::new(), seen: HashSet::new(), started: false, warmed_total: 0 }
+    }
+}
+
+impl<T> StubQueue<T> {
+    fn push(&mut self, key: usize, item: T, now: Instant) -> bool {
+        if self.entries.len() >= MESHEMU_STUB_CAP || !self.seen.insert(key) {
+            return false;
+        }
+        self.entries.push(StubEntry { key, item, added: now });
+        true
+    }
+
+    fn retire(&mut self, key: usize) {
+        self.seen.remove(&key);
+    }
+
+    fn drain_expired(&mut self, now: Instant) -> usize {
+        let before = self.entries.len();
+        let seen = &mut self.seen;
+        self.entries.retain(|e| {
+            let keep = now.saturating_duration_since(e.added) < MESHEMU_STUB_TTL;
+            if !keep {
+                seen.remove(&e.key);
+            }
+            keep
+        });
+        before - self.entries.len()
+    }
+}
+
+struct MeshemuStub {
+    pso: ID3D12PipelineState,
+    name: Arc<str>,
+}
+
+// SAFETY: `ID3D12PipelineState` is free-threaded by D3D12 specification.
+unsafe impl Send for MeshemuStub {}
+
+static STUB_QUEUE: LazyLock<(Mutex<StubQueue<MeshemuStub>>, Condvar)> =
+    LazyLock::new(|| (Mutex::new(StubQueue::default()), Condvar::new()));
+
+pub(super) fn note_meshemu_stub(pso: &ID3D12PipelineState, name: &Arc<str>) {
+    if !crate::meshemu::patch() || !meshemu_warm_enabled() || crate::meshemu::corner(pso) != 0 {
+        return;
+    }
+    let key = pso.as_raw() as usize;
+    let (lock, wake) = &*STUB_QUEUE;
+    let mut queue = lock.lock().unwrap_or_else(|e| e.into_inner());
+    if !queue.push(key, MeshemuStub { pso: pso.clone(), name: name.clone() }, Instant::now()) {
+        return;
+    }
+    let spawn = !queue.started;
+    if spawn {
+        queue.started = true;
+    }
+    drop(queue);
+    if spawn {
+        let _ = std::thread::Builder::new()
+            .name("larp-meshemu-warm".into())
+            .spawn(meshemu_stub_worker);
+    }
+    wake.notify_one();
+}
+
+fn touch_meshemu_stub(idle: Option<Scratch>, pso: &ID3D12PipelineState) -> Result<Scratch> {
+    let mut owner: Option<ID3D12Device> = None;
+    // SAFETY: live PSO; query its actual device (the meshemu proxy device).
+    unsafe { pso.GetDevice(&mut owner) }.context("stub PSO GetDevice")?;
+    let device = owner.context("stub PSO GetDevice returned no device")?;
+    let scratch = if let Some(scratch) = idle {
+        ensure!(device == scratch.device, "stub PSO and warmer list have different devices");
+        // SAFETY: exclusive ownership, closed unsubmitted list.
+        unsafe {
+            scratch.allocator.Reset().context("warmer allocator Reset")?;
+            scratch.list.Reset(&scratch.allocator, None).context("warmer list Reset")?;
+        }
+        scratch
+    } else {
+        // SAFETY: CreateCommandList returns an open list.
+        unsafe {
+            let direct = D3D12_COMMAND_LIST_TYPE_DIRECT;
+            let allocator: ID3D12CommandAllocator =
+                device.CreateCommandAllocator(direct).context("warmer CreateCommandAllocator")?;
+            let list = device
+                .CreateCommandList(0, direct, &allocator, None)
+                .context("warmer CreateCommandList")?;
+            Scratch { list, allocator, device }
+        }
+    };
+    FirstBind::run_locked_raw(pso.as_raw() as usize, || {
+        // SAFETY: open private direct list and live PSO; never submitted.
+        unsafe { scratch.list.SetPipelineState(pso) };
+    });
+    // SAFETY: matches open list above.
+    unsafe { scratch.list.Close() }.context("warmer list Close")?;
+    Ok(scratch)
+}
+
+fn meshemu_stub_worker() {
+    // SAFETY: lower only this background worker's priority so it never
+    // competes with gameplay, thin-list replay, or the frame pacer.
+    unsafe {
+        use windows_sys::Win32::System::Threading::{
+            GetCurrentThread, SetThreadPriority, THREAD_PRIORITY_BELOW_NORMAL,
+        };
+        SetThreadPriority(GetCurrentThread(), THREAD_PRIORITY_BELOW_NORMAL);
+    }
+    let (lock, wake) = &*STUB_QUEUE;
+    let mut scratch: Option<Scratch> = None;
+    loop {
+        let snapshot: Vec<(usize, ID3D12PipelineState, Arc<str>)> = {
+            let mut queue = lock.lock().unwrap_or_else(|e| e.into_inner());
+            loop {
+                queue.drain_expired(Instant::now());
+                if !queue.entries.is_empty() {
+                    break;
+                }
+                // Release private D3D12 scratch list when idle.
+                scratch = None;
+                queue = wake.wait(queue).unwrap_or_else(|e| e.into_inner());
+            }
+            queue
+                .entries
+                .iter()
+                .map(|e| (e.key, e.item.pso.clone(), e.item.name.clone()))
+                .collect()
+        };
+        let mut promoted: Vec<usize> = Vec::new();
+        let mut built_here: u64 = 0;
+        let mut max_ms: u64 = 0;
+        let mut last_name: Option<Arc<str>> = None;
+        for (key, pso, name) in snapshot {
+            if crate::meshemu::corner(&pso) != 0 {
+                promoted.push(key);
+                continue;
+            }
+            let t0 = Instant::now();
+            match touch_meshemu_stub(scratch.take(), &pso) {
+                Ok(s) => scratch = Some(s),
+                Err(error) => {
+                    tracing::warn!(?error, "meshemu stub warmer: stopping after D3D12 error");
+                    return;
+                }
+            }
+            if crate::meshemu::corner(&pso) != 0 {
+                let ms = t0.elapsed().as_millis() as u64;
+                max_ms = max_ms.max(ms);
+                built_here += 1;
+                last_name = Some(name);
+                promoted.push(key);
+            }
+        }
+        if !promoted.is_empty() {
+            let mut queue = lock.lock().unwrap_or_else(|e| e.into_inner());
+            for key in &promoted {
+                queue.retire(*key);
+            }
+            queue.entries.retain(|e| !promoted.contains(&e.key));
+            queue.warmed_total += built_here;
+            let remaining = queue.entries.len();
+            let total = queue.warmed_total;
+            drop(queue);
+            if built_here > 0 {
+                tracing::info!(
+                    built = built_here,
+                    total,
+                    max_ms,
+                    remaining,
+                    last = last_name.as_deref().unwrap_or(""),
+                    "meshemu stub warmer: late-built mesh PSOs in background"
+                );
+            }
+        }
+        let guard = lock.lock().unwrap_or_else(|e| e.into_inner());
+        if !guard.entries.is_empty() {
+            let _ = wake.wait_timeout(guard, MESHEMU_STUB_POLL);
+        }
+    }
+}
+
 #[cfg(test)]
 mod tests {
     use super::*;
@@ -224,5 +449,25 @@ mod tests {
         assert_eq!(totals.max_set, SLOW);
         assert_eq!(totals.set_time, SLOW + SLOW / 2);
         assert_eq!(totals.worker_time, SLOW * 4);
+    }
+
+    #[test]
+    fn meshemu_stub_queue_dedups_caps_and_expires() {
+        assert!(parse_meshemu_warm(None));
+        assert!(parse_meshemu_warm(Some("1")));
+        assert!(!parse_meshemu_warm(Some("0")));
+        assert!(!parse_meshemu_warm(Some(" off ")));
+
+        let t = Instant::now();
+        let mut q: StubQueue<u32> = StubQueue::default();
+        assert!(q.push(10, 1, t));
+        assert!(!q.push(10, 2, t), "duplicate key ignored");
+        assert!(q.push(20, 3, t + Duration::from_secs(50)));
+        assert_eq!(q.drain_expired(t + Duration::from_secs(60)), 0);
+        assert_eq!(q.drain_expired(t + MESHEMU_STUB_TTL), 1);
+        assert_eq!(q.entries.len(), 1);
+        assert_eq!(q.entries[0].key, 20);
+        // Expired key can be re-queued cleanly if seen again.
+        assert!(q.push(10, 4, t + MESHEMU_STUB_TTL));
     }
 }

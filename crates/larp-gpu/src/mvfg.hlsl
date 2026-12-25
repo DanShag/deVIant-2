@@ -69,22 +69,55 @@ float2 mB(int2 q) { return mv_of(mvB, clamp(q, int2(0, 0), int2(rsz) - 1), vscal
 float2 mA(int2 q) { return mv_of(mvA, clamp(q, int2(0, 0), int2(rszA) - 1), vscaleA); }
 
 #if PASS == 1 // ---------------- prep: dilate B's motion by nearest depth ----------------
-[numthreads(8, 8, 1)] void main(uint3 id : SV_DispatchThreadID)
+// Cooperative 12x12 tile in LDS (1,728 B/CTA) covers the 8x8 CTA plus the 2-texel apron needed by
+// both the 3x3 nearest-depth dilation and the 17-tap edge disambiguation: ~11x fewer global texture
+// loads and no per-thread ms[17]/ds[17] local-memory arrays on GP104 Pascal.
+groupshared float3 tile[12][12]; // xy = mB(q), z = rzB(q)
+
+[numthreads(8, 8, 1)] void main(
+    uint3 id : SV_DispatchThreadID,
+    uint3 gid : SV_GroupID,
+    uint3 gtid : SV_GroupThreadID,
+    uint gidx : SV_GroupIndex)
 {
+    const int2 base = int2(gid.xy) * 8 - int2(2, 2);
+    {
+        const uint i0 = gidx;
+        const int2 l0 = int2(i0 % 12u, i0 / 12u);
+        const int2 q0 = base + l0;
+        tile[l0.y][l0.x] = float3(mB(q0), rzB(q0));
+
+        const uint i1 = gidx + 64u;
+        const int2 l1 = int2(i1 % 12u, i1 / 12u);
+        const int2 q1 = base + l1;
+        tile[l1.y][l1.x] = float3(mB(q1), rzB(q1));
+
+        if (gidx < 16u)
+        {
+            const uint i2 = gidx + 128u;
+            const int2 l2 = int2(i2 % 12u, i2 / 12u);
+            const int2 q2 = base + l2;
+            tile[l2.y][l2.x] = float3(mB(q2), rzB(q2));
+        }
+    }
+    GroupMemoryBarrierWithGroupSync();
+
     const int2 o = int2(id.xy);
     if (o.x >= int(rsz.x) || o.y >= int(rsz.y))
         return;
+    const int2 c = int2(gtid.xy) + int2(2, 2);
     float bd = -1.0;
     float2 bm = float2(0.0, 0.0);
+    [unroll]
     for (int dy = -1; dy <= 1; ++dy)
+        [unroll]
         for (int dx = -1; dx <= 1; ++dx)
         {
-            const int2 q = o + int2(dx, dy);
-            const float d = rzB(q);
-            if (d > bd)
+            const float3 s = tile[c.y + dy][c.x + dx];
+            if (s.z > bd)
             {
-                bd = d;
-                bm = mB(q);
+                bd = s.z;
+                bm = s.xy;
             }
         }
     // An object's edge texels carry a mix of its motion and the background's; they scattered half-way into the gap
@@ -92,36 +125,56 @@ float2 mA(int2 q) { return mv_of(mvA, clamp(q, int2(0, 0), int2(rszA) - 1), vsca
     // texels about as near as the nearest, the one whose motion differs most from that farther thing's.
     if (bd > 0.0 && (flags & F_NOEDGE) == 0u)
     {
-        const int2 DIRS[8] = { int2(1, 0), int2(1, 1), int2(0, 1), int2(-1, 1), int2(-1, 0), int2(-1, -1), int2(0, -1), int2(1, -1) };
-        float2 ms[17];
-        float ds[17];
+        const int2 OFF16[16] = {
+            int2(1, 0), int2(1, 1), int2(0, 1), int2(-1, 1),
+            int2(-1, 0), int2(-1, -1), int2(0, -1), int2(1, -1),
+            int2(2, 0), int2(2, 2), int2(0, 2), int2(-2, 2),
+            int2(-2, 0), int2(-2, -2), int2(0, -2), int2(2, -2)
+        };
         float fd = 1e30;
         float2 fm = float2(0.0, 0.0);
-        for (int i = 0; i < 17; ++i)
+        [unroll]
+        for (int i = 0; i < 16; ++i)
         {
-            const int2 q = o + (i == 0 ? int2(0, 0) : DIRS[(i - 1) & 7] * (1 + ((i - 1) >> 3)));
-            ms[i] = mB(q);
-            ds[i] = rzB(q);
-            if (i > 0 && max(ds[i], 0.0) < fd)
+            const float3 s = tile[c.y + OFF16[i].y][c.x + OFF16[i].x];
+            const float d0 = max(s.z, 0.0);
+            if (d0 < fd)
             {
-                fd = max(ds[i], 0.0);
-                fm = ms[i];
+                fd = d0;
+                fm = s.xy;
             }
         }
         const float zn = meters(bd), zf = meters(fd);
         if (zf > zn * 1.2 + 0.1)
         {
+            const float dmin = bd * 0.9;
             float best = -1.0;
-            for (int j = 0; j < 17; ++j)
-                if (ds[j] > bd * 0.9)
+            const float3 s0 = tile[c.y][c.x];
+            if (s0.z > dmin)
+            {
+                const float2 dm = s0.xy - fm;
+                const float e = dot(dm, dm);
+                if (e > best)
                 {
-                    const float e = length(ms[j] - fm);
+                    best = e;
+                    bm = s0.xy;
+                }
+            }
+            [unroll]
+            for (int j = 0; j < 16; ++j)
+            {
+                const float3 s = tile[c.y + OFF16[j].y][c.x + OFF16[j].x];
+                if (s.z > dmin)
+                {
+                    const float2 dm = s.xy - fm;
+                    const float e = dot(dm, dm);
                     if (e > best)
                     {
                         best = e;
-                        bm = ms[j];
+                        bm = s.xy;
                     }
                 }
+            }
         }
     }
     dil[o] = float4(bm, max(bd, 0.0), 1.0);
@@ -248,15 +301,27 @@ float4 out_of(float3 c, float a)
 }
 // is a texel next to this one clearly nearer than zP? (a background sample taken right beside something nearer
 // carries its color: soft edges)
-bool near_edge(bool inA_, int2 q, float zP)
+bool near_edge_fallback(bool inA_, int2 q, float z_thresh)
 {
     for (int k = 0; k < 4; ++k)
     {
         const int2 n = q + (k == 0 ? int2(1, 0) : k == 1 ? int2(-1, 0) : k == 2 ? int2(0, 1) : int2(0, -1));
-        if (meters(inA_ ? rzA(n) : rzB(n)) < zP * 0.8 - 0.1)
+        if (meters(inA_ ? rzA(n) : rzB(n)) < z_thresh)
             return true;
     }
     return false;
+}
+// For 0 < z_thresh <= 1e5, meters(rz) < z_thresh is strictly equivalent to rz > rz_cut
+// (reverse-Z monotonic decreasing on rz > 0, and rz <= 0 maps to 1e5 >= z_thresh).
+// Batching all 4 neighbor loads without per-tap branches lets GP104 overlap texture latency
+// and avoids 8 meters() divisions per pixel at output resolution.
+bool near_edge_rz(bool inA_, int2 q, float rz_cut)
+{
+    const float d0 = inA_ ? rzA(q + int2(1, 0)) : rzB(q + int2(1, 0));
+    const float d1 = inA_ ? rzA(q + int2(-1, 0)) : rzB(q + int2(-1, 0));
+    const float d2 = inA_ ? rzA(q + int2(0, 1)) : rzB(q + int2(0, 1));
+    const float d3 = inA_ ? rzA(q + int2(0, -1)) : rzB(q + int2(0, -1));
+    return max(max(d0, d1), max(d2, d3)) > rz_cut;
 }
 [numthreads(8, 8, 1)] void main(uint3 id : SV_DispatchThreadID)
 {
@@ -355,13 +420,15 @@ bool near_edge(bool inA_, int2 q, float zP)
     bool visA = inA;
     float softA = 1.0; // A's share, lowered step by step as A's own motion disagrees (a hard switch showed as outlines)
     float2 mA_land = float2(1e4, 1e4); // A's own motion where the A sample lands (unknown: huge)
+    float zP = 0.0;
     const bool visB0 = !hole && inB;
     if (visA)
     {
         // is the point hidden in A by something nearer, or did A show something much farther there?
         const int2 ra = clamp(int2(qA / scA), int2(0, 0), int2(rszA) - 1);
         mA_land = mA(ra);
-        const float zA = meters(rzA(ra)), zP = meters(v.z);
+        const float zA = meters(rzA(ra));
+        zP = meters(v.z);
         // the far limit grows with the motion: a road rushing at the camera is 2-3 m farther in A than in B
         const float far_k = (flags & F_NOCORE) == 0u ? length(m) / 150.0 : 0.0;
         visA = zA > zP * 0.97 - 0.05 && zA < zP * (1.3 + far_k) + 1.0;
@@ -372,19 +439,34 @@ bool near_edge(bool inA_, int2 q, float zP)
             softA = 1.0 - saturate((length(mA_land - v.xy) - lim_m) / (0.5 * lim_m));
         }
     }
-    const float dA0 = rzA(int2(float2(p) / scA));
     bool visB = visB0;
     // the character's outline as a hairline in the sky on both sides on camera turns: one sample lands right beside
     // the character in its frame and carries the soft edge; the other frame has a clean sample: use that one alone
     if (visA && visB && (flags & F_NOFRINGE) == 0u)
     {
-        const float zE = meters(v.z);
-        const bool eA = near_edge(true, int2(qA / scA), zE);
-        const bool eB = near_edge(false, int2(qB / sc), zE);
-        if (eA && !eB)
-            visA = false;
-        else if (eB && !eA)
-            visB = false;
+        const float z_thresh = zP * 0.8 - 0.1;
+        if (z_thresh > 0.0)
+        {
+            bool eA, eB;
+            if (z_thresh <= 1e5)
+            {
+                const float n = min(nearp, farp), f = max(nearp, farp);
+                const float rz_cut = max(
+                    (f > 1e6 || f <= n) ? (n / z_thresh) : ((n * f / z_thresh - n) / (f - n)),
+                    0.0);
+                eA = near_edge_rz(true, int2(qA / scA), rz_cut);
+                eB = near_edge_rz(false, int2(qB / sc), rz_cut);
+            }
+            else
+            {
+                eA = near_edge_fallback(true, int2(qA / scA), z_thresh);
+                eB = near_edge_fallback(false, int2(qB / sc), z_thresh);
+            }
+            if (eA && !eB)
+                visA = false;
+            else if (eB && !eA)
+                visB = false;
+        }
     }
     // near the edge of the frame a sample fades out, so the line where one frame stops having the scene does not show
     const float few = (flags & F_NOCORE) == 0u ? 200.0 : 48.0;
@@ -451,8 +533,13 @@ bool near_edge(bool inA_, int2 q, float zP)
     if (offB && inA && length(mA_land) * sc.x < 24.0 && length(mA_land - v.xy) > 0.6 * length(v.xy))
         o = a0 * (1.0 - t) + b0 * t;
     // a thin near thing (a pole, a wire) passing between its places in A and B: both frames show the far background
-    const float z0 = min(meters(dA0), meters(rzB(r)));
-    const bool thin = visA && visB && z0 > 15.0 && meters(v.z) < z0 * 0.9;
+    bool thin = false;
+    if (visA && visB)
+    {
+        const float dA0 = rzA(int2(float2(p) / scA));
+        const float z0 = min(meters(dA0), meters(rzB(r)));
+        thin = z0 > 15.0 && zP < z0 * 0.9;
+    }
     // text that is not in the title's interface plane (subtitles): the place and at least three of its four neighbors
     // 2 px away unchanged between A and B
     bool text_here = false;

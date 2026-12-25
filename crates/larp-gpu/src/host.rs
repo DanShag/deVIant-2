@@ -3530,7 +3530,8 @@ pub(crate) const HITCH_ADAPTIVE_WAIT: usize = 11;
 pub(crate) const HITCH_FG_LOCK: usize = 12;
 pub(crate) const HITCH_FG_SUBMIT: usize = 13;
 pub(crate) const HITCH_FG_PRESENT: usize = 14;
-const HITCH_SLOTS: usize = HITCH_FG_PRESENT + 1;
+pub(crate) const HITCH_FG_PACER_PRESENT: usize = 15;
+const HITCH_SLOTS: usize = HITCH_FG_PACER_PRESENT + 1;
 static HITCH_US: [AtomicU64; HITCH_SLOTS] = [const { AtomicU64::new(0) }; HITCH_SLOTS];
 static HITCH_DRAWN_PREV: std::sync::atomic::AtomicU64 = std::sync::atomic::AtomicU64::new(0);
 static HITCH_CARD_COPIES_PREV: AtomicU64 = AtomicU64::new(0);
@@ -4085,6 +4086,12 @@ pub fn require_gameplay_device() -> Result<(), &'static str> {
             let _ = HEAP_SCATTER.get_or_init(|| HeapScatter::init(host));
         }
         fedscatter::prewarm(host);
+        if crate::dlssfg::mvfg_selected_at_start() {
+            let dev = host.device.clone();
+            let _ = std::thread::Builder::new()
+                .name("larp-mvfg-prewarm".into())
+                .spawn(move || crate::mvfg::prewarm(&dev));
+        }
     });
     Ok(())
 }
@@ -22577,6 +22584,7 @@ impl Meter {
                     fg_lock_ms = format_args!("{:.1}", h_us[HITCH_FG_LOCK] as f64 / 1e3),
                     fg_submit_ms = format_args!("{:.1}", h_us[HITCH_FG_SUBMIT] as f64 / 1e3),
                     fg_present_ms = format_args!("{:.1}", h_us[HITCH_FG_PRESENT] as f64 / 1e3),
+                    fg_pacer_present_ms = format_args!("{:.1}", h_us[HITCH_FG_PACER_PRESENT] as f64 / 1e3),
                     draws = frame_draws,
                     card_copies = frame_card_copies,
                     card_barriers = frame_card_barriers,
@@ -22964,6 +22972,7 @@ impl Meter {
                 making = crate::pipeline::making(),
             );
             crate::cardzones::report();
+            crate::dlssfg::pacing_line();
             crate::draw::shadow_line(frames);
             if let Some(report) = ON_EVERY_REPORT.get() {
                 report();

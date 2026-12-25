@@ -9210,7 +9210,7 @@ impl State {
             if plan.memory && !plan.structures && !crate::rt::walks_unbuilt(&stage.shader.hash) {
                 return false;
             }
-            STORES.set(t.stores);
+            STORES.set(t.writes_buffers());
             #[cfg(feature = "diagnostics")]
             crate::nullviews::begin();
             // A stage that reads a view descriptor through a table reads
@@ -9242,8 +9242,8 @@ impl State {
             }
             // What the shader stores through root views and raw addresses is
             // copied back into title memory afterwards.
-            let writes = t.stores;
-            writes_or_replaced |= writes || t.replaced;
+            let writes = t.writes_buffers();
+            writes_or_replaced |= writes;
             // Title memory by address: what the shader finds it by.
             let memory = if plan.memory {
                 // A shader that stores only through its views declares no copy of title memory
@@ -10555,7 +10555,7 @@ impl State {
         let mut stores = false;
         for stage in &p.stages {
             let t = stage.translated();
-            stores |= t.stores || t.stores_images;
+            stores |= t.writes_buffers() || t.writes_images();
             for &(slot, _) in &stage.root_uavs {
                 if slot >= larp_shader::emit::sites::SLOT_RTAS {
                     continue;
@@ -10668,18 +10668,15 @@ impl State {
             p.stages.first().is_some_and(|stage| {
                 let shader = stage.translated();
                 if crate::host::twin_versioning() {
-                    // Non-replaced compute shaders that write only buffers (`!stores_images`)
+                    // Shaders that write only buffers (`!writes_images()`)
                     // cannot alter any depth texture or colour twin (`RWTexture2D`).
-                    !(shader.replaced || shader.stores_images)
+                    !shader.writes_images()
                 } else {
-                    !(shader.replaced || shader.stores || shader.stores_images)
+                    !(shader.writes_buffers() || shader.writes_images())
                 }
             })
         });
-        if p.stages.iter().any(|s| {
-            let t = s.translated();
-            t.stores || t.replaced
-        }) {
+        if p.stages.iter().any(|s| s.translated().writes_buffers()) {
             self.rect_indirect_cache = None;
             list.bump_indirect_epoch();
         }
@@ -10818,19 +10815,7 @@ impl State {
             // then misses it.
             if offset.is_multiple_of(8) {
                 let entry = offset / 8;
-                let (singles, bundle) = match kind {
-                    ResourceType::Uav => (&stage.promoted_table_uavs, &stage.promoted_uav_bundle),
-                    _ => (&stage.promoted_table_srvs, &stage.promoted_bundle),
-                };
-                let shape = singles
-                    .iter()
-                    .find_map(|&(_, s, e, shape, _)| ((s, e) == (slot, entry)).then_some(shape))
-                    .or_else(|| {
-                        bundle.as_ref()?.entries.iter().find_map(|&(_, _, s, e, shape)| {
-                            ((s, e) == (slot, entry)).then_some(shape)
-                        })
-                    });
-                if let Some(encoded_shape) = shape {
+                if let Some(encoded_shape) = promoted_stage_shape(stage, kind, slot, entry) {
                     use crate::descriptor::{DecodedRecord, record_from_words, stage};
                     let heap_key = std::ptr::from_ref(heap) as usize;
                     if self.heaps[0] == 0 || !std::ptr::eq(heap, crate::descriptor::heap(self.heaps[0] as This)) {
@@ -18108,6 +18093,35 @@ pub(crate) fn depth_bounds(list: &HostList, min: f32, max: f32) {
     }
 }
 
+/// Returns the encoded descriptor shape for a promoted table entry on `stage`,
+/// checking standalone promoted views, bundle entries, and inline-promoted views
+/// (`InlinePlan::views`).
+#[inline]
+fn promoted_stage_shape(
+    stage: &crate::pipeline::host::Stage,
+    kind: ResourceType,
+    slot: u8,
+    entry: u32,
+) -> Option<u8> {
+    let (singles, bundle) = match kind {
+        ResourceType::Uav => (&stage.promoted_table_uavs, &stage.promoted_uav_bundle),
+        _ => (&stage.promoted_table_srvs, &stage.promoted_bundle),
+    };
+    singles
+        .iter()
+        .find_map(|&(_, s, e, shape, _)| ((s, e) == (slot, entry)).then_some(shape))
+        .or_else(|| {
+            bundle.as_ref()?.entries.iter().find_map(|&(_, _, s, e, shape)| {
+                ((s, e) == (slot, entry)).then_some(shape)
+            })
+        })
+        .or_else(|| {
+            stage.plan.inline.as_ref()?.views.iter().find_map(|v| {
+                (v.kind == kind && v.slot == slot && v.entry == entry).then_some(v.shape)
+            })
+        })
+}
+
 #[cfg(test)]
 mod tests {
     use super::*;
@@ -23643,5 +23657,84 @@ mod promoted_stage_cache_tests {
         sent.begin(false, (2, 0, 0, 0));
         assert_eq!(sent.valid[0], 0);
         assert_eq!(sent.slot_kind(false, 5), None);
+    }
+
+    #[test]
+    fn ambient_promoted_stage_shape_resolves_table_bundle_and_inline_v2_views() {
+        use crate::descriptor::host::UAV_SHAPE;
+        use crate::pipeline::host::{BundlePlan, InlinePlan, InlineView, Stage};
+
+        let mut stage = Stage::test_stage("compute", "ambient_inline_v2", None);
+        // Drop the extra Arc<Plan> held by the original Shader::translated so
+        // `stage.plan` becomes uniquely owned and mutable in this unit test.
+        let dummy = Stage::test_stage("compute", "ambient_inline_v2_dummy", None);
+        stage.shader = dummy.shader;
+
+        // 1. Non-inline UAV & SRV resolution (singles + bundle entries).
+        stage.promoted_table_uavs = vec![(0xFF, 1, 22, 0x82, 10)];
+        stage.promoted_table_srvs = vec![(0xFF, 0, 58, 0x02, 11)];
+        stage.promoted_uav_bundle = Some(BundlePlan {
+            param: 12,
+            count: 1,
+            entries: vec![(0, 0xFF, 1, 4, 0x84)],
+        });
+        stage.promoted_bundle = Some(BundlePlan {
+            param: 13,
+            count: 1,
+            entries: vec![(0, 0xFF, 0, 125, 0x05)],
+        });
+        Arc::get_mut(&mut stage.plan).unwrap().inline = None;
+
+        assert_eq!(promoted_stage_shape(&stage, ResourceType::Uav, 1, 22), Some(0x82));
+        assert_eq!(promoted_stage_shape(&stage, ResourceType::Srv, 0, 58), Some(0x02));
+        assert_eq!(promoted_stage_shape(&stage, ResourceType::Uav, 1, 4), Some(0x84));
+        assert_eq!(promoted_stage_shape(&stage, ResourceType::Srv, 0, 125), Some(0x05));
+        assert_eq!(promoted_stage_shape(&stage, ResourceType::Srv, 1, 22), None);
+        assert_eq!(promoted_stage_shape(&stage, ResourceType::Uav, 0, 58), None);
+
+        // 2. Inline-V2-promoted UAV & SRV resolution with empty promoted_table_*.
+        stage.promoted_table_uavs.clear();
+        stage.promoted_table_srvs.clear();
+        stage.promoted_uav_bundle = None;
+        stage.promoted_bundle = None;
+
+        let (rad_slot, rad_offset) = crate::ambient::RADIANCE;
+        let rad_entry = rad_offset / 8;
+        assert_eq!((rad_slot, rad_entry), (1, 2));
+
+        Arc::get_mut(&mut stage.plan).unwrap().inline = Some(Box::new(InlinePlan {
+            v2: true,
+            views: Box::new([
+                InlineView {
+                    slot: 0,
+                    entry: 58,
+                    index: 4,
+                    shape: 0x02,
+                    kind: ResourceType::Srv,
+                    fed: false,
+                },
+                InlineView {
+                    slot: rad_slot,
+                    entry: rad_entry,
+                    index: 5,
+                    shape: 0x82,
+                    kind: ResourceType::Uav,
+                    fed: false,
+                },
+            ]),
+            reads: Box::new([ViewUse { slot: 0, entry: 58, input: 0 }]),
+            tables: 2,
+        }));
+
+        let uav_shape = promoted_stage_shape(&stage, ResourceType::Uav, rad_slot, rad_entry);
+        assert_eq!(uav_shape, Some(0x82));
+        assert_eq!((uav_shape.unwrap() & 0x3F) | UAV_SHAPE, (0x82 & 0x3F) | UAV_SHAPE);
+        assert_eq!(promoted_stage_shape(&stage, ResourceType::Srv, 0, 58), Some(0x02));
+
+        // 3. Mismatched (kind, slot, entry) returns None.
+        assert_eq!(promoted_stage_shape(&stage, ResourceType::Srv, rad_slot, rad_entry), None);
+        assert_eq!(promoted_stage_shape(&stage, ResourceType::Uav, 0, 58), None);
+        assert_eq!(promoted_stage_shape(&stage, ResourceType::Uav, 0, rad_entry), None);
+        assert_eq!(promoted_stage_shape(&stage, ResourceType::Uav, rad_slot, rad_entry + 1), None);
     }
 }

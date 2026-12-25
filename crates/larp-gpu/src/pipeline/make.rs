@@ -677,6 +677,11 @@ impl Pending {
             if self.drawn.enabled && let Some(pipeline) = &made {
                 index_pipeline_name(&pipeline.name);
             }
+            if let Some(pipeline) = &made
+                && pipeline.mesh
+            {
+                prebind::note_meshemu_stub(&pipeline.pso, &pipeline.name);
+            }
             let _ = self.made.set(made);
             // Full fence before reading `DONE_WAITERS` in `notify_done` so a waiter
             // that increments `DONE_WAITERS` before re-checking `self.made.get()`

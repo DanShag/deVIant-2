@@ -20,8 +20,9 @@
 //! [`interface`] is a pass of the same shader for any generator given the title's picture without its interface
 //! ([`crate::hudless`]): it puts the interface back, unmoved, over the frames generated from such pictures.
 
+use std::any::Any;
 use std::sync::atomic::{AtomicU32, Ordering::Relaxed};
-use std::sync::{Mutex, OnceLock};
+use std::sync::{Arc, Mutex, OnceLock};
 
 use windows::Win32::Graphics::Direct3D12::*;
 use windows::Win32::Graphics::Dxgi::Common::*;
@@ -123,6 +124,10 @@ pub(crate) struct Frame<'a> {
     /// Our copies of the frame's depth and motion vectors, in the state of a shader's read outside the pixel stage.
     pub depth: &'a ID3D12Resource,
     pub vectors: &'a ID3D12Resource,
+    /// Optional shared owner that keeps `depth` and `vectors` immutable in their pool while held as the next
+    /// frame's history. When `Some`, MVFG swaps references zero-copy instead of copying both textures every frame,
+    /// returning the displaced previous owner for the caller to retire behind its command list's fence.
+    pub inputs_hold: Option<Arc<dyn Any + Send + Sync>>,
     /// The title's picture, in the same state; and the generated ones' textures, in the state of unordered access.
     /// Each is left as it was.
     pub picture: &'a ID3D12Resource,
@@ -258,10 +263,26 @@ impl Shared {
     }
 }
 
-/// The frame before: our copies of its picture, depth and motion vectors, the part of the latter in use and their
-/// scale; `valid` once a generation has copied them.
+/// Zero-copy reference to the previous frame's pooled depth and motion-vector copies, pinned by `hold` until
+/// replaced and returned to the caller for fence-guarded retirement.
+struct BorrowedInputs {
+    depth: ID3D12Resource,
+    vectors: ID3D12Resource,
+    hold: Arc<dyn Any + Send + Sync>,
+}
+
+/// Pre-compiles MVFG's eight compute passes off the gameplay present thread so the
+/// first generated frame does not stall for ~850 ms inside `D3DCompile`.
+pub(crate) fn prewarm(device: &ID3D12Device) {
+    let _ = shared(device);
+}
+
+/// The frame before: our copy of its picture, its depth and motion vectors (zero-copy when the caller passes
+/// [`Frame::inputs_hold`], else our own copies), the part of the latter in use and their scale; `valid` once a
+/// generation has recorded them.
 struct History {
     picture: ID3D12Resource,
+    borrowed: Option<BorrowedInputs>,
     depth: Option<ID3D12Resource>,
     vectors: Option<ID3D12Resource>,
     render: [u32; 2],
@@ -391,6 +412,7 @@ impl Context {
             level_size,
             history: Mutex::new(History {
                 picture,
+                borrowed: None,
                 depth: None,
                 vectors: None,
                 render: [0, 0],
@@ -402,8 +424,13 @@ impl Context {
     }
 
     /// Records the generation of `f.outputs.len()` frames between the frame before and `f`'s picture on `list`,
-    /// at even steps; Err: what failed.
-    pub(crate) fn generate(&self, list: &ID3D12GraphicsCommandList, f: &Frame) -> Result<(), String> {
+    /// at even steps. Returns an optional previously-held zero-copy input handle that the caller must keep alive
+    /// until `list` finishes on the GPU.
+    pub(crate) fn generate(
+        &self,
+        list: &ID3D12GraphicsCommandList,
+        f: &Frame,
+    ) -> Result<Option<Box<dyn Any + Send>>, String> {
         let host = crate::host::host().ok_or("no host device")?;
         let device = &host.device;
         let shared = shared(device)?;
@@ -415,34 +442,47 @@ impl Context {
         }
         let count = f.outputs.len().min(MOST as usize);
         if count == 0 {
-            return Ok(());
+            return Ok(None);
         }
         let mut history = self.history.lock().unwrap_or_else(|e| e.into_inner());
-        // Our copies of the frame's depth and motion vectors for the next generation: like the inputs, made again
-        // when theirs change.
-        let like = |r: &ID3D12Resource| {
-            // SAFETY: a live resource.
-            let mut d = unsafe { r.GetDesc() };
-            d.Alignment = 0;
-            d.Flags &= D3D12_RESOURCE_FLAG_ALLOW_DEPTH_STENCIL;
-            d
+        let zero_copy_inputs = f.inputs_hold.is_some();
+        let (depth_a, vectors_a, has_inputs_a) = if zero_copy_inputs {
+            // Release any unused owned scratch copies if a caller ever transitions to zero-copy.
+            history.depth = None;
+            history.vectors = None;
+            match history.borrowed.as_ref() {
+                Some(prev) => (&prev.depth, &prev.vectors, true),
+                // First frame: `show_b` is forced below so t4/t5 are never read, only bound validly.
+                None => (f.depth, f.vectors, false),
+            }
+        } else {
+            history.borrowed = None;
+            // Fallback when the caller provides no shared pool owner: own scratch copies made again on shape change.
+            let like = |r: &ID3D12Resource| {
+                // SAFETY: a live resource.
+                let mut d = unsafe { r.GetDesc() };
+                d.Alignment = 0;
+                d.Flags &= D3D12_RESOURCE_FLAG_ALLOW_DEPTH_STENCIL;
+                d
+            };
+            let fits = |ours: &Option<ID3D12Resource>, theirs: &ID3D12Resource| {
+                ours.as_ref().is_some_and(|o| {
+                    // SAFETY: live resources.
+                    let (a, b) = unsafe { (o.GetDesc(), theirs.GetDesc()) };
+                    (a.Width, a.Height, a.Format) == (b.Width, b.Height, b.Format)
+                })
+            };
+            if !fits(&history.depth, f.depth) || !fits(&history.vectors, f.vectors) {
+                history.depth = Some(make_resource(&like(f.depth), HISTORY_REST, "the depth before")?);
+                history.vectors = Some(make_resource(&like(f.vectors), HISTORY_REST, "the motion vectors before")?);
+                history.valid = false;
+            }
+            let (Some(d), Some(v)) = (history.depth.as_ref(), history.vectors.as_ref()) else {
+                return Err("no copies of the frame before".to_owned());
+            };
+            (d, v, history.valid)
         };
-        let fits = |ours: &Option<ID3D12Resource>, theirs: &ID3D12Resource| {
-            ours.as_ref().is_some_and(|o| {
-                // SAFETY: live resources.
-                let (a, b) = unsafe { (o.GetDesc(), theirs.GetDesc()) };
-                (a.Width, a.Height, a.Format) == (b.Width, b.Height, b.Format)
-            })
-        };
-        if !fits(&history.depth, f.depth) || !fits(&history.vectors, f.vectors) {
-            history.depth = Some(make_resource(&like(f.depth), HISTORY_REST, "the depth before")?);
-            history.vectors = Some(make_resource(&like(f.vectors), HISTORY_REST, "the motion vectors before")?);
-            history.valid = false;
-        }
-        let (Some(depth_a), Some(vectors_a)) = (history.depth.as_ref(), history.vectors.as_ref()) else {
-            return Err("no copies of the frame before".to_owned());
-        };
-        let show_b = !history.valid || f.reset;
+        let show_b = !history.valid || !has_inputs_a || f.reset;
         let mut flags = switches();
         if f.depth_inverted {
             flags |= F_DEPTH_INVERTED;
@@ -535,13 +575,6 @@ impl Context {
         }
 
         let groups = |s: [u32; 2]| (s[0].div_ceil(8), s[1].div_ceil(8));
-        let all_uav = D3D12_RESOURCE_BARRIER {
-            Type: D3D12_RESOURCE_BARRIER_TYPE_UAV,
-            Flags: D3D12_RESOURCE_BARRIER_FLAG_NONE,
-            Anonymous: D3D12_RESOURCE_BARRIER_0 {
-                UAV: std::mem::ManuallyDrop::new(D3D12_RESOURCE_UAV_BARRIER { pResource: std::mem::ManuallyDrop::new(None) }),
-            },
-        };
         // SAFETY: an open list; our heap, root signature and pipelines, live for the run; tables written above;
         // resources that live at least as long as the list (the context's, kept by the caller until its lists have
         // run; the caller's inputs and pictures, likewise).
@@ -552,33 +585,26 @@ impl Context {
                 list.SetComputeRootDescriptorTable(1, table);
                 let (x, y) = groups(size);
                 list.Dispatch(x, y, 1);
-                list.ResourceBarrier(std::slice::from_ref(&all_uav));
             };
             list.SetDescriptorHeaps(&[Some(shared.views.clone())]);
             list.SetComputeRootSignature(&shared.root);
-            if !show_b {
-                dispatch(PREP, tables[0], &base, f.render);
-            }
-            for (k, &table) in tables.iter().enumerate() {
+            for_each_generate_step(show_b, count, |step| {
                 let mut c = base;
-                c.t = (k + 1) as f32 / (count + 1) as f32;
-                if !show_b {
-                    dispatch(CLEAR, table, &c, f.render);
-                    dispatch(KEYS, table, &c, f.render);
-                    dispatch(SCATTER, table, &c, f.render);
-                    for l in 0..LEVELS {
-                        c.level = l as u32;
-                        dispatch(DOWN, table, &c, self.level_size[l + 1]);
-                    }
-                    for l in (0..LEVELS).rev() {
-                        c.level = l as u32;
-                        dispatch(UP, table, &c, self.level_size[l]);
-                    }
-                    c.level = 0;
+                if let Some(k) = step.frame_index {
+                    c.t = (k + 1) as f32 / (count + 1) as f32;
                 }
-                dispatch(RESOLVE, table, &c, f.size);
-            }
-            // This frame becomes the frame before.
+                c.level = step.level as u32;
+                let size = match step.size_kind {
+                    SizeKind::Render => f.render,
+                    SizeKind::Output => f.size,
+                    SizeKind::Level(l) => self.level_size[l],
+                };
+                emit_uav_barriers(list, &step.pre_barriers, |t| resolve_target(self, f, t));
+                dispatch(step.pass, tables[step.table_index], &c, size);
+                emit_uav_barriers(list, &step.post_barriers, |t| resolve_target(self, f, t));
+            });
+            // This frame becomes the frame before. Depth and motion vectors swap zero-copy when the caller passed
+            // `inputs_hold`, avoiding two full-frame CopyResource calls and four barriers every frame.
             let copy = |from: &ID3D12Resource, to: &ID3D12Resource| {
                 list.ResourceBarrier(&[
                     transition(from, D3D12_RESOURCE_STATE_NON_PIXEL_SHADER_RESOURCE, D3D12_RESOURCE_STATE_COPY_SOURCE),
@@ -591,14 +617,170 @@ impl Context {
                 ]);
             };
             copy(f.picture, &history.picture);
-            copy(f.depth, depth_a);
-            copy(f.vectors, vectors_a);
+            if !zero_copy_inputs {
+                copy(f.depth, depth_a);
+                copy(f.vectors, vectors_a);
+            }
         }
+        let retired = f.inputs_hold.as_ref().and_then(|hold| {
+            history
+                .borrowed
+                .replace(BorrowedInputs { depth: f.depth.clone(), vectors: f.vectors.clone(), hold: hold.clone() })
+                .map(|old| -> Box<dyn Any + Send> { Box::new(old.hold) })
+        });
         history.render = f.render;
         history.vectors_scale = f.vectors_scale;
         history.valid = true;
-        Ok(())
+        Ok(retired)
     }
+}
+
+#[derive(Clone, Copy, Debug, PartialEq, Eq, Hash)]
+enum UavTarget {
+    Dilated,
+    Keys,
+    Level(usize),
+    Output(usize),
+}
+
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+enum SizeKind {
+    Render,
+    Output,
+    Level(usize),
+}
+
+#[derive(Clone, Debug, PartialEq, Eq)]
+struct DispatchStep {
+    pass: usize,
+    table_index: usize,
+    frame_index: Option<usize>,
+    level: usize,
+    size_kind: SizeKind,
+    pre_barriers: smallvec::SmallVec<[UavTarget; 8]>,
+    post_barriers: smallvec::SmallVec<[UavTarget; 8]>,
+}
+
+fn for_each_generate_step(show_b: bool, count: usize, mut emit: impl FnMut(DispatchStep)) {
+    if !show_b {
+        emit(DispatchStep {
+            pass: PREP,
+            table_index: 0,
+            frame_index: None,
+            level: 0,
+            size_kind: SizeKind::Render,
+            // Close frame N's KEYS/SCATTER UAV reads of `dilated` before frame N+1's PREP writes it.
+            pre_barriers: smallvec::smallvec![UavTarget::Dilated],
+            post_barriers: smallvec::smallvec![UavTarget::Dilated],
+        });
+    }
+    for k in 0..count {
+        if !show_b {
+            emit(DispatchStep {
+                pass: CLEAR,
+                table_index: k,
+                frame_index: Some(k),
+                level: 0,
+                size_kind: SizeKind::Render,
+                pre_barriers: smallvec::SmallVec::new(),
+                post_barriers: smallvec::smallvec![UavTarget::Keys, UavTarget::Level(0)],
+            });
+            emit(DispatchStep {
+                pass: KEYS,
+                table_index: k,
+                frame_index: Some(k),
+                level: 0,
+                size_kind: SizeKind::Render,
+                pre_barriers: smallvec::SmallVec::new(),
+                post_barriers: smallvec::smallvec![UavTarget::Keys],
+            });
+            emit(DispatchStep {
+                pass: SCATTER,
+                table_index: k,
+                frame_index: Some(k),
+                level: 0,
+                size_kind: SizeKind::Render,
+                pre_barriers: smallvec::SmallVec::new(),
+                post_barriers: smallvec::smallvec![UavTarget::Level(0)],
+            });
+            for l in 0..LEVELS {
+                let mut pre_barriers = smallvec::SmallVec::new();
+                if l == 0 {
+                    // Close previous iteration / previous frame UP reads before DOWN writes `levels[1..=LEVELS]`.
+                    pre_barriers.extend((1..=LEVELS).map(UavTarget::Level));
+                }
+                emit(DispatchStep {
+                    pass: DOWN,
+                    table_index: k,
+                    frame_index: Some(k),
+                    level: l,
+                    size_kind: SizeKind::Level(l + 1),
+                    pre_barriers,
+                    post_barriers: smallvec::smallvec![UavTarget::Level(l + 1)],
+                });
+            }
+            for l in (0..LEVELS).rev() {
+                let mut pre_barriers = smallvec::SmallVec::new();
+                if l == LEVELS - 1 {
+                    // Close DOWN's UAV reads of `levels[0..LEVELS]` before UP writes them.
+                    pre_barriers.extend((0..LEVELS).map(UavTarget::Level));
+                }
+                emit(DispatchStep {
+                    pass: UP,
+                    table_index: k,
+                    frame_index: Some(k),
+                    level: l,
+                    size_kind: SizeKind::Level(l),
+                    pre_barriers,
+                    post_barriers: smallvec::smallvec![UavTarget::Level(l)],
+                });
+            }
+        }
+        let mut post_barriers = smallvec::smallvec![UavTarget::Output(k)];
+        if !show_b {
+            // Close both cross-iteration (k -> k+1) and cross-frame (N -> N+1) WAR hazards on `keys` and `levels[0]`
+            // before the next CLEAR writes them.
+            post_barriers.push(UavTarget::Keys);
+            post_barriers.push(UavTarget::Level(0));
+        }
+        emit(DispatchStep {
+            pass: RESOLVE,
+            table_index: k,
+            frame_index: Some(k),
+            level: 0,
+            size_kind: SizeKind::Output,
+            pre_barriers: smallvec::SmallVec::new(),
+            post_barriers,
+        });
+    }
+}
+
+fn resolve_target<'a>(ctx: &'a Context, frame: &'a Frame<'a>, target: UavTarget) -> &'a ID3D12Resource {
+    match target {
+        UavTarget::Dilated => &ctx.dilated,
+        UavTarget::Keys => &ctx.keys,
+        UavTarget::Level(l) => &ctx.levels[l],
+        UavTarget::Output(k) => &frame.outputs[k],
+    }
+}
+
+/// SAFETY: `list` must be open and every resource returned by `resolve` must live through this call.
+unsafe fn emit_uav_barriers<'a>(
+    list: &ID3D12GraphicsCommandList,
+    targets: &[UavTarget],
+    resolve: impl Fn(UavTarget) -> &'a ID3D12Resource,
+) {
+    if targets.is_empty() {
+        return;
+    }
+    let barriers: smallvec::SmallVec<[D3D12_RESOURCE_BARRIER; 8]> =
+        targets.iter().map(|&target| crate::host::uav_barrier_for(resolve(target))).collect();
+    // SAFETY: caller guarantees `list` is open and borrowed resources live through this call.
+    unsafe { list.ResourceBarrier(&barriers) };
+}
+
+fn interface_barrier_outputs(output_count: usize) -> impl Iterator<Item = usize> {
+    0..output_count
 }
 
 /// Whether [`interface`] can run: its shader compiled (the first call compiles it).
@@ -666,18 +848,13 @@ pub(crate) fn interface(
         }
         tables.push(D3D12_GPU_DESCRIPTOR_HANDLE { ptr: shared.gpu + u64::from(slot * shared.step) });
     }
-    let all_uav = D3D12_RESOURCE_BARRIER {
-        Type: D3D12_RESOURCE_BARRIER_TYPE_UAV,
-        Flags: D3D12_RESOURCE_BARRIER_FLAG_NONE,
-        Anonymous: D3D12_RESOURCE_BARRIER_0 {
-            UAV: std::mem::ManuallyDrop::new(D3D12_RESOURCE_UAV_BARRIER { pResource: std::mem::ManuallyDrop::new(None) }),
-        },
-    };
+    let barriers: smallvec::SmallVec<[D3D12_RESOURCE_BARRIER; 8]> =
+        interface_barrier_outputs(outputs.len()).map(|k| crate::host::uav_barrier_for(&outputs[k])).collect();
     // SAFETY: an open list; our heap, root signature and pipeline, live for the run; tables written above; the
     // caller's resources live until the list has run.
     unsafe {
         // (the generator's writes to the frames finished before they are read here)
-        list.ResourceBarrier(std::slice::from_ref(&all_uav));
+        list.ResourceBarrier(&barriers);
         list.SetDescriptorHeaps(&[Some(shared.views.clone())]);
         list.SetComputeRootSignature(&shared.root);
         list.SetPipelineState(&shared.pipelines[INTERFACE]);
@@ -686,7 +863,224 @@ pub(crate) fn interface(
             list.SetComputeRootDescriptorTable(1, table);
             list.Dispatch(size[0].div_ceil(8), size[1].div_ceil(8), 1);
         }
-        list.ResourceBarrier(std::slice::from_ref(&all_uav));
+        list.ResourceBarrier(&barriers);
     }
     Ok(())
+}
+
+#[cfg(test)]
+mod tests {
+    use std::collections::{HashMap, HashSet};
+
+    use super::*;
+
+    #[derive(Clone, Copy, Default)]
+    struct AccessState {
+        dirty_write: bool,
+        dirty_read: bool,
+    }
+
+    fn step_rw(step: &DispatchStep, show_b: bool) -> (Vec<UavTarget>, Vec<UavTarget>) {
+        match step.pass {
+            PREP => (vec![], vec![UavTarget::Dilated]),
+            CLEAR => (vec![], vec![UavTarget::Keys, UavTarget::Level(0)]),
+            KEYS => (vec![UavTarget::Dilated, UavTarget::Keys], vec![UavTarget::Keys]),
+            SCATTER => (vec![UavTarget::Dilated, UavTarget::Keys], vec![UavTarget::Level(0)]),
+            DOWN => (vec![UavTarget::Level(step.level)], vec![UavTarget::Level(step.level + 1)]),
+            UP => (vec![UavTarget::Level(step.level), UavTarget::Level(step.level + 1)], vec![UavTarget::Level(step.level)]),
+            RESOLVE => {
+                let k = step.frame_index.expect("RESOLVE must carry frame_index");
+                let reads = if show_b { vec![] } else { vec![UavTarget::Keys, UavTarget::Level(0)] };
+                (reads, vec![UavTarget::Output(k)])
+            }
+            other => panic!("unexpected pass {other} in generate plan"),
+        }
+    }
+
+    fn simulate_generate_frames(frames: &[(bool, usize)]) {
+        let mut state: HashMap<UavTarget, AccessState> = HashMap::new();
+        for &(show_b, count) in frames {
+            let mut steps = Vec::new();
+            for_each_generate_step(show_b, count, |step| steps.push(step));
+
+            for step in &steps {
+                let mut unique_pre = HashSet::new();
+                for &target in &step.pre_barriers {
+                    assert!(unique_pre.insert(target), "duplicate pre-barrier for {target:?} in pass {}", step.pass);
+                    state.insert(target, AccessState::default());
+                }
+
+                let (reads, writes) = step_rw(step, show_b);
+                for &r in &reads {
+                    let s = state.get(&r).copied().unwrap_or_default();
+                    assert!(!s.dirty_write, "RAW hazard on {r:?} at pass {} (level={}, k={:?})", step.pass, step.level, step.frame_index);
+                }
+                for &w in &writes {
+                    let s = state.get(&w).copied().unwrap_or_default();
+                    assert!(!s.dirty_write, "WAW hazard on {w:?} at pass {} (level={}, k={:?})", step.pass, step.level, step.frame_index);
+                    assert!(!s.dirty_read, "WAR hazard on {w:?} at pass {} (level={}, k={:?})", step.pass, step.level, step.frame_index);
+                }
+                for r in reads {
+                    state.entry(r).or_default().dirty_read = true;
+                }
+                for w in writes {
+                    state.entry(w).or_default().dirty_write = true;
+                }
+
+                let mut unique_post = HashSet::new();
+                for &target in &step.post_barriers {
+                    assert!(unique_post.insert(target), "duplicate post-barrier for {target:?} in pass {}", step.pass);
+                    state.insert(target, AccessState::default());
+                }
+            }
+
+            // Outputs, keys, and level 0 (when !show_b) must be clean after the frame finishes.
+            for k in 0..count {
+                let s = state.get(&UavTarget::Output(k)).copied().unwrap_or_default();
+                assert!(!s.dirty_write && !s.dirty_read, "Output({k}) left dirty after generate");
+            }
+            if !show_b {
+                for target in [UavTarget::Keys, UavTarget::Level(0)] {
+                    let s = state.get(&target).copied().unwrap_or_default();
+                    assert!(!s.dirty_write && !s.dirty_read, "{target:?} left dirty after !show_b generate");
+                }
+            }
+        }
+    }
+
+    #[test]
+    fn mvfg_targeted_barriers_close_all_intra_and_cross_frame_hazards() {
+        // count == 1: !show_b and show_b
+        simulate_generate_frames(&[(false, 1), (false, 1)]);
+        simulate_generate_frames(&[(true, 1), (true, 1)]);
+        // count > 1: !show_b across multiple frames and across a show_b reset
+        simulate_generate_frames(&[(false, 3), (false, 3)]);
+        simulate_generate_frames(&[(false, 3), (true, 3), (false, 3)]);
+        simulate_generate_frames(&[(false, MOST as usize), (false, MOST as usize)]);
+    }
+
+    #[test]
+    fn mvfg_barrier_plan_matches_per_pass_contract() {
+        // show_b == true, count == 1: only RESOLVE with Output(0) barrier.
+        let mut steps_show_b = Vec::new();
+        for_each_generate_step(true, 1, |s| steps_show_b.push(s));
+        assert_eq!(steps_show_b.len(), 1);
+        assert_eq!(steps_show_b[0].pass, RESOLVE);
+        assert!(steps_show_b[0].pre_barriers.is_empty());
+        assert_eq!(steps_show_b[0].post_barriers.as_slice(), &[UavTarget::Output(0)]);
+
+        // show_b == false, count == 3: verify PREP, CLEAR, KEYS, SCATTER, DOWN, UP, and every RESOLVE.
+        let mut steps = Vec::new();
+        for_each_generate_step(false, 3, |s| steps.push(s));
+
+        assert_eq!(steps[0].pass, PREP);
+        assert_eq!(steps[0].pre_barriers.as_slice(), &[UavTarget::Dilated]);
+        assert_eq!(steps[0].post_barriers.as_slice(), &[UavTarget::Dilated]);
+
+        let clears: Vec<_> = steps.iter().filter(|s| s.pass == CLEAR).collect();
+        assert_eq!(clears.len(), 3);
+        for s in clears {
+            assert_eq!(s.post_barriers.as_slice(), &[UavTarget::Keys, UavTarget::Level(0)]);
+        }
+
+        let keys: Vec<_> = steps.iter().filter(|s| s.pass == KEYS).collect();
+        assert_eq!(keys.len(), 3);
+        for s in keys {
+            assert_eq!(s.post_barriers.as_slice(), &[UavTarget::Keys]);
+        }
+
+        let scatters: Vec<_> = steps.iter().filter(|s| s.pass == SCATTER).collect();
+        assert_eq!(scatters.len(), 3);
+        for s in scatters {
+            assert_eq!(s.post_barriers.as_slice(), &[UavTarget::Level(0)]);
+        }
+
+        let downs: Vec<_> = steps.iter().filter(|s| s.pass == DOWN).collect();
+        assert_eq!(downs.len(), 3 * LEVELS);
+        let expected_down_pre: Vec<_> = (1..=LEVELS).map(UavTarget::Level).collect();
+        for s in downs {
+            if s.level == 0 {
+                assert_eq!(s.pre_barriers.as_slice(), expected_down_pre.as_slice());
+            } else {
+                assert!(s.pre_barriers.is_empty());
+            }
+            assert_eq!(s.post_barriers.as_slice(), &[UavTarget::Level(s.level + 1)]);
+        }
+
+        let ups: Vec<_> = steps.iter().filter(|s| s.pass == UP).collect();
+        assert_eq!(ups.len(), 3 * LEVELS);
+        let expected_up_pre: Vec<_> = (0..LEVELS).map(UavTarget::Level).collect();
+        for s in ups {
+            if s.level == LEVELS - 1 {
+                assert_eq!(s.pre_barriers.as_slice(), expected_up_pre.as_slice());
+            } else {
+                assert!(s.pre_barriers.is_empty());
+            }
+            assert_eq!(s.post_barriers.as_slice(), &[UavTarget::Level(s.level)]);
+        }
+
+        let resolves: Vec<_> = steps.iter().filter(|s| s.pass == RESOLVE).collect();
+        assert_eq!(resolves.len(), 3);
+        for (k, s) in resolves.iter().enumerate() {
+            assert_eq!(
+                s.post_barriers.as_slice(),
+                &[UavTarget::Output(k), UavTarget::Keys, UavTarget::Level(0)],
+                "every !show_b RESOLVE (including k == count - 1) must barrier Output(k), Keys, and Level(0)"
+            );
+        }
+
+        // interface covers every output 0..count.
+        for count in [1usize, 3, MOST as usize] {
+            let targets: Vec<_> = interface_barrier_outputs(count).collect();
+            let expected: Vec<_> = (0..count).collect();
+            assert_eq!(targets, expected);
+        }
+    }
+
+    #[test]
+    fn mvfg_all_eight_passes_compile_with_d3dcompile() {
+        for pass in 0..PASSES {
+            let source = format!("#define PASS {pass}\n{SOURCE}");
+            let code = crate::host::compile(&source, windows::core::s!("main"), windows::core::s!("cs_5_1"))
+                .unwrap_or_else(|e| panic!("mvfg.hlsl PASS {pass} failed to compile: {e}"));
+            assert!(!code.is_empty(), "mvfg.hlsl PASS {pass} produced empty bytecode");
+        }
+    }
+
+    #[test]
+    fn near_edge_reverse_z_threshold_matches_meters() {
+        fn meters_ref(rz: f32, nearp: f32, farp: f32) -> f32 {
+            let n = nearp.min(farp);
+            let f = nearp.max(farp);
+            let far_inf = n / rz.max(1e-9);
+            let finite = n * f / (n + rz.max(0.0) * (f - n));
+            if rz <= 0.0 { 1e5 } else if f > 1e6 || f <= n { far_inf } else { finite }
+        }
+        for &(nearp, farp) in &[(0.15_f32, 10000.0_f32), (10000.0, 0.15), (0.1, 1e9), (0.1, 0.1)] {
+            let n = nearp.min(farp);
+            let f = nearp.max(farp);
+            let is_inf = f > 1e6 || f <= n;
+            for &zp in &[0.05_f32, 0.2, 1.0, 5.0, 25.0, 200.0, 5000.0, 1e5] {
+                let z_thresh = zp * 0.8 - 0.1;
+                let rz_cut = if z_thresh > 0.0 && z_thresh <= 1e5 {
+                    let raw = if is_inf { n / z_thresh } else { (n * f / z_thresh - n) / (f - n) };
+                    raw.max(0.0)
+                } else {
+                    f32::INFINITY
+                };
+                for &rz in &[0.0_f32, 1e-6, 1e-4, 1e-3, 0.01, 0.05, 0.2, 0.5, 0.9, 1.0] {
+                    let ref_hit = meters_ref(rz, nearp, farp) < z_thresh;
+                    let fast_hit = z_thresh > 0.0 && rz > rz_cut;
+                    // Ignore exact boundary ties within 1e-5 relative tolerance due to fp32 rounding.
+                    let m = meters_ref(rz, nearp, farp);
+                    if (m - z_thresh).abs() > z_thresh.abs() * 1e-5 + 1e-5 {
+                        assert_eq!(
+                            fast_hit, ref_hit,
+                            "mismatch for nearp={nearp} farp={farp} zp={zp} rz={rz} m={m} z_thresh={z_thresh} rz_cut={rz_cut}"
+                        );
+                    }
+                }
+            }
+        }
+    }
 }

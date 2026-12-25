@@ -188,6 +188,17 @@ const PROMOTIONS: &[(&str, [&str; 4])] = &[
     promotion_contract!("f0c91b4d2578f5bf.compute"),
 ];
 
+/// Result of [`apply_with_stores`]: the replacement path and whether the
+/// replacement DXIL itself can write buffer or texture UAVs (derived
+/// fail-closed from its `PSV0` bindings and `VALUE_SYMTAB` `dx.op.*`
+/// declarations).
+#[derive(Debug, Clone, Copy)]
+pub(crate) struct Applied {
+    pub(crate) path: &'static Path,
+    pub(crate) writes_buffers: bool,
+    pub(crate) writes_images: bool,
+}
+
 /// A usable file of the folder.
 struct File {
     path: PathBuf,
@@ -197,6 +208,8 @@ struct File {
     /// validation) and was set.
     digest_set: bool,
     bindings: Vec<Binding>,
+    /// Whether the replacement DXIL can write `(buffer UAVs, texture UAVs)`.
+    stores: (bool, bool),
     /// The structure views its `.views` file declares (none without one).
     views: Vec<View>,
     /// Its `.views` file has a `heap` line: it picks structures from the view heap.
@@ -230,6 +243,7 @@ struct MissForm {
     bytes: Vec<u8>,
     digest_set: bool,
     bindings: Vec<Binding>,
+    stores: (bool, bool),
 }
 
 impl File {
@@ -928,12 +942,12 @@ fn read(dir: &Path, bundled: bool) -> Result<Replacements, String> {
                 if !files.contains_key(&key) {
                     return Err(format!("a miss form with no usable {}.{}.dxil beside it", key.0, key.1));
                 }
-                let (bytes, digest_set, bindings) = container(&path, stage, kind, bundled)?;
+                let (bytes, digest_set, bindings, stores) = container(&path, stage, kind, bundled)?;
                 if bindings.iter().any(|b| b.structure()) {
                     return Err("a miss form that binds a structure".to_owned());
                 }
                 files.get_mut(&key).expect("checked above").miss =
-                    Some(MissForm { path: path.clone(), bytes, digest_set, bindings });
+                    Some(MissForm { path: path.clone(), bytes, digest_set, bindings, stores });
                 Ok(())
             });
         if let Err(why) = attached {
@@ -1309,12 +1323,13 @@ fn load_file(path: &Path, bundled: bool) -> Result<(ReplacementKey, File), Strin
             "not named <16 lower-case hex digits>.<vertex|pixel|compute|mesh>.dxil (or .views, a declaration)".to_owned()
         );
     };
-    let (bytes, digest_set, bindings) = container(path, stage, kind, bundled)?;
+    let (bytes, digest_set, bindings, stores) = container(path, stage, kind, bundled)?;
     let file = File {
         path: path.to_owned(),
         bytes,
         digest_set,
         bindings,
+        stores,
         views: Vec::new(),
         heap: false,
         cbvs: Vec::new(),
@@ -1330,8 +1345,14 @@ fn load_file(path: &Path, bundled: bool) -> Result<(ReplacementKey, File), Strin
 }
 
 /// A container of the folder, checked: its bytes (the digest set when the
-/// file's was wrong), whether it was set, and the resources it binds.
-fn container(path: &Path, stage: &str, kind: ShaderKind, bundled: bool) -> Result<(Vec<u8>, bool, Vec<Binding>), String> {
+/// file's was wrong), whether it was set, the resources it binds, and whether
+/// the replacement DXIL can write `(buffer UAVs, texture UAVs)`.
+fn container(
+    path: &Path,
+    stage: &str,
+    kind: ShaderKind,
+    bundled: bool,
+) -> Result<(Vec<u8>, bool, Vec<Binding>, (bool, bool)), String> {
     let mut bytes = std::fs::read(path).map_err(|e| format!("unreadable: {e}"))?;
     let c = Container::parse(&bytes).map_err(|e| format!("its container does not parse ({e})"))?;
     if c.size != bytes.len() {
@@ -1346,6 +1367,7 @@ fn container(path: &Path, stage: &str, kind: ShaderKind, bundled: bool) -> Resul
         return Err("it has a root signature of its own (RTS0); the host's is made from the translation".to_owned());
     }
     let bindings = bindings(&c)?;
+    let stores = dxil_store_flags(program.bitcode, &bindings);
     let digest = larp_shader::emit::container_digest(&bytes);
     let digest_set = bytes[4..20] != digest;
     if digest_set {
@@ -1354,7 +1376,405 @@ fn container(path: &Path, stage: &str, kind: ShaderKind, bundled: bool) -> Resul
         }
         bytes[4..20].copy_from_slice(&digest);
     }
-    Ok((bytes, digest_set, bindings))
+    Ok((bytes, digest_set, bindings, stores))
+}
+
+/// Classifies a replacement DXIL shader's UAV write capabilities as
+/// `(writes_buffers, writes_images)` from `PSV0` UAV bindings and the LLVM 3.7
+/// bitcode `VALUE_SYMTAB_BLOCK` (`dx.op.*` declarations). Fails closed to
+/// `(true, true)` on any bitcode parse error, missing symbol table, or
+/// unrecognized store/atomic/write intrinsic.
+fn dxil_store_flags(bitcode: &[u8], bindings: &[Binding]) -> (bool, bool) {
+    let mut writes_buffers = false;
+    let mut writes_images = false;
+    for b in bindings {
+        match b.kind {
+            7..=9 => writes_buffers = true,
+            6 => match b.resource_kind {
+                Some(1..=9) => writes_images = true,
+                _ => writes_buffers = true,
+            },
+            _ => {}
+        }
+    }
+    let Some(names) = bitcode_value_symtab_names(bitcode) else {
+        return (true, true);
+    };
+    for name in &names {
+        let Some(op) = name.strip_prefix("dx.op.") else {
+            continue;
+        };
+        if op.starts_with("bufferStore")
+            || op.starts_with("rawBufferStore")
+            || op.starts_with("bufferUpdateCounter")
+        {
+            writes_buffers = true;
+        } else if op.starts_with("textureStore") || op.starts_with("writeSamplerFeedback") {
+            writes_images = true;
+        } else if op.starts_with("atomicBinOp") || op.starts_with("atomicCompareExchange") {
+            writes_buffers = true;
+            writes_images = true;
+        } else if op.starts_with("storeOutput")
+            || op.starts_with("storeVertexOutput")
+            || op.starts_with("storePrimitiveOutput")
+            || op.starts_with("storePatchConstant")
+        {
+            // Stage output writes, not UAV memory stores.
+        } else {
+            let lower = op.to_ascii_lowercase();
+            if lower.contains("store")
+                || lower.contains("atomic")
+                || lower.contains("write")
+                || lower.contains("counter")
+            {
+                return (true, true);
+            }
+        }
+    }
+    (writes_buffers, writes_images)
+}
+
+/// Extracts module-level symbol names from an LLVM 3.7 bitcode
+/// `VALUE_SYMTAB_BLOCK` (block ID 14), skipping all other subblocks in O(1).
+/// Returns `None` on malformed bitcode or if no module `VALUE_SYMTAB_BLOCK` exists.
+fn bitcode_value_symtab_names(bitcode: &[u8]) -> Option<Vec<String>> {
+    #[derive(Clone, Copy)]
+    enum ScalarOp {
+        Lit(u64),
+        Fixed(usize),
+        Vbr(usize),
+        Char6,
+    }
+    #[derive(Clone, Copy)]
+    enum AbbrevOp {
+        Scalar(ScalarOp),
+        Array(ScalarOp),
+        Blob,
+    }
+    struct BitReader<'a> {
+        data: &'a [u8],
+        pos: usize,
+        limit: usize,
+    }
+    impl<'a> BitReader<'a> {
+        fn read(&mut self, bits: usize) -> Option<u64> {
+            if bits > 64 || self.pos.checked_add(bits)? > self.limit {
+                return None;
+            }
+            let mut val = 0u64;
+            for i in 0..bits {
+                let byte = self.data[self.pos >> 3];
+                let bit = u64::from((byte >> (self.pos & 7)) & 1);
+                val |= bit << i;
+                self.pos += 1;
+            }
+            Some(val)
+        }
+        fn vbr(&mut self, width: usize) -> Option<u64> {
+            if !(2..=32).contains(&width) {
+                return None;
+            }
+            let payload = width - 1;
+            let mask = (1u64 << payload) - 1;
+            let mut val = 0u64;
+            let mut shift = 0usize;
+            loop {
+                let chunk = self.read(width)?;
+                let piece = chunk & mask;
+                if shift >= 64 {
+                    return None;
+                }
+                val |= piece.checked_shl(shift as u32)?;
+                if (chunk >> payload) == 0 {
+                    return Some(val);
+                }
+                shift += payload;
+            }
+        }
+        fn align32(&mut self) -> Option<()> {
+            let rem = self.pos & 31;
+            if rem != 0 {
+                let skip = 32 - rem;
+                if self.pos.checked_add(skip)? > self.limit {
+                    return None;
+                }
+                self.pos += skip;
+            }
+            Some(())
+        }
+        fn read_scalar(&mut self, op: ScalarOp) -> Option<u64> {
+            match op {
+                ScalarOp::Lit(v) => Some(v),
+                ScalarOp::Fixed(w) => self.read(w),
+                ScalarOp::Vbr(w) => self.vbr(w),
+                ScalarOp::Char6 => {
+                    let v = self.read(6)?;
+                    let ch = match v {
+                        0..=25 => b'a' + v as u8,
+                        26..=51 => b'A' + (v - 26) as u8,
+                        52..=61 => b'0' + (v - 52) as u8,
+                        62 => b'.',
+                        63 => b'_',
+                        _ => return None,
+                    };
+                    Some(u64::from(ch))
+                }
+            }
+        }
+        fn parse_scalar_op(&mut self) -> Option<ScalarOp> {
+            if self.read(1)? == 1 {
+                return Some(ScalarOp::Lit(self.vbr(8)?));
+            }
+            match self.read(3)? {
+                1 => {
+                    let w = usize::try_from(self.vbr(5)?).ok()?;
+                    (w <= 64).then_some(ScalarOp::Fixed(w))
+                }
+                2 => {
+                    let w = usize::try_from(self.vbr(5)?).ok()?;
+                    (2..=32).contains(&w).then_some(ScalarOp::Vbr(w))
+                }
+                4 => Some(ScalarOp::Char6),
+                _ => None,
+            }
+        }
+        fn parse_abbrev(&mut self) -> Option<Vec<AbbrevOp>> {
+            let num_ops = usize::try_from(self.vbr(5)?).ok()?;
+            if num_ops == 0 || num_ops > 1024 {
+                return None;
+            }
+            let mut ops = Vec::with_capacity(num_ops);
+            let mut i = 0usize;
+            while i < num_ops {
+                if self.read(1)? == 1 {
+                    ops.push(AbbrevOp::Scalar(ScalarOp::Lit(self.vbr(8)?)));
+                    i += 1;
+                    continue;
+                }
+                match self.read(3)? {
+                    1 => {
+                        let w = usize::try_from(self.vbr(5)?).ok()?;
+                        if w > 64 {
+                            return None;
+                        }
+                        ops.push(AbbrevOp::Scalar(ScalarOp::Fixed(w)));
+                        i += 1;
+                    }
+                    2 => {
+                        let w = usize::try_from(self.vbr(5)?).ok()?;
+                        if !(2..=32).contains(&w) {
+                            return None;
+                        }
+                        ops.push(AbbrevOp::Scalar(ScalarOp::Vbr(w)));
+                        i += 1;
+                    }
+                    3 => {
+                        if i + 2 != num_ops {
+                            return None;
+                        }
+                        let elem = self.parse_scalar_op()?;
+                        ops.push(AbbrevOp::Array(elem));
+                        i += 2;
+                    }
+                    4 => {
+                        ops.push(AbbrevOp::Scalar(ScalarOp::Char6));
+                        i += 1;
+                    }
+                    5 => {
+                        if i + 1 != num_ops {
+                            return None;
+                        }
+                        ops.push(AbbrevOp::Blob);
+                        i += 1;
+                    }
+                    _ => return None,
+                }
+            }
+            Some(ops)
+        }
+        fn decode_abbrev(&mut self, abbrev: &[AbbrevOp]) -> Option<(u64, Vec<u64>)> {
+            let mut vals = Vec::with_capacity(abbrev.len());
+            for &op in abbrev {
+                match op {
+                    AbbrevOp::Scalar(s) => vals.push(self.read_scalar(s)?),
+                    AbbrevOp::Array(elem) => {
+                        let len = usize::try_from(self.vbr(6)?).ok()?;
+                        if len > 1_000_000 {
+                            return None;
+                        }
+                        vals.reserve(len);
+                        for _ in 0..len {
+                            vals.push(self.read_scalar(elem)?);
+                        }
+                    }
+                    AbbrevOp::Blob => {
+                        let len = usize::try_from(self.vbr(6)?).ok()?;
+                        self.align32()?;
+                        if self.pos.checked_add(len.checked_mul(8)?)? > self.limit {
+                            return None;
+                        }
+                        let start = self.pos >> 3;
+                        vals.extend(self.data[start..start + len].iter().map(|&b| u64::from(b)));
+                        self.pos += len * 8;
+                        self.align32()?;
+                    }
+                }
+            }
+            let (&code, rest) = vals.split_first()?;
+            Some((code, rest.to_vec()))
+        }
+        fn decode_unabbrev(&mut self) -> Option<(u64, Vec<u64>)> {
+            let code = self.vbr(6)?;
+            let n = usize::try_from(self.vbr(6)?).ok()?;
+            if n > 1_000_000 {
+                return None;
+            }
+            let mut ops = Vec::with_capacity(n);
+            for _ in 0..n {
+                ops.push(self.vbr(6)?);
+            }
+            Some((code, ops))
+        }
+    }
+
+    if bitcode.get(0..4) != Some(&[0x42, 0x43, 0xC0, 0xDE]) {
+        return None;
+    }
+    let mut r = BitReader { data: bitcode, pos: 32, limit: bitcode.len() * 8 };
+    // Expect top-level ENTER_SUBBLOCK for MODULE_BLOCK (ID 8).
+    if r.read(2)? != 1 {
+        return None;
+    }
+    let mod_id = r.vbr(8)?;
+    let mod_width = usize::try_from(r.vbr(4)?).ok()?;
+    if mod_id != 8 || !(2..=32).contains(&mod_width) {
+        return None;
+    }
+    r.align32()?;
+    let mod_words = usize::try_from(r.read(32)?).ok()?;
+    let mod_end = r.pos.checked_add(mod_words.checked_mul(32)?)?;
+    if mod_end > r.limit {
+        return None;
+    }
+
+    let mut blockinfo: HashMap<u64, Vec<Vec<AbbrevOp>>> = HashMap::new();
+    let mut mod_abbrevs: Vec<Vec<AbbrevOp>> = Vec::new();
+    let mut names = Vec::new();
+    let mut saw_symtab = false;
+
+    loop {
+        let abbrev_id = r.read(mod_width)?;
+        match abbrev_id {
+            0 => {
+                r.align32()?;
+                if r.pos != mod_end {
+                    return None;
+                }
+                break;
+            }
+            1 => {
+                let sub_id = r.vbr(8)?;
+                let sub_width = usize::try_from(r.vbr(4)?).ok()?;
+                if !(2..=32).contains(&sub_width) {
+                    return None;
+                }
+                r.align32()?;
+                let sub_words = usize::try_from(r.read(32)?).ok()?;
+                let sub_end = r.pos.checked_add(sub_words.checked_mul(32)?)?;
+                if sub_end > mod_end {
+                    return None;
+                }
+                match sub_id {
+                    0 => {
+                        // BLOCKINFO_BLOCK: collect block-scoped default abbreviations.
+                        let mut cur_bid: Option<u64> = None;
+                        loop {
+                            match r.read(sub_width)? {
+                                0 => {
+                                    r.align32()?;
+                                    if r.pos != sub_end {
+                                        return None;
+                                    }
+                                    break;
+                                }
+                                2 => {
+                                    let bid = cur_bid?;
+                                    let abbrev = r.parse_abbrev()?;
+                                    blockinfo.entry(bid).or_default().push(abbrev);
+                                }
+                                3 => {
+                                    let (code, ops) = r.decode_unabbrev()?;
+                                    if code == 1 {
+                                        cur_bid = Some(*ops.first()?);
+                                    }
+                                }
+                                _ => return None,
+                            }
+                        }
+                    }
+                    14 => {
+                        // Module-level VALUE_SYMTAB_BLOCK.
+                        saw_symtab = true;
+                        let bi_len = blockinfo.get(&14).map_or(0, Vec::len);
+                        let mut local: Vec<Vec<AbbrevOp>> = Vec::new();
+                        loop {
+                            let id = r.read(sub_width)?;
+                            let (code, ops) = match id {
+                                0 => {
+                                    r.align32()?;
+                                    if r.pos != sub_end {
+                                        return None;
+                                    }
+                                    break;
+                                }
+                                2 => {
+                                    local.push(r.parse_abbrev()?);
+                                    continue;
+                                }
+                                3 => r.decode_unabbrev()?,
+                                id if id >= 4 => {
+                                    let idx = usize::try_from(id - 4).ok()?;
+                                    let abbrev = if idx < bi_len {
+                                        &blockinfo[&14][idx]
+                                    } else {
+                                        local.get(idx - bi_len)?
+                                    };
+                                    r.decode_abbrev(abbrev)?
+                                }
+                                _ => return None,
+                            };
+                            // VST_CODE_ENTRY (1): [valueid, namechar...]
+                            if code == 1 && ops.len() >= 2 {
+                                let bytes: Vec<u8> = ops[1..].iter().map(|&c| c as u8).collect();
+                                names.push(String::from_utf8_lossy(&bytes).into_owned());
+                            }
+                        }
+                    }
+                    _ => {
+                        r.pos = sub_end;
+                    }
+                }
+            }
+            2 => {
+                mod_abbrevs.push(r.parse_abbrev()?);
+            }
+            3 => {
+                let _ = r.decode_unabbrev()?;
+            }
+            id if id >= 4 => {
+                let idx = usize::try_from(id - 4).ok()?;
+                let bi_len = blockinfo.get(&8).map_or(0, Vec::len);
+                let abbrev = if idx < bi_len {
+                    &blockinfo[&8][idx]
+                } else {
+                    mod_abbrevs.get(idx - bi_len)?
+                };
+                let _ = r.decode_abbrev(abbrev)?;
+            }
+            _ => return None,
+        }
+    }
+    saw_symtab.then_some(names)
 }
 
 /// The resources a container binds by register (`PSV0`: the runtime
@@ -1519,6 +1939,12 @@ fn with_views(host: &HostShader, views: &[View]) -> Result<HostShader, String> {
 /// usable one, in place of `host`'s code, with the structure views it
 /// declares added to the interface. The file's path when it did.
 pub fn apply(hash: &str, stage: &str, host: &mut HostShader) -> Option<&'static Path> {
+    apply_with_stores(hash, stage, host).map(|a| a.path)
+}
+
+/// As [`apply`], also returning the replacement DXIL's fail-closed
+/// `(writes_buffers, writes_images)` classification.
+pub(crate) fn apply_with_stores(hash: &str, stage: &str, host: &mut HostShader) -> Option<Applied> {
     let file = file(hash, stage)?;
     // Pack GTX10: `LARP_RT_MISS=1` or cards below ray-tracing tier 1.1: a
     // replacement that traces structures would be refused by the host and its
@@ -1540,11 +1966,18 @@ pub fn apply(hash: &str, stage: &str, host: &mut HostShader) -> Option<&'static 
         };
         miss = Some(m);
     }
-    let (path, bytes, digest_set, bindings, views, heap): (&'static Path, &Vec<u8>, bool, &Vec<Binding>, &[View], bool) =
-        match miss {
-            Some(m) => (m.path.as_path(), &m.bytes, m.digest_set, &m.bindings, &[], false),
-            None => (file.path.as_path(), &file.bytes, file.digest_set, &file.bindings, &file.views, file.heap),
-        };
+    let (path, bytes, digest_set, bindings, stores, views, heap): (
+        &'static Path,
+        &Vec<u8>,
+        bool,
+        &Vec<Binding>,
+        (bool, bool),
+        &[View],
+        bool,
+    ) = match miss {
+        Some(m) => (m.path.as_path(), &m.bytes, m.digest_set, &m.bindings, m.stores, &[], false),
+        None => (file.path.as_path(), &file.bytes, file.digest_set, &file.bindings, file.stores, &file.views, file.heap),
+    };
     let mut with = match with_views(host, views) {
         Ok(with) => with,
         Err(why) => {
@@ -1706,10 +2139,12 @@ pub fn apply(hash: &str, stage: &str, host: &mut HostShader) -> Option<&'static 
         heap_structures = heap,
         positions = if reads_positions(bindings) { "read" } else { "not read" },
         form = if miss.is_some() { "miss (LARP_RT_MISS=1: every trace misses)" } else { "full" },
+        writes_buffers = stores.0,
+        writes_images = stores.1,
         interface = %interface(host),
         "shader replaced"
     );
-    Some(path)
+    Some(Applied { path, writes_buffers: stores.0, writes_images: stores.1 })
 }
 
 /// Whether the folder has a usable replacement for program `hash` of `stage`.
@@ -2204,6 +2639,7 @@ mod tests {
             bytes: vec![byte],
             digest_set: false,
             bindings: vec![],
+            stores: (true, true),
             views: vec![],
             heap: false,
             cbvs: Vec::new(),
@@ -2404,13 +2840,17 @@ mod tests {
 
     #[test]
     fn retired_replacements_match_whole_names_only() {
-        assert!(retired("adc5c689b0552cc2.mesh.dxil"));
-        assert!(retired("b7a81f5b96f4ca93.mesh.views"));
+        assert!(retired("f841ad74ec6e7367.mesh.dxil"));
+        assert!(retired("5bd95fdec765c0d6.mesh.views"));
         assert!(retired("6697dff15287e544.compute.dxil"));
         assert!(!retired("6697dff15287e544.pixel.dxil"));
-        assert!(!retired("adc5c689b0552cc2.meshx.dxil"));
-        assert!(!retired("adc5c689b0552cc2.pixel.dxil"));
+        assert!(!retired("f841ad74ec6e7367.meshx.dxil"));
+        assert!(!retired("f841ad74ec6e7367.pixel.dxil"));
         assert!(!retired("0000caed66eea3b1.compute.dxil"));
+        assert!(!retired("adc5c689b0552cc2.mesh.dxil"));
+        assert!(!retired("b7a81f5b96f4ca93.mesh.views"));
+        assert!(!retired("6539386abadf88c7.pixel.dxil"));
+        assert!(!retired("25ebc92075b62822.vertex.dxil"));
     }
 
     #[test]
@@ -2497,6 +2937,7 @@ mod tests {
             bytes: vec![1],
             digest_set: false,
             bindings: Vec::new(),
+            stores: (true, true),
             views: Vec::new(),
             interface: None,
             heap: false,
@@ -2548,6 +2989,160 @@ mod tests {
             let tuavs = super::read_tuavs(&replace_dir.join(format!("{hash}.compute.tuavs")))
                 .unwrap_or_else(|e| panic!("{hash}.tuavs: {e}"));
             assert!(!cbvs.is_empty() && !srvs.is_empty() && !tsrvs.is_empty() && !tuavs.is_empty());
+        }
+    }
+
+    #[test]
+    fn dxil_store_flags_classifies_symtab_bindings_and_fails_closed() {
+        // Minimal unabbreviated LLVM 3.7 bitcode builder containing MODULE_BLOCK (8)
+        // and VALUE_SYMTAB_BLOCK (14) with VST_CODE_ENTRY (1) records.
+        fn make_bitcode(names: Option<&[&str]>) -> Vec<u8> {
+            struct W {
+                data: Vec<u32>,
+                pos: usize,
+            }
+            impl W {
+                fn put(&mut self, bits: usize, v: u64) {
+                    for i in 0..bits {
+                        let word = self.pos >> 5;
+                        let bit = self.pos & 31;
+                        if word >= self.data.len() {
+                            self.data.push(0);
+                        }
+                        if (v >> i) & 1 != 0 {
+                            self.data[word] |= 1u32 << bit;
+                        }
+                        self.pos += 1;
+                    }
+                }
+                fn vbr(&mut self, width: usize, mut v: u64) {
+                    let payload = width - 1;
+                    let mask = (1u64 << payload) - 1;
+                    loop {
+                        let chunk = v & mask;
+                        v >>= payload;
+                        if v == 0 {
+                            self.put(width, chunk);
+                            break;
+                        }
+                        self.put(width, chunk | (1u64 << payload));
+                    }
+                }
+                fn align32(&mut self) {
+                    let rem = self.pos & 31;
+                    if rem != 0 {
+                        self.put(32 - rem, 0);
+                    }
+                }
+            }
+            let mut w = W { data: vec![0xdec0_4342], pos: 32 };
+            w.put(2, 1); // ENTER_SUBBLOCK
+            w.vbr(8, 8); // MODULE_BLOCK
+            w.vbr(4, 3); // abbrev width 3
+            w.align32();
+            let mod_len_word = w.pos >> 5;
+            w.put(32, 0);
+            if let Some(entries) = names {
+                w.put(3, 1); // ENTER_SUBBLOCK
+                w.vbr(8, 14); // VALUE_SYMTAB_BLOCK
+                w.vbr(4, 3);
+                w.align32();
+                let vst_len_word = w.pos >> 5;
+                w.put(32, 0);
+                for (idx, &sym) in entries.iter().enumerate() {
+                    w.put(3, 3); // UNABBREV_RECORD
+                    w.vbr(6, 1); // VST_CODE_ENTRY
+                    w.vbr(6, (sym.len() + 1) as u64);
+                    w.vbr(6, idx as u64);
+                    for b in sym.bytes() {
+                        w.vbr(6, u64::from(b));
+                    }
+                }
+                w.put(3, 0); // END_BLOCK
+                w.align32();
+                w.data[vst_len_word] = ((w.pos >> 5) - vst_len_word - 1) as u32;
+            }
+            w.put(3, 0); // END_BLOCK
+            w.align32();
+            w.data[mod_len_word] = ((w.pos >> 5) - mod_len_word - 1) as u32;
+            w.data.into_iter().flat_map(u32::to_le_bytes).collect()
+        }
+
+        // Malformed or missing symtab fails closed to (true, true).
+        assert_eq!(super::dxil_store_flags(b"not bitcode", &[]), (true, true));
+        assert_eq!(super::dxil_store_flags(&make_bitcode(None), &[]), (true, true));
+
+        // Read-only graphics shaders (stage outputs only).
+        let ro = make_bitcode(Some(&[
+            "main",
+            "dx.op.cbufferLoadLegacy.i32",
+            "dx.op.rawBufferLoad.f32",
+            "dx.op.storeOutput.f32",
+            "dx.op.storeVertexOutput.f32",
+            "dx.op.storePrimitiveOutput.i32",
+        ]));
+        assert_eq!(super::dxil_store_flags(&ro, &[]), (false, false));
+
+        // PSV0 UAV bindings force buffer/image write flags even without symtab op.
+        let raw_uav = super::Binding { kind: 7, space: 1, lower: 0, upper: 0, resource_kind: Some(11) };
+        let tex_uav = super::Binding { kind: 6, space: 2, lower: 0, upper: 0, resource_kind: Some(2) };
+        let typed_buf_uav = super::Binding { kind: 6, space: 2, lower: 0, upper: 0, resource_kind: Some(10) };
+        assert_eq!(super::dxil_store_flags(&ro, &[raw_uav]), (true, false));
+        assert_eq!(super::dxil_store_flags(&ro, &[tex_uav]), (false, true));
+        assert_eq!(super::dxil_store_flags(&ro, &[typed_buf_uav]), (true, false));
+
+        // SM 6.6 bindless ResourceDescriptorHeap UAV writes via dx.op.* declarations.
+        let img_only = make_bitcode(Some(&["main", "dx.op.storeOutput.f32", "dx.op.textureStore.f32"]));
+        assert_eq!(super::dxil_store_flags(&img_only, &[]), (false, true));
+
+        let buf_only = make_bitcode(Some(&["main", "dx.op.rawBufferStore.i32"]));
+        assert_eq!(super::dxil_store_flags(&buf_only, &[]), (true, false));
+
+        let atomic = make_bitcode(Some(&["main", "dx.op.atomicBinOp.i32"]));
+        assert_eq!(super::dxil_store_flags(&atomic, &[]), (true, true));
+
+        let unknown_store = make_bitcode(Some(&["main", "dx.op.futureCustomStore.i32"]));
+        assert_eq!(super::dxil_store_flags(&unknown_store, &[]), (true, true));
+
+        // Also validate against real compiled DXILs in dist-pascal092\shader-replace or target\shader-replace if present.
+        let candidates = [
+            std::path::Path::new(env!("CARGO_MANIFEST_DIR")).join("../../../dist-pascal092/shader-replace"),
+            std::path::Path::new(env!("CARGO_MANIFEST_DIR")).join("../../target/shader-replace"),
+        ];
+        if let Some(dir) = candidates.into_iter().find(|d| d.is_dir()) {
+            let mut checked = 0usize;
+            for entry in std::fs::read_dir(&dir).unwrap().flatten() {
+                let path = entry.path();
+                let Some(name) = path.file_name().and_then(|s| s.to_str()) else { continue };
+                if !name.ends_with(".dxil") {
+                    continue;
+                }
+                let bytes = std::fs::read(&path).unwrap();
+                let c = super::Container::parse(&bytes).unwrap();
+                let prog = super::DxilProgram::parse(c.part(super::FourCC::DXIL).unwrap().data).unwrap();
+                let parsed = super::bitcode_value_symtab_names(prog.bitcode);
+                assert!(parsed.is_some(), "failed to parse VALUE_SYMTAB for {name}");
+                let binds = super::bindings(&c).unwrap();
+                let flags = super::dxil_store_flags(prog.bitcode, &binds);
+                checked += 1;
+                match name {
+                    "b7a81f5b96f4ca93.mesh.dxil"
+                    | "89a622617919c92a.mesh.dxil"
+                    | "adc5c689b0552cc2.mesh.dxil"
+                    | "a6a6702e5c2a8ba9.mesh.dxil"
+                    | "43e24028d4a1faef.pixel.dxil"
+                    | "43fc2af1f70920f1.pixel.dxil"
+                    | "64ea0f3428db6a24.pixel.dxil"
+                    | "6539386abadf88c7.pixel.dxil"
+                    | "2d0cace65bc05bb2.pixel.dxil"
+                    | "7c649c422f6208e4.pixel.dxil"
+                    | "25ebc92075b62822.vertex.dxil" => assert_eq!(flags, (false, false), "{name}"),
+                    "d4f7cbbbf181e452.pixel.dxil" => assert_eq!(flags, (false, true), "{name}"),
+                    "c3f65a5eb6b8cbb3.pixel.dxil" => assert_eq!(flags, (true, true), "{name}"),
+                    _ => {}
+                }
+            }
+            assert!(checked >= 13, "expected compiled replacements in {}, found {checked}", dir.display());
         }
     }
 }

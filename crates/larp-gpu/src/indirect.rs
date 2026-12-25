@@ -664,10 +664,7 @@ impl PipelineFlags {
             // PS_DistantWindowEmissivesDeferred reads arguments and instances
             // written by window culling (#3340, #4360 by @BUZZARDGTA and @Obuk0).
             window_mask: stages.iter().any(|s| s.shader.stage == "pixel" && s.shader.hash == "a09dcf112c9345a7"),
-            writes_buffers: stages.iter().any(|s| {
-                let t = s.translated();
-                t.stores || t.replaced
-            }),
+            writes_buffers: stages.iter().any(|s| s.translated().writes_buffers()),
             rr_view: stages.iter().any(|s| s.shader.hash == "71883e40620a567a"),
             rr_water_fallback: hash == "441c0b3940ddfa2d",
             rr_hit_distance: stages.iter().any(|s| s.shader.hash == "63381c3250b287fa"),

@@ -1063,6 +1063,14 @@ impl FirstBind {
         result
     }
 
+    /// Runs `bind` under the PSO's stripe lock without marking first-bind done.
+    /// Used by background `meshemu` stub warming so `SetPipelineState` never
+    /// races with a gameplay thread's first bind of the same pipeline.
+    pub(crate) fn run_locked_raw<R>(key: usize, bind: impl FnOnce() -> R) -> R {
+        let _held = FIRST_BIND_LOCKS[first_bind_stripe(key)].lock().unwrap_or_else(|e| e.into_inner());
+        bind()
+    }
+
     #[cfg(test)]
     fn done(&self) -> bool {
         self.0.load(std::sync::atomic::Ordering::Acquire)
@@ -3120,6 +3128,7 @@ pub(super) mod tests {
             stores_images: false,
             threads: None,
             replaced: false,
+            replaced_stores: None,
             dxil: Default::default(),
             plan: OnceLock::new(),
         };
@@ -3157,11 +3166,21 @@ pub(super) mod tests {
         assert!(!PipelineFlags::new(&stages).writes_buffers);
         stages[1] = binding_stage(true);
         assert!(PipelineFlags::new(&stages).writes_buffers);
-        let shader = Arc::get_mut(&mut stages[1].shader).unwrap();
-        let t = shader.translated.get_mut().unwrap().as_mut().unwrap();
-        t.stores = false;
-        t.replaced = true;
+        {
+            let shader = Arc::get_mut(&mut stages[1].shader).unwrap();
+            let t = shader.translated.get_mut().unwrap().as_mut().unwrap();
+            t.stores = false;
+            t.replaced = true;
+        }
+        // Unverified replacement (replaced_stores = None) fails closed to true.
         assert!(PipelineFlags::new(&stages).writes_buffers);
+        // Verified read-only or image-only replacement does not write buffers.
+        for (stores, expected) in [((false, false), false), ((false, true), false), ((true, false), true)] {
+            let shader = Arc::get_mut(&mut stages[1].shader).unwrap();
+            let t = shader.translated.get_mut().unwrap().as_mut().unwrap();
+            t.replaced_stores = Some(stores);
+            assert_eq!(PipelineFlags::new(&stages).writes_buffers, expected);
+        }
     }
 
     #[test]
