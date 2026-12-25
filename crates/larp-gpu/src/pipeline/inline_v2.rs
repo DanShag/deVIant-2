@@ -641,6 +641,7 @@ fn owned(shader: &Shader, t: &Translated, mut host: HostShader) -> Arc<Shader> {
         translated: OnceLock::from(Some(selected)),
         unreplaced: OnceLock::new(),
         quad: OnceLock::new(),
+        ambient: shader.ambient,
     })
 }
 

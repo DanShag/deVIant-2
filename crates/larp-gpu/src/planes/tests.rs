@@ -191,6 +191,25 @@ fn color_filter_sdr_and_hdr10_pixels() -> windows::core::Result<()> {
                 }
                 assert_eq!(got[3], 1.0);
             }
+            // Verify live exposure (+1.0 EV with soft shoulder in SDR, linear scale in HDR).
+            ask_exposure(1.0);
+            set_exposure_soft_live("1.0");
+            let exposed = pixel(source, Layer::Corrected(0.0), hdr)?;
+            ask_exposure(0.0);
+            let gain = 2.0_f64;
+            for (channel, linear) in [0.9_f64, 0.8, 0.4].into_iter().enumerate() {
+                let target_lin = if hdr {
+                    linear * scale * gain
+                } else {
+                    (linear * gain / (1.0 + (gain - 1.0) * linear)).clamp(0.0, 1.0)
+                };
+                let expected = encode(target_lin);
+                assert!(
+                    (exposed[channel] - expected).abs() < 0.0002,
+                    "exposure HDR {hdr}, {exposed:?}, channel {channel}: expected {expected}"
+                );
+            }
+            assert_eq!(exposed[3], 1.0);
             assert_eq!(pixel(source, Layer::Overlay, hdr)?, overlay);
         }
     }

@@ -34,6 +34,8 @@ cbuffer Params : register(b0) {
     float paper_white_nits;
     uint flags;
     float reduction;
+    float exposure_mul;
+    float soft;
 };
 struct Corner {
     float4 at : SV_Position;
@@ -47,16 +49,33 @@ Corner corner(uint i : SV_VertexID) {
 }
 float4 correct_scene(Corner c) : SV_Target {
     float4 col = plane.Sample(stretch, c.uv);
-    if (reduction > 0.0) {
-        bool hdr = (flags & 1u) != 0u;
-        bool srgb_view = (flags & 4u) != 0u;
+    bool hdr = (flags & 1u) != 0u;
+    bool srgb_view = (flags & 4u) != 0u;
+    if (reduction > 0.0 || exposure_mul != 1.0) {
         float3 rgb = hdr ? pq_to_nits(col.rgb) : (srgb_view ? col.rgb : srgb_to_linear(col.rgb));
-        // Only neutralise the excess shared by red and green. Limit the
-        // blue lift to 30% of its light so saturated yellows stay yellow.
-        float lift = reduction * clamp(min(rgb.r, rgb.g) - rgb.b, 0.0, 0.30 * rgb.b);
-        // Subtract the added luminance in BT.2020 or BT.709, respectively.
-        rgb += lift * (float3(0.0, 0.0, 1.0) - (hdr ? 0.0593 : 0.0722));
-        if (lift > 0.0 || srgb_view)
+        bool changed = srgb_view;
+        if (reduction > 0.0) {
+            // Only neutralise the excess shared by red and green. Limit the
+            // blue lift to 30% of its light so saturated yellows stay yellow.
+            float lift = reduction * clamp(min(rgb.r, rgb.g) - rgb.b, 0.0, 0.30 * rgb.b);
+            // Subtract the added luminance in BT.2020 or BT.709, respectively.
+            rgb += lift * (float3(0.0, 0.0, 1.0) - (hdr ? 0.0593 : 0.0722));
+            changed = changed || (lift > 0.0);
+        }
+        if (exposure_mul != 1.0) {
+            if (hdr) {
+                rgb = max(rgb, 0.0) * exposure_mul;
+            } else {
+                // A shoulder (`soft`, 0..1): the dark parts take the whole gain and
+                // white stays white, where the plain gain clips everything above
+                // 1/gain (at +0.5 EV, a sunlit floor or wall, the same as white).
+                float3 lin = max(rgb, 0.0);
+                float k = exposure_mul > 1.0 ? saturate(soft) * (exposure_mul - 1.0) : 0.0;
+                rgb = saturate(lin * exposure_mul / (1.0 + k * lin));
+            }
+            changed = true;
+        }
+        if (changed)
             col.rgb = hdr ? nits_to_pq(rgb) : linear_to_srgb(rgb);
     }
     return col;
@@ -79,6 +98,56 @@ float4 texel(Corner c) : SV_Target {
     return col;
 }
 "#);
+
+/// Live exposure offset in EV (`LARP_EXPOSURE`, -2.0 to +2.0, 0.0 = off), stored as f32 bits.
+static EXPOSURE_EV: AtomicU32 = AtomicU32::new(0);
+
+/// Sets the live exposure offset in EV (clamped to `-2.0..=2.0`, 0.0 = off).
+pub fn ask_exposure(ev: f64) {
+    let clamped = if ev.is_finite() { (ev as f32).clamp(-2.0, 2.0) } else { 0.0 };
+    EXPOSURE_EV.store(clamped.to_bits(), Ordering::Relaxed);
+}
+
+/// Current exposure offset in EV.
+pub fn exposure_ev() -> f32 {
+    f32::from_bits(EXPOSURE_EV.load(Ordering::Relaxed))
+}
+
+/// How much of a raised exposure rolls off into white instead of clipping
+/// (`LARP_EXPOSURE_SOFT`, 0 = the plain gain, 1 = white stays white; default
+/// 1), stored as f32 bits; `evsoft=` in the live file of the stand-in.
+fn exposure_soft_cell() -> &'static AtomicU32 {
+    static SET: OnceLock<AtomicU32> = OnceLock::new();
+    SET.get_or_init(|| {
+        let v = std::env::var("LARP_EXPOSURE_SOFT").ok().and_then(|v| v.trim().parse::<f32>().ok()).unwrap_or(1.0);
+        AtomicU32::new(if v.is_finite() { v.clamp(0.0, 1.0) } else { 1.0 }.to_bits())
+    })
+}
+
+pub(crate) fn exposure_soft() -> f32 {
+    f32::from_bits(exposure_soft_cell().load(Ordering::Relaxed))
+}
+
+/// Sets the shoulder of a raised exposure (clamped to 0..=1).
+pub(crate) fn set_exposure_soft_live(spec: &str) {
+    let Ok(v) = spec.trim().parse::<f32>() else { return };
+    if !v.is_finite() {
+        return;
+    }
+    let v = v.clamp(0.0, 1.0);
+    exposure_soft_cell().store(v.to_bits(), Ordering::Relaxed);
+    tracing::info!(soft = v, "raised exposure's shoulder: updated live");
+}
+
+/// Whether a non-zero exposure offset is currently active.
+pub(crate) fn exposure_active() -> bool {
+    exposure_ev().abs() > 1e-4
+}
+
+/// Status string for the F10 settings menu.
+pub fn exposure_status() -> String {
+    format!("{:+.2} EV", exposure_ev())
+}
 
 /// Views of planes, in a heap of ours used as a ring: a view lasts until
 /// its list has run, and a present records one for each plane it draws.
@@ -138,7 +207,7 @@ impl Pass {
                     Constants: D3D12_ROOT_CONSTANTS {
                         ShaderRegister: 0,
                         RegisterSpace: 0,
-                        Num32BitValues: 3,
+                        Num32BitValues: 5,
                     },
                 },
                 ShaderVisibility: D3D12_SHADER_VISIBILITY_PIXEL,
@@ -294,6 +363,10 @@ pub(crate) fn record(
     viewed: DXGI_FORMAT,
     layer: Layer,
 ) -> bool {
+    let layer = match layer {
+        Layer::Scene if exposure_active() => Layer::Corrected(0.0),
+        other => other,
+    };
     let Some(pass) = pass(&host.device) else { return false };
     let Some(pipeline) = pass.pipeline(&host.device, format, layer.kind()) else { return false };
     draw(pass, &host.device, list, &pipeline, host.rtv(0, Some(back), None), size, plane, viewed, layer, crate::hdr::hdr_active());
@@ -351,10 +424,13 @@ fn draw(
         } else {
             0.0
         };
+        let exposure_mul = if blend { 1.0 } else { exposure_ev().exp2() };
         let constants = [
             crate::hdr::paper_white().to_bits(),
             flags,
             reduction.to_bits(),
+            exposure_mul.to_bits(),
+            exposure_soft().to_bits(),
         ];
         list.SetGraphicsRoot32BitConstants(1, constants.len() as u32, constants.as_ptr().cast(), 0);
         list.OMSetRenderTargets(1, Some(&target), false, None);

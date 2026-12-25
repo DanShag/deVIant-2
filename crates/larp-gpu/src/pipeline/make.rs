@@ -5111,6 +5111,7 @@ mod tests {
             translated: OnceLock::new(),
             unreplaced: OnceLock::new(),
             quad: OnceLock::new(),
+            ambient: None,
         })
     }
 
@@ -5169,6 +5170,7 @@ mod tests {
                         compile_started: Default::default(),
                         unreplaced: Default::default(),
                         quad: Default::default(),
+                        ambient: None,
                     };
                     start.wait();
                     assert_eq!(shader.translated().unwrap().replaced, sharp);

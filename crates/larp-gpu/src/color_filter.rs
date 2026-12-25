@@ -58,8 +58,9 @@ impl Filter {
         format: DXGI_FORMAT,
     ) -> Option<Arc<HostTexture>> {
         let percent = reduction_percent();
+        let active = percent != 0 || crate::planes::exposure_active();
         if self.fence.is_none() {
-            if percent == 0 {
+            if !active {
                 return None;
             }
             // SAFETY: a fence for our own lists on the graphics queue.
@@ -79,7 +80,7 @@ impl Filter {
                 "colour filter: device removed while checking the submission fence"
             ));
         }
-        if percent == 0 {
+        if !active {
             if finished >= self.sent {
                 *self = Self::default();
             }
