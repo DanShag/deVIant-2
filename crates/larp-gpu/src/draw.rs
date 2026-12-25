@@ -5673,7 +5673,6 @@ fn far_shadow_keep() -> Option<u32> {
 }
 
 /// The frame line's part for [`SHADOW_LEFT_OUT`], if any are left out.
-#[allow(dead_code)] // wired into host.rs report in step 6
 pub(crate) fn shadow_line(frames: f64) {
     let left_out = SHADOW_LEFT_OUT.swap(0, Ordering::Relaxed);
     if left_out != 0 && frames > 0.0 {
@@ -16146,6 +16145,15 @@ impl State {
             self.input_vertex = None;
         }
         if ran {
+            if vertices == 3
+                && instances == 1
+                && self.depth == 0
+                && crate::hudless::wanted()
+                && let &[target] = self.targets.as_slice()
+                && let Some(pipeline) = crate::pipeline::peek_host_pipeline(self.pipeline as This)
+            {
+                crate::hudless::before_target_draw(list, target as This, pipeline, true);
+            }
             let (count, from) = if cpu_rects {
                 (crate::indirect::expand_rect_vertices(vertices), 0)
             } else if expand_rects {

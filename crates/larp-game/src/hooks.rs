@@ -408,6 +408,14 @@ pub struct UpscalerMode {
     /// (after the one that commits the settings), called only by the
     /// reset.
     pub reset_sizes: Function,
+    /// The title's own temporal upscaler's (TAA2, pick 6) render size, its
+    /// object's slot 0x50: `(this, *width, *height, output width, output
+    /// height)`, the output size times its scale clamped to 0.2..1, a
+    /// scale its slot 0x48 sets to 0.6667 just before.
+    pub own_render_size: Function,
+    /// The same object's size it resolves to, its slot 0x58, with the same
+    /// arguments.
+    pub own_resolve_size: Function,
     /// Offset in the image of `g_frame_reset_request`, the byte the
     /// title's settings set to 1 to have the frame reset run.
     pub reset_request: usize,
@@ -1778,6 +1786,18 @@ const HOOKS: &[Hooks] = &[Hooks {
             rva: 0x261_92A0,
             // push rsi; sub rsp, 0x210.
             entry: &[0x56, 0x48, 0x81, 0xEC, 0x10, 0x02, 0x00, 0x00],
+            rip_relative: &[],
+        },
+        // vmovss xmm0, [rcx+0x90].
+        own_render_size: Function {
+            rva: 0x7E_9440,
+            entry: &[0xC5, 0xFA, 0x10, 0x81, 0x90, 0x00, 0x00, 0x00],
+            rip_relative: &[],
+        },
+        // vmovss xmm1, [rcx+0x94].
+        own_resolve_size: Function {
+            rva: 0x7E_9380,
+            entry: &[0xC5, 0xFA, 0x10, 0x89, 0x94, 0x00, 0x00, 0x00],
             rip_relative: &[],
         },
         reset_request: 0x75D_E420,

@@ -5337,6 +5337,9 @@ pub(crate) struct HostList {
     rt_read: std::sync::atomic::AtomicBool,
     rt_write: std::sync::atomic::AtomicBool,
     rt_write_epoch: AtomicU64,
+    /// Whether this list recorded a pre-HUD colour copy (`crate::hudless`),
+    /// by copy id (0: none).
+    hudless: AtomicU64,
     /// What the title's list holds that this host list does not show, as
     /// [`Repeat`] bits; set when a submission takes it ([`HostList::mark`]).
     repeat: std::sync::atomic::AtomicU8,
@@ -13729,6 +13732,7 @@ impl Host {
                 rt_read: std::sync::atomic::AtomicBool::new(false),
                 rt_write: std::sync::atomic::AtomicBool::new(false),
                 rt_write_epoch: AtomicU64::new(0),
+                hudless: AtomicU64::new(0),
                 repeat: std::sync::atomic::AtomicU8::new(0),
                 card_fills: Mutex::default(),
                 card_declared: Mutex::default(),
@@ -17622,6 +17626,7 @@ impl Host {
             let send_title_list = !released && folded.is_none() && (own || list.has_gpu_work());
             if let Some(batches) = folded {
                 list.layouts_submitted();
+                crate::hudless::submitted(list.hudless.swap(0, Ordering::Relaxed));
                 queue_barriers(&mut prelude, batches);
             }
             #[cfg(feature = "diagnostics")]
@@ -17653,6 +17658,7 @@ impl Host {
                 // Its title barriers run, in this order: the layouts they
                 // leave are the textures' from here.
                 list.layouts_submitted();
+                crate::hudless::submitted(list.hudless.swap(0, Ordering::Relaxed));
                 lists.push(Some((*list.list).clone()));
                 carried::sent(list.segments());
             }
@@ -19012,9 +19018,18 @@ impl HostList {
         self.dirty.load(Ordering::Relaxed) & bit != 0
     }
 
+    pub(crate) fn hudless(&self) -> u64 {
+        self.hudless.load(Ordering::Relaxed)
+    }
+
+    pub(crate) fn mark_hudless(&self, id: u64) {
+        self.hudless.store(id, Ordering::Relaxed);
+    }
+
     /// What the list kept for its last recording goes. Only after the
     /// list's last submission finished.
     fn clear(&self) {
+        crate::hudless::discard(self.hudless.swap(0, Ordering::Relaxed));
         self._alive.used();
         self.id.store(fresh_id(), Ordering::Relaxed);
         self.gpu_work.store(GPU_EMPTY, Ordering::Relaxed);
@@ -21998,7 +22013,7 @@ impl Host {
 
 /// The swap chain formats a presented texture can be copied into: its own
 /// family's.
-fn swap_format(format: DXGI_FORMAT) -> Option<DXGI_FORMAT> {
+pub(crate) fn swap_format(format: DXGI_FORMAT) -> Option<DXGI_FORMAT> {
     Some(match format.0 {
         27..=32 => DXGI_FORMAT_R8G8B8A8_UNORM,
         87 | 90 | 91 => DXGI_FORMAT_B8G8R8A8_UNORM,
@@ -22940,6 +22955,7 @@ impl Meter {
                 making = crate::pipeline::making(),
             );
             crate::cardzones::report();
+            crate::draw::shadow_line(frames);
             if let Some(report) = ON_EVERY_REPORT.get() {
                 report();
             }
@@ -23128,10 +23144,15 @@ impl Host {
                 }
             }
         }
+        // Capture the title's presented texture address and any submitted
+        // pre-HUD copy before colour filter / exposure swaps `shown`.
+        let raw_hudless = crate::hudless::presented(&shown.texture);
         // Select one scene for generation, both warp paths, readbacks and direct
         // presentation. The title keeps its unmodified image and temporal history.
         let enhanced = crate::dlss::nr::present(self, shown, size, format);
-        let corrected = p.filter.present(self, enhanced.as_deref().unwrap_or(shown), size, format);
+        let (corrected, filtered_hudless) =
+            p.filter.present(self, enhanced.as_deref().unwrap_or(shown), raw_hudless.as_ref(), size, format);
+        let hudless = if corrected.is_some() { filtered_hudless } else { raw_hudless };
         let selected = corrected.or(enhanced);
         let shown = selected.as_deref().unwrap_or(shown);
         let texture = &shown.texture;
@@ -23145,7 +23166,7 @@ impl Host {
         crate::sharpen::trim_disabled();
         crate::framewarp::trim_disabled();
         let dlssfg_t0 = std::time::Instant::now();
-        let dlssfg_presented = !xefg && crate::dlssfg::present(self, &p.swap_chain, shown, &laid, size, size, format, read_now);
+        let dlssfg_presented = !xefg && crate::dlssfg::present(self, &p.swap_chain, shown, &laid, size, size, format, read_now, hudless);
         note_hitch_us(HITCH_DLSSFG, dlssfg_t0.elapsed().as_micros() as u64);
         if dlssfg_presented {
             crate::frame::hold_to_vblanks(None);

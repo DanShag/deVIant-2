@@ -341,6 +341,7 @@ impl Layer {
     }
 }
 
+#[derive(Clone, Copy)]
 pub(crate) enum Layer {
     Scene,
     Overlay,

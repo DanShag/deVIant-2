@@ -462,6 +462,8 @@ options! {
         "heat_haze" => row("Heat haze", "Shimmer above hot roads and engines."),
         "rain_fix" => row("Rain fix",
             "Brings back missing rain in free roam. Missions and cutscenes keep their own rain."),
+        "lighting_preset" => row("Lighting preset",
+            "Indirect light stand-in preset for non-RT GPUs: file (ambient-live.txt), day / indoor, or night / contrast."),
     }
     EXPERIMENTAL("Experimental") {
         "neural_rendering" => row("Neural Rendering",
@@ -503,6 +505,8 @@ options! {
             "A steady lower limit can feel smoother than a higher frame rate that jumps around."),
     }
     BRIGHTNESS("Brightness and HDR") {
+        "exposure" => row("Exposure (EV)",
+            "Live brightness offset (-2.0 to +2.0 EV) with soft highlight shoulder. Updates immediately.").slider(),
         "gamma" => row("Gamma", "Higher values look darker.").slider().when(|v| v("hdr") == 0.0),
         "hdr" => row("HDR", "Turn on HDR in the Windows display settings first."),
         "hdr_peak_brightness" => row("Peak brightness",
@@ -741,10 +745,15 @@ pub(super) fn choice(key: &str, text: &'static str) -> Cow<'static, str> {
         ("controller_speaker", "both") => "Controller and main output",
         ("resolution", _) => return text.replace('x', "×").into(),
         ("hdr_peak_brightness" | "hdr_paper_white", _) => return format!("{text} nits").into(),
+        ("exposure", _) => return format!("{text} EV").into(),
+        ("lighting_preset", "file") => "File",
+        ("lighting_preset", "day / indoor") => "Day / indoor",
+        ("lighting_preset", "night / contrast") => "Night / contrast",
         ("first_person_fov" | "frame_warp_reach", _) => return format!("{text}°").into(),
         (_, "dlss") => "DLSS",
         (_, "fsr") => "FSR",
         (_, "xess") => "XeSS",
+        (_, "mvfg") => "MVFG",
         (_, "rcas") => "RCAS",
         (_, "cas") => "CAS",
         (_, "nis") => "NIS",
@@ -982,7 +991,7 @@ mod tests {
         assert_eq!(steps("texture_detail"), ["Quarter", "Half", "Full"]);
         assert_eq!(steps("texture_sharpness"), ["Off", "Soft", "Sharp"]);
         assert_eq!(steps("upscaler_mode"), [
-            "Ultra performance", "Performance", "Balanced", "Quality", "Ultra quality", "Native",
+            "Ultra performance", "0.4", "0.45", "Performance", "Balanced", "Quality", "Ultra quality", "Native",
         ]);
         assert_eq!(steps("neural_rendering_scale"), ["25%", "50%", "75%", "100%"]);
         assert_eq!(steps("neural_rendering_passes"), ["1x", "2x", "3x"]);

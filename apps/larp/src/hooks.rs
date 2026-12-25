@@ -2245,6 +2245,112 @@ fn taau_keeps_the_original_render_size_and_return_value() {
     assert_eq!((result, w, h), (42, 1280, 720));
 }
 
+/// The title's own upscaler's render size and resolve size as they were.
+static OWN_RENDER_SIZE: AtomicUsize = AtomicUsize::new(0);
+static OWN_RESOLVE_SIZE: AtomicUsize = AtomicUsize::new(0);
+/// Whether both detours are placed: until then (or if one could not be)
+/// each passes the title's sizes through, so the render size is never
+/// changed without the resolve size.
+static OWN_BOTH: std::sync::atomic::AtomicBool = std::sync::atomic::AtomicBool::new(false);
+static OWN_SAID: std::sync::atomic::AtomicU64 = std::sync::atomic::AtomicU64::new(0);
+
+type OwnSize = extern "system" fn(usize, *mut i32, *mut i32, i32, i32) -> i32;
+
+extern "system" fn own_render_size(this: usize, width: *mut i32, height: *mut i32, out_width: i32, out_height: i32) -> i32 {
+    // SAFETY: what the detour stored before this could be reached: the function as it was.
+    let original: OwnSize = unsafe { std::mem::transmute(OWN_RENDER_SIZE.load(Ordering::Acquire)) };
+    let result = original(this, width, height, out_width, out_height);
+    if width.is_null() || height.is_null() {
+        return result;
+    }
+    // SAFETY: the two results the title's function has just written, not null.
+    let title = unsafe { (width.read(), height.read()) };
+    let taken = own_sizes_if_both(out_width, out_height).map(|(render, _)| render);
+    if let Some((w, h)) = taken {
+        // SAFETY: as above.
+        unsafe {
+            width.write(w);
+            height.write(h);
+        }
+    }
+    let (w, h) = taken.unwrap_or(title);
+    let said = (u64::from(w as u32) << 32) | u64::from(h as u32);
+    if OWN_SAID.swap(said, Ordering::Relaxed) != said {
+        tracing::info!(
+            "upscaler: the title's own renders at {w}x{h} of a {out_width}x{out_height} output ({})",
+            if taken.is_some() {
+                format!("the render scale set; the title's own would be {}x{}", title.0, title.1)
+            } else {
+                "the title's own scale; set the render scale to change it".to_owned()
+            }
+        );
+    }
+    result
+}
+
+extern "system" fn own_resolve_size(this: usize, width: *mut i32, height: *mut i32, out_width: i32, out_height: i32) -> i32 {
+    // SAFETY: what the detour stored before this could be reached: the function as it was.
+    let original: OwnSize = unsafe { std::mem::transmute(OWN_RESOLVE_SIZE.load(Ordering::Acquire)) };
+    let result = original(this, width, height, out_width, out_height);
+    if width.is_null() || height.is_null() {
+        return result;
+    }
+    if let Some((_, (w, h))) = own_sizes_if_both(out_width, out_height) {
+        // SAFETY: the two results the title's function has just written, not null.
+        unsafe {
+            width.write(w);
+            height.write(h);
+        }
+    }
+    result
+}
+
+fn own_sizes_if_both(out_width: i32, out_height: i32) -> Option<((i32, i32), (i32, i32))> {
+    if !OWN_BOTH.load(Ordering::Acquire) {
+        return None;
+    }
+    larp_hle::dlss::own_sizes(out_width, out_height)
+}
+
+fn first_other_code<'a>(base: usize, fs: &[&'a larp_game::hooks::Function]) -> Option<&'a larp_game::hooks::Function> {
+    fs.iter().copied().find(|f| {
+        // SAFETY: the caller's image is mapped at `base`, and each entry lies in its code.
+        unsafe { std::slice::from_raw_parts((base + f.rva) as *const u8, f.entry.len()) != f.entry }
+    })
+}
+
+/// Detours the title's own upscaler's render and resolve sizes in the image at `base`,
+/// so that a render scale set in settings or `LARP_RENDER_SCALE` counts on TAAU.
+pub fn own_upscaler_sizes(base: usize, mode: &larp_game::hooks::UpscalerMode) -> bool {
+    if let Some(f) = first_other_code(base, &[&mode.own_render_size, &mode.own_resolve_size]) {
+        tracing::warn!(
+            "upscaler: the title's own upscaler's sizes not placed: the code at title+{:#x} is not the code the \
+             hook was written for; it renders at two thirds of the output whatever the render scale",
+            f.rva
+        );
+        return false;
+    }
+    for (f, entry, slot, name) in [
+        (&mode.own_render_size, own_render_size as *const () as usize, &OWN_RENDER_SIZE, "render size"),
+        (&mode.own_resolve_size, own_resolve_size as *const () as usize, &OWN_RESOLVE_SIZE, "resolve size"),
+    ] {
+        // SAFETY: the table is for this exact image (its hash), mapped at `base`, and no title code runs yet.
+        match unsafe { larp_loader::detour(base + f.rva, f.entry, f.rip_relative, entry, slot) } {
+            Ok(()) => tracing::debug!("hook: the title's own upscaler's {name} at title+{:#x}: the render scale set", f.rva),
+            Err(e) => {
+                tracing::warn!(
+                    "upscaler: the title's own upscaler's {name} at title+{:#x} not placed: {e}; it renders at two \
+                     thirds of the output whatever the render scale",
+                    f.rva
+                );
+                return false;
+            }
+        }
+    }
+    OWN_BOTH.store(true, Ordering::Release);
+    true
+}
+
 /// Detours the title's upscaler pick in the image at `base` so that the
 /// FidelityFX path is taken (`LARP_UPSCALER`), and that path's render size;
 /// false if not placed, which leaves the pick as it was. Call before the

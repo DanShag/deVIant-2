@@ -773,6 +773,24 @@ pub(crate) fn set_perf_key(vk: u8) {
     }
 }
 
+/// Built-in F7/F8/F9 hotkeys can be reserved for external mods with
+/// `LARP_RESERVE_F7=1`, `LARP_RESERVE_F8=1` / `LARP_RESERVE_F9=1` (the F5
+/// equivalent is `LARP_RESERVE_F5`, used for the Kerosene trainer). Reserved
+/// keys are neither handled nor removed from the input the title and mods see.
+pub(super) fn reserve_mod_key(vk: u8) -> bool {
+    let idx = match vk {
+        0x76 => 0usize,
+        0x77 => 1,
+        0x78 => 2,
+        _ => return false,
+    };
+    static RESERVED: std::sync::OnceLock<[bool; 3]> = std::sync::OnceLock::new();
+    RESERVED.get_or_init(|| {
+        ["LARP_RESERVE_F7", "LARP_RESERVE_F8", "LARP_RESERVE_F9"]
+            .map(|name| std::env::var_os(name).is_some_and(|v| v == "1"))
+    })[idx]
+}
+
 /// Track physical edges on the poll thread, even while disabled or capturing.
 /// A key held across a live change must be released before it can toggle.
 /// While F10 is open, keep Page Up / Page Down working as its tab keys.
@@ -781,6 +799,9 @@ fn perf_key(mut keys: Vec<KeyState>, toggle: impl FnOnce()) -> Vec<KeyState> {
         static HELD: std::cell::RefCell<Vec<u8>> = const { std::cell::RefCell::new(Vec::new()) };
     }
     let key = PERF_KEY.load(Ordering::Relaxed);
+    if reserve_mod_key(key) {
+        return keys;
+    }
     let was_held = HELD.with_borrow_mut(|held| {
         let previous = held.contains(&key);
         held.clear();
@@ -1077,7 +1098,8 @@ fn menu_held(pad: &PadState, keys: &[KeyState], back: u32, chord: bool) -> u32 {
     ];
     let mut held = shortcuts
         .iter()
-        .filter(|(vk, _)| *vk != 0 && keys.iter().any(|k| k.virtual_key == *vk))
+        .filter(|(vk, _)| *vk != 0 && !(*vk == 0x76 && reserve_mod_key(*vk)))
+        .filter(|(vk, _)| keys.iter().any(|k| k.virtual_key == *vk))
         .fold(0, |all, (_, action)| all | action);
     // Fullscreen owns Enter until it lifts. Mask only keyboard confirmation,
     // before joining the controller buttons below.
@@ -1251,7 +1273,10 @@ fn menu_back_sources_remain_distinct() {
 // B is joined across devices. Leave it down if any visible source is a
 // fresh press, including a script sharing slot zero with a physical pad.
 fn filter_menu_input(pad: &mut PadState, keys: &mut Vec<KeyState>, back: u32, closing: u32, chord: bool) -> u32 {
-    keys.retain(|key| key.virtual_key != FIRST_PERSON_KEY.load(Ordering::Relaxed) && !mnk::closing_key(key.virtual_key, closing));
+    let fp = FIRST_PERSON_KEY.load(Ordering::Relaxed);
+    keys.retain(|key| {
+        (reserve_mod_key(key.virtual_key) || key.virtual_key != fp) && !mnk::closing_key(key.virtual_key, closing)
+    });
     let mut pad_block = if back != 0 && back & !closing == 0 { B } else { 0 };
     if chord && closing & crate::settings::TOGGLE != 0 {
         pad_block |= VIEW | MENU;

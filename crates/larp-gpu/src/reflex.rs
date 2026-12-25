@@ -510,7 +510,7 @@ fn sleep_held() -> bool {
         limit: GIVEN_LIMIT.load(Relaxed) != 0,
         generating: crate::dlssfg::running().is_some(),
         dlss: crate::streamline::active() && crate::dlssfg::dlss_wanted(),
-        fsr: crate::dlssfg::fsr_wanted(),
+        fsr: crate::dlssfg::own_wanted(),
         xess: crate::xefg::reserves_latency(),
     }
     .holds()

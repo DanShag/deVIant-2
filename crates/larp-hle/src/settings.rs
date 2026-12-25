@@ -358,6 +358,7 @@ fn parse_vendor_choice_env(s: &Setting, text: &str) -> Option<f64> {
         "1" => Some(1.0),
         "2" => Some(2.0),
         "3" => Some(3.0),
+        "4" if s.target == Target::FrameGenerator => Some(4.0),
         t => s.choices.iter().find(|c| c.text.eq_ignore_ascii_case(t)).map(|c| c.value),
     }
 }
@@ -374,6 +375,10 @@ fn env(s: &Setting) -> Option<(String, f64)> {
         Target::Sharpening => match text.trim() {
             t if t.eq_ignore_ascii_case("off") => Some(0.0),
             t => t.parse::<f64>().ok().filter(|v| (0.0..=1.0).contains(v)),
+        },
+        Target::Exposure => match text.trim() {
+            t if t.eq_ignore_ascii_case("off") => Some(0.0),
+            t => t.parse::<f64>().ok().filter(|v| (-2.0..=2.0).contains(v)),
         },
         // Upscaler sharpening filter: rcas (0), cas (1) or nis (2).
         Target::Sharpener => match text.trim().to_ascii_lowercase().as_str() {
@@ -442,6 +447,7 @@ fn env(s: &Setting) -> Option<(String, f64)> {
         | Target::NeuralRenderingAutoMask
         | Target::NeuralRenderingPreset
         | Target::RainFix
+        | Target::AmbientPreset
         | Target::StickSensitivity(_)
         | Target::StickCurve(_)
         | Target::Controller(_)
@@ -518,6 +524,7 @@ fn ours(def: &Setting, value: Option<f64>) {
         Target::Upscaler => larp_gpu::dlss::ask_upscaler(value.map(|v| v as u32)),
         Target::UpscalerScale => larp_gpu::dlss::ask_scale(value),
         Target::Sharpening => larp_gpu::sharpen::ask(value.unwrap_or(0.2)),
+        Target::Exposure => larp_gpu::planes::ask_exposure(value.unwrap_or(0.0)),
         Target::Sharpener => larp_gpu::sharpen::ask_mode(value.unwrap_or(0.0) as u32),
         Target::RayReconstruction => larp_gpu::rr::ask(value.map(|v| v != 0.0)),
         Target::NeuralRendering => larp_gpu::dlss::nr::ask(value.map(|v| v != 0.0)),
@@ -561,6 +568,7 @@ fn ours(def: &Setting, value: Option<f64>) {
         Target::TrafficDensity => crate::population::set_traffic(value.map(|v| v as f32)),
         Target::ColorFilter => larp_gpu::color_filter::ask(value),
         Target::RainFix => RAIN_FIX.store(value.map_or(0, |v| if v == 0.0 { 1 } else { 2 }), Ordering::Relaxed),
+        Target::AmbientPreset => larp_gpu::ambient::set_lighting_preset(value.map(|v| v as u8)),
         Target::PanelKey(_) | Target::PanelScale => panels::apply(def, value),
         Target::StickSensitivity(stick) => sticks::set_sensitivity(stick, value.unwrap_or(1.0)),
         Target::StickCurve(stick) => sticks::set_quadratic(stick, value == Some(1.0)),
@@ -600,6 +608,7 @@ fn ours_status(def: &Setting) -> String {
         Target::FrameGeneration => larp_gpu::dlssfg::status(),
         Target::Upscaler | Target::UpscalerScale => larp_gpu::dlss::status(),
         Target::Sharpening | Target::Sharpener => larp_gpu::sharpen::status(),
+        Target::Exposure => larp_gpu::planes::exposure_status(),
         Target::RayReconstruction => larp_gpu::rr::status(),
         Target::RawReflections => larp_gpu::rrraw::status(),
         Target::NeuralRendering
@@ -647,6 +656,7 @@ fn ours_status(def: &Setting) -> String {
         | Target::PerfOverlay
         | Target::PanelKey(_)
         | Target::Controller(_)
+        | Target::AmbientPreset
         | Target::Field { .. }
         | Target::OutputSize { .. } => String::new(),
     }
@@ -1117,6 +1127,7 @@ unsafe fn get(block: *const u8, target: Target) -> Option<f64> {
             | Target::FramePacing
             | Target::Upscaler
             | Target::Sharpening
+            | Target::Exposure
             | Target::Sharpener
             | Target::RayReconstruction
             | Target::NeuralRendering
@@ -1150,6 +1161,7 @@ unsafe fn get(block: *const u8, target: Target) -> Option<f64> {
             | Target::PerfOverlay
             | Target::PanelKey(_)
             | Target::RainFix
+            | Target::AmbientPreset
             | Target::StickSensitivity(_)
             | Target::StickCurve(_)
             | Target::Controller(_)
@@ -1180,6 +1192,7 @@ unsafe fn put(block: *mut u8, target: Target, v: f64) {
             | Target::FramePacing
             | Target::Upscaler
             | Target::Sharpening
+            | Target::Exposure
             | Target::Sharpener
             | Target::RayReconstruction
             | Target::NeuralRendering
@@ -1213,6 +1226,7 @@ unsafe fn put(block: *mut u8, target: Target, v: f64) {
             | Target::PerfOverlay
             | Target::PanelKey(_)
             | Target::RainFix
+            | Target::AmbientPreset
             | Target::StickSensitivity(_)
             | Target::StickCurve(_)
             | Target::Controller(_)
@@ -1327,6 +1341,51 @@ unsafe fn apply_draw_scale(block: *mut u8, opts: &[Opt], scale: Option<f64>) {
 /// title's own values read from it first where ours are not in it.
 ///
 /// # Safety
+/// The render scale's choice of value `value` as a fraction (its text,
+/// `2/3`), if one is set: `None` leaves the title's own two thirds.
+fn render_scale(def: &Setting, value: Option<f64>) -> Option<(u32, u32)> {
+    let v = value?;
+    let text = def.choices.iter().find(|c| (c.value - v).abs() < 1e-4)?.text;
+    let (n, d) = text.split_once('/')?;
+    Some((n.trim().parse().ok()?, d.trim().parse().ok()?))
+}
+
+/// `LARP_RENDER_SCALE`, the title's own upscaler's render size as a part
+/// of the output: `1/1`, `2/3`, or a decimal (`0.5`). Unset leaves the
+/// title's own two thirds.
+fn env_render_scale() -> Option<(u32, u32)> {
+    let text = std::env::var("LARP_RENDER_SCALE").ok()?;
+    let t = text.trim();
+    if let Some((n, d)) = t.split_once('/') {
+        let n: u32 = n.trim().parse().ok()?;
+        let d: u32 = d.trim().parse().ok()?;
+        return (n > 0 && d > 0 && n <= d).then_some((n, d));
+    }
+    let v: f64 = t.parse().ok()?;
+    if !(v > 0.0 && v <= 1.0) {
+        return None;
+    }
+    let den = 1000u32;
+    let num = (v * f64::from(den)).round() as u32;
+    let g = gcd(num, den);
+    Some((num / g, den / g))
+}
+
+fn gcd(mut a: u32, mut b: u32) -> u32 {
+    while b != 0 {
+        let t = b;
+        b = a % b;
+        a = t;
+    }
+    a.max(1)
+}
+
+/// Asks the title's own upscaler for the render scale the environment or
+/// the settings set, or its own two thirds when neither does.
+fn ask_render_scale(o: &Opt) {
+    larp_gpu::dlss::ask_own_scale(env_render_scale().or_else(|| render_scale(o.def, o.written())));
+}
+
 /// `block` must be the title's settings block, [`BLOCK_SIZE`] bytes,
 /// writable, and not read by another thread meanwhile.
 pub unsafe fn applying(block: *mut u8) {
@@ -1346,6 +1405,9 @@ pub unsafe fn applying(block: *mut u8) {
     let protect = protect_jitter();
     let mut ours = Vec::new();
     for o in &mut s.opts {
+        if o.def.key == "scaling_mode" {
+            ask_render_scale(o);
+        }
         // SAFETY: the caller's block.
         let Some(was) = (unsafe { get(block, o.def.target) }) else {
             continue;
@@ -1690,6 +1752,9 @@ pub unsafe fn asking(manager: usize, world_lod: *const f32) {
             continue;
         };
         o.running = pick;
+        if o.def.key == "scaling_mode" {
+            ask_render_scale(o);
+        }
         if o.def.key == "frame_rate" {
             live_frame_rate = Some((o.written(), o.title));
         }
@@ -2545,11 +2610,14 @@ mod tests {
                 let number = format!("{}", c.value as u32);
                 assert_eq!(parse_vendor_choice_env(def, &number), Some(c.value), "{} {number}", def.key);
             }
-            assert_eq!(parse_vendor_choice_env(def, "4"), None, "{}", def.key);
+            assert_eq!(parse_vendor_choice_env(def, "5"), None, "{}", def.key);
         }
+        let upscaler = SETTINGS.iter().find(|d| d.target == Target::Upscaler).unwrap();
+        assert_eq!(parse_vendor_choice_env(upscaler, "4"), None);
         let generator = SETTINGS.iter().find(|d| d.target == Target::FrameGenerator).unwrap();
         assert_eq!(parse_vendor_choice_env(generator, "0"), None);
         assert_eq!(parse_vendor_choice_env(generator, " 3 "), Some(3.0));
+        assert_eq!(parse_vendor_choice_env(generator, " 4 "), Some(4.0));
     }
 
     #[test]

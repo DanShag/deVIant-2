@@ -59,6 +59,8 @@ pub mod bvh;
 pub mod dlss;
 pub mod dlssfg;
 pub mod framewarp;
+mod hudless;
+mod mvfg;
 pub mod rr;
 pub mod rrraw;
 pub(crate) mod mip_bias;
@@ -148,7 +150,7 @@ mod pickwatch;
 mod texlevels;
 mod texture;
 mod titleviews;
-mod planes;
+pub mod planes;
 mod stall;
 pub use stall::{disk_read, notices_from, settings_applied};
 #[cfg(feature = "diagnostics")]

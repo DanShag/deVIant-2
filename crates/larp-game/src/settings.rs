@@ -47,6 +47,8 @@ pub enum Target {
     /// The upscaled picture's sharpening (`larp_gpu::sharpen`): 0 off
     /// to 1.
     Sharpening,
+    /// Live exposure offset in EV (`larp_gpu::planes`): -2.0 to +2.0 EV.
+    Exposure,
     /// Which sharpening filter runs on DLSS output (`larp_gpu::sharpen`):
     /// 0 AMD RCAS (default), 1 AMD CAS, 2 NVIDIA NIS.
     Sharpener,
@@ -136,6 +138,9 @@ pub enum Target {
     PanelKey(&'static str),
     /// Live override of the launcher rain fix. Default follows LARP_RAIN_FIX.
     RainFix,
+    /// Live indirect-light preset (`larp_gpu::ambient::set_lighting_preset`):
+    /// 0 follows `ambient-live.txt` (default), 1 Day / indoor, 2 Night / contrast.
+    AmbientPreset,
     /// When the performance advisor shows alerts or its limiter bar
     /// (`larp_gpu::overlay::advisor::Mode`): 0 off, 1 auto (problems only,
     /// default), 2 always.
@@ -168,6 +173,7 @@ impl Target {
             Target::Upscaler => Some("DLSS where the card has it, else FSR"),
             Target::UpscalerScale => None,
             Target::Sharpening => Some("0.2"),
+            Target::Exposure => Some("0.0"),
             Target::RayReconstruction => Some("off"),
             Target::NeuralRendering => Some("off"),
             Target::NeuralRenderingScale => Some("100%"),
@@ -229,6 +235,7 @@ impl Target {
             Target::Hdr => Some("off"),
             Target::HdrPaperWhite => Some("150"),
             Target::RainFix => Some("launcher"),
+            Target::AmbientPreset => Some("file"),
             Target::PanelKey(default) => Some(default),
             Target::PerfAlerts => Some("auto"),
             Target::PerfOverlay => Some("off"),
@@ -254,6 +261,7 @@ impl Target {
             | Target::FramePacing
             | Target::Upscaler
             | Target::Sharpening
+            | Target::Exposure
             | Target::Sharpener
             | Target::RayReconstruction
             | Target::NeuralRendering
@@ -284,6 +292,7 @@ impl Target {
             | Target::ColorFilter
             | Target::PanelScale
             | Target::RainFix
+            | Target::AmbientPreset
             | Target::PanelKey(_)
             | Target::PerfAlerts
             | Target::PerfOverlay
@@ -1081,6 +1090,8 @@ pub const SETTINGS: &[Setting] = &[
             c("quality", 2.0 / 3.0),
             c("balanced", 0.58),
             c("performance", 0.5),
+            c("0.45", 0.45),
+            c("0.4", 0.4),
             c("ultra performance", 1.0 / 3.0),
         ],
         when: When::Reset,
@@ -1127,6 +1138,30 @@ pub const SETTINGS: &[Setting] = &[
         choices: &[c("off", 0.0), c("on", 1.0)],
         when: When::Now,
         env: Some("LARP_RR"),
+    },
+    Setting {
+        key: "exposure",
+        page: Page::Picture,
+        label: "Exposure (EV)",
+        about: "Live brightness offset in EV for the finished picture (-2.0 to +2.0 EV). Works immediately without restarting.",
+        target: Target::Exposure,
+        choices: &[
+            c("-2.0", -2.0),
+            c("-1.5", -1.5),
+            c("-1.0", -1.0),
+            c("-0.75", -0.75),
+            c("-0.5", -0.5),
+            c("-0.25", -0.25),
+            c("0.0", 0.0),
+            c("+0.25", 0.25),
+            c("+0.5", 0.5),
+            c("+0.75", 0.75),
+            c("+1.0", 1.0),
+            c("+1.5", 1.5),
+            c("+2.0", 2.0),
+        ],
+        when: When::Now,
+        env: Some("LARP_EXPOSURE"),
     },
     Setting {
         key: "raw_reflections",
@@ -1252,9 +1287,9 @@ pub const SETTINGS: &[Setting] = &[
         key: "frame_generator",
         page: Page::Picture,
         label: "Frame generator",
-        about: "What generates the pictures between the title's frames: NVIDIA DLSS frame generation (Streamline; RTX 40/50 or MFG-Unlocker), AMD FSR (2x on any card), or Intel XeSS (2x on NVIDIA/AMD, 2x-4x on Intel Arc; libxess_fg.dll + libxell.dll in xess\\ beside vodka.exe; takes effect on restart).",
+        about: "What generates the pictures between the title's frames: NVIDIA DLSS frame generation (Streamline; RTX 40/50 or MFG-Unlocker), AMD FSR (2x on any card), Intel XeSS (2x on NVIDIA/AMD, 2x-4x on Intel Arc; takes effect on restart), or MVFG, the layer's own from the motion vectors (any card, up to 4x).",
         target: Target::FrameGenerator,
-        choices: &[c("dlss", 1.0), c("fsr", 2.0), c("xess", 3.0)],
+        choices: &[c("dlss", 1.0), c("fsr", 2.0), c("xess", 3.0), c("mvfg", 4.0)],
         when: When::Now,
         env: Some("LARP_FRAME_GENERATOR"),
     },
@@ -1548,6 +1583,16 @@ pub const SETTINGS: &[Setting] = &[
         about: "Default follows the launcher. On or Off overrides it immediately. Missions and cutscenes keep their own rain.",
         target: Target::RainFix,
         choices: SWITCH,
+        when: When::Now,
+        env: None,
+    },
+    Setting {
+        key: "lighting_preset",
+        page: Page::Picture,
+        label: "Lighting preset",
+        about: "Live preset: file = ambient-live.txt; day / indoor = 6, 0.9; night / contrast = 1, 0.01 (ambient, night; edit preset_day= / preset_night=).",
+        target: Target::AmbientPreset,
+        choices: &[c("file", 0.0), c("day / indoor", 1.0), c("night / contrast", 2.0)],
         when: When::Now,
         env: None,
     },
@@ -3044,6 +3089,25 @@ mod tests {
         assert_eq!(def.target.layer_default(), Some("launcher"));
         assert!(!def.target.in_block() && !def.at_launch() && !def.ini_only());
         assert!(def.label.len() < 32 && lines(def.about, 74) <= 2);
+    }
+
+    #[test]
+    fn lighting_preset_and_exposure_are_live_picture_settings() {
+        let def = SETTINGS.iter().find(|s| s.key == "lighting_preset").unwrap();
+        assert_eq!((def.page, def.target, def.when), (Page::Picture, Target::AmbientPreset, When::Now));
+        assert_eq!(def.choices, &[c("file", 0.0), c("day / indoor", 1.0), c("night / contrast", 2.0)]);
+        assert_eq!(def.env, None);
+        assert_eq!(def.target.layer_default(), Some("file"));
+        assert!(!def.target.in_block() && !def.at_launch() && !def.ini_only());
+        assert!(def.label.len() < 32 && lines(def.about, 74) <= 2, "{}", def.about);
+
+        let exp = SETTINGS.iter().find(|s| s.key == "exposure").unwrap();
+        assert_eq!((exp.page, exp.target, exp.when), (Page::Picture, Target::Exposure, When::Now));
+        assert_eq!(exp.env, Some("LARP_EXPOSURE"));
+        assert_eq!(exp.target.layer_default(), Some("0.0"));
+        assert!(exp.choices.iter().any(|c| c.text == "0.0" && c.value == 0.0));
+        assert!(!exp.target.in_block() && !exp.at_launch() && !exp.ini_only());
+        assert!(exp.label.len() < 32 && lines(exp.about, 74) <= 2, "{}", exp.about);
     }
 
     #[test]

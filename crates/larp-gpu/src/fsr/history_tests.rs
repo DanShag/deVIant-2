@@ -7,6 +7,8 @@ fn runtime() -> std::mem::ManuallyDrop<Runtime> {
             handle: std::ptr::null_mut(),
             gap: false,
         }),
+        max_render: [0; 2],
+        max_upscale: [0; 2],
     })
 }
 
