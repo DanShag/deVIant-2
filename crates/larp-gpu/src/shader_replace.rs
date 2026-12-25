@@ -218,6 +218,18 @@ struct File {
     tuavs: Vec<(u8, u8, u32, u8)>,
     /// Its `.interface` file, for a program that does not translate.
     interface: Option<Interface>,
+    /// Its miss form, `<hash>.<stage>.miss.dxil`: the same program with every
+    /// trace a miss and no structure bound, taken in its place under
+    /// `LARP_RT_MISS=1` or on cards below ray-tracing tier 1.1.
+    miss: Option<MissForm>,
+}
+
+/// A replacement's miss form ([`File::miss`]).
+struct MissForm {
+    path: PathBuf,
+    bytes: Vec<u8>,
+    digest_set: bool,
+    bindings: Vec<Binding>,
 }
 
 impl File {
@@ -598,6 +610,11 @@ impl Replacements {
                 hash.update(&v.dword.to_le_bytes());
                 hash.update(&[u8::from(v.positions)]);
             }
+            if let Some(m) = &file.miss {
+                hash.update(b"miss");
+                hash.update(&(m.bytes.len() as u64).to_le_bytes());
+                hash.update(&m.bytes);
+            }
             hash.update(&(file.cbvs.len() as u64).to_le_bytes());
             for &(b_reg, slot, entry) in &file.cbvs {
                 hash.update(&[b_reg, slot]);
@@ -700,6 +717,9 @@ fn read(dir: &Path, bundled: bool) -> Result<Replacements, String> {
         paths.into_iter().partition(|p| p.extension().is_some_and(|e| e == "tuavs"));
     let (interfaces, paths): (Vec<PathBuf>, Vec<PathBuf>) =
         paths.into_iter().partition(|p| p.extension().is_some_and(|e| e == "interface"));
+    let (misses, paths): (Vec<PathBuf>, Vec<PathBuf>) = paths
+        .into_iter()
+        .partition(|p| p.file_name().and_then(|n| n.to_str()).is_some_and(|n| n.ends_with(".miss.dxil")));
     let mut legacy = Vec::new();
     for path in paths {
         match load_file(&path, bundled) {
@@ -896,6 +916,31 @@ fn read(dir: &Path, bundled: bool) -> Result<Replacements, String> {
             tracing::warn!(file = %path.display(), "shader replacement interface refused: {why}");
         }
     }
+    for path in misses {
+        let name = path.file_name().and_then(|n| n.to_str()).unwrap_or_default();
+        if retired(name) {
+            continue;
+        }
+        let attached = key(name, ".miss.dxil")
+            .ok_or_else(|| "not named <16 lower-case hex digits>.<vertex|pixel|compute|mesh>.miss.dxil".to_owned())
+            .and_then(|(hash, stage, kind)| {
+                let key = (hash, stage);
+                if !files.contains_key(&key) {
+                    return Err(format!("a miss form with no usable {}.{}.dxil beside it", key.0, key.1));
+                }
+                let (bytes, digest_set, bindings) = container(&path, stage, kind, bundled)?;
+                if bindings.iter().any(|b| b.structure()) {
+                    return Err("a miss form that binds a structure".to_owned());
+                }
+                files.get_mut(&key).expect("checked above").miss =
+                    Some(MissForm { path: path.clone(), bytes, digest_set, bindings });
+                Ok(())
+            });
+        if let Err(why) = attached {
+            refused += 1;
+            tracing::warn!(file = %path.display(), "shader replacement miss form refused: {why}");
+        }
+    }
     files.retain(|_, file| {
         let Err(why) = file.validate_sidecars(bundled) else { return true };
         refused += 1;
@@ -910,6 +955,7 @@ fn read(dir: &Path, bundled: bool) -> Result<Replacements, String> {
     tracing::info!(
         folder = %dir.display(),
         usable = files.len(),
+        with_miss_form = files.values().filter(|f| f.miss.is_some()).count(),
         with_structure_views = files.values().filter(|f| !f.views.is_empty()).count(),
         with_interface = files.values().filter(|f| f.interface.is_some()).count(),
         refused,
@@ -1263,6 +1309,29 @@ fn load_file(path: &Path, bundled: bool) -> Result<(ReplacementKey, File), Strin
             "not named <16 lower-case hex digits>.<vertex|pixel|compute|mesh>.dxil (or .views, a declaration)".to_owned()
         );
     };
+    let (bytes, digest_set, bindings) = container(path, stage, kind, bundled)?;
+    let file = File {
+        path: path.to_owned(),
+        bytes,
+        digest_set,
+        bindings,
+        views: Vec::new(),
+        heap: false,
+        cbvs: Vec::new(),
+        srvs: Vec::new(),
+        srv_shift_dword: None,
+        tsrvs: Vec::new(),
+        tsrv_shift_dword: None,
+        tuavs: Vec::new(),
+        interface: None,
+        miss: None,
+    };
+    Ok(((hash, stage), file))
+}
+
+/// A container of the folder, checked: its bytes (the digest set when the
+/// file's was wrong), whether it was set, and the resources it binds.
+fn container(path: &Path, stage: &str, kind: ShaderKind, bundled: bool) -> Result<(Vec<u8>, bool, Vec<Binding>), String> {
     let mut bytes = std::fs::read(path).map_err(|e| format!("unreadable: {e}"))?;
     let c = Container::parse(&bytes).map_err(|e| format!("its container does not parse ({e})"))?;
     if c.size != bytes.len() {
@@ -1285,22 +1354,7 @@ fn load_file(path: &Path, bundled: bool) -> Result<(ReplacementKey, File), Strin
         }
         bytes[4..20].copy_from_slice(&digest);
     }
-    let file = File {
-        path: path.to_owned(),
-        bytes,
-        digest_set,
-        bindings,
-        views: Vec::new(),
-        heap: false,
-        cbvs: Vec::new(),
-        srvs: Vec::new(),
-        srv_shift_dword: None,
-        tsrvs: Vec::new(),
-        tsrv_shift_dword: None,
-        tuavs: Vec::new(),
-        interface: None,
-    };
-    Ok(((hash, stage), file))
+    Ok((bytes, digest_set, bindings))
 }
 
 /// The resources a container binds by register (`PSV0`: the runtime
@@ -1412,8 +1466,8 @@ fn views_text(views: &[View]) -> String {
 }
 
 /// Whether a container binds the positions' pool (`u<SLOT_POOL> space1`).
-fn reads_positions(file: &File) -> bool {
-    file.bindings.iter().any(|b| {
+fn reads_positions(bindings: &[Binding]) -> bool {
+    bindings.iter().any(|b| {
         b.kind == 7 && b.space == ROOT_CBV_SPACE && (b.lower..=b.upper).contains(&u32::from(crate::rt::SLOT_POOL))
     })
 }
@@ -1466,14 +1520,39 @@ fn with_views(host: &HostShader, views: &[View]) -> Result<HostShader, String> {
 /// declares added to the interface. The file's path when it did.
 pub fn apply(hash: &str, stage: &str, host: &mut HostShader) -> Option<&'static Path> {
     let file = file(hash, stage)?;
-    let mut with = match with_views(host, &file.views) {
+    // Pack GTX10: `LARP_RT_MISS=1` or cards below ray-tracing tier 1.1: a
+    // replacement that traces structures would be refused by the host and its
+    // dispatches dropped. Its miss form, when the folder has one, is taken in
+    // its place (every trace a miss, no structure bound); otherwise the
+    // translation, whose queries all miss, is used instead. The miss form
+    // matters for a program that does not translate (the light shadow passes'
+    // CS_TraceShadowRays_*): without it nothing runs and what it writes stays
+    // unwritten.
+    let mut miss = None;
+    if larp_shader::emit::sites::missed() && (!file.views.is_empty() || file.heap) {
+        let Some(m) = &file.miss else {
+            tracing::info!(
+                hash,
+                stage,
+                "shader replacement passed over: it traces structures, LARP_RT_MISS=1 (the translation's queries miss)"
+            );
+            return None;
+        };
+        miss = Some(m);
+    }
+    let (path, bytes, digest_set, bindings, views, heap): (&'static Path, &Vec<u8>, bool, &Vec<Binding>, &[View], bool) =
+        match miss {
+            Some(m) => (m.path.as_path(), &m.bytes, m.digest_set, &m.bindings, &[], false),
+            None => (file.path.as_path(), &file.bytes, file.digest_set, &file.bindings, &file.views, file.heap),
+        };
+    let mut with = match with_views(host, views) {
         Ok(with) => with,
         Err(why) => {
             REFUSED.fetch_add(1, Relaxed);
             tracing::warn!(
                 hash,
                 stage,
-                file = %file.path.display(),
+                file = %path.display(),
                 "shader replacement refused: {why}; the translation is used"
             );
             return None;
@@ -1516,7 +1595,7 @@ pub fn apply(hash: &str, stage: &str, host: &mut HostShader) -> Option<&'static 
             with.root_srvs.push(larp_shader::emit::SLOT_SHIFTS);
         }
     }
-    let binds_shifts = file.bindings.iter().any(|b| {
+    let binds_shifts = bindings.iter().any(|b| {
         b.kind == 4
             && b.space == ROOT_CBV_SPACE
             && (b.lower..=b.upper).contains(&u32::from(larp_shader::emit::SLOT_SHIFTS))
@@ -1524,7 +1603,7 @@ pub fn apply(hash: &str, stage: &str, host: &mut HostShader) -> Option<&'static 
     if !binds_shifts {
         with.root_srvs.retain(|&s| s != larp_shader::emit::SLOT_SHIFTS);
     }
-    let binds_tables = file.bindings.iter().any(|b| {
+    let binds_tables = bindings.iter().any(|b| {
         b.kind == 4
             && b.space == ROOT_CBV_SPACE
             && (b.lower..=b.upper).contains(&u32::from(larp_shader::emit::SLOT_TABLES))
@@ -1549,7 +1628,7 @@ pub fn apply(hash: &str, stage: &str, host: &mut HostShader) -> Option<&'static 
             tracing::warn!(
                 hash,
                 stage,
-                file = %file.path.display(),
+                file = %path.display(),
                 shift_dw,
                 "shader replacement refused: .srvs/.tsrvs shift dword {shift_dw} collides with existing user_data; the translation is used"
             );
@@ -1572,7 +1651,7 @@ pub fn apply(hash: &str, stage: &str, host: &mut HostShader) -> Option<&'static 
         with.promoted_table_srvs.push((t_reg, table_slot, entry, shape));
     }
     with.promoted_table_uavs.extend_from_slice(&file.tuavs);
-    let undeclared = file.bindings.iter().find_map(|b| {
+    let undeclared = bindings.iter().find_map(|b| {
         let unbounded = b.upper < b.lower || b.upper - b.lower >= 256;
         (unbounded || (b.lower..=b.upper).any(|r| !declared(&with, b, r))).then_some(b)
     });
@@ -1581,7 +1660,7 @@ pub fn apply(hash: &str, stage: &str, host: &mut HostShader) -> Option<&'static 
         tracing::warn!(
             hash,
             stage,
-            file = %file.path.display(),
+            file = %path.display(),
             "shader replacement refused: it binds {b}, which the host does not declare for this program (it \
              declares: {}); the translation is used",
             interface(&with)
@@ -1589,7 +1668,7 @@ pub fn apply(hash: &str, stage: &str, host: &mut HostShader) -> Option<&'static 
         return None;
     }
     *host = with;
-    host.dxil = file.bytes.clone();
+    host.dxil = bytes.clone();
     // The replacement's own code says how it reads its views: no place is
     // shown an unsigned twin for it (`crate::halves`).
     host.half_views.clear();
@@ -1608,7 +1687,7 @@ pub fn apply(hash: &str, stage: &str, host: &mut HostShader) -> Option<&'static 
     // (nor are the translation's meetings its)
     host.lds_meetings = [0; 2];
     REPLACED.fetch_add(1, Relaxed);
-    if file.heap {
+    if heap {
         let hash = ReplacementHash::parse(hash).expect("file validated the replacement hash");
         let mut heap = HEAP.lock().unwrap_or_else(|e| e.into_inner());
         if !heap.contains(&hash) {
@@ -1618,18 +1697,19 @@ pub fn apply(hash: &str, stage: &str, host: &mut HostShader) -> Option<&'static 
     tracing::info!(
         hash,
         stage,
-        file = %file.path.display(),
-        size = file.bytes.len(),
-        blake3 = %&blake3::hash(&file.bytes).to_hex()[..16],
-        vkd3d_hash = format_args!("{:016x}", fnv1(&file.bytes)),
-        digest = if file.digest_set { "set (the file's did not match)" } else { "kept" },
-        structure_views = %views_text(&file.views),
-        heap_structures = file.heap,
-        positions = if reads_positions(file) { "read" } else { "not read" },
+        file = %path.display(),
+        size = bytes.len(),
+        blake3 = %&blake3::hash(bytes).to_hex()[..16],
+        vkd3d_hash = format_args!("{:016x}", fnv1(bytes)),
+        digest = if digest_set { "set (the file's did not match)" } else { "kept" },
+        structure_views = %views_text(views),
+        heap_structures = heap,
+        positions = if reads_positions(bindings) { "read" } else { "not read" },
+        form = if miss.is_some() { "miss (LARP_RT_MISS=1: every trace misses)" } else { "full" },
         interface = %interface(host),
         "shader replaced"
     );
-    Some(&file.path)
+    Some(path)
 }
 
 /// Whether the folder has a usable replacement for program `hash` of `stage`.
@@ -2133,6 +2213,7 @@ mod tests {
             tsrv_shift_dword: None,
             tuavs: Vec::new(),
             interface: None,
+            miss: None,
         }
     }
 
@@ -2425,6 +2506,7 @@ mod tests {
             tsrvs: Vec::new(),
             tsrv_shift_dword: None,
             tuavs,
+            miss: None,
         };
         let mut promoted_file = make_file("2dc364df5d3278b8.compute.dxil", vec![(128, 0, 0)], Vec::new());
         let plain_file = make_file("1111222233334444.compute.dxil", Vec::new(), Vec::new());

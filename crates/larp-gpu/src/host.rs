@@ -4239,6 +4239,18 @@ fn select_device(usage: HostUse) -> Result<SelectedDevice, DeviceFailure> {
         adapters = enumerate(false);
         adapters.sort_by_key(|(_, desc)| std::cmp::Reverse(desc.DedicatedVideoMemory));
     }
+    if let Some(want) = std::env::var("LARP_ADAPTER")
+        .or_else(|_| std::env::var("VICTORY_ADAPTER"))
+        .ok()
+        .map(|s| s.trim().to_ascii_lowercase())
+        .filter(|s| !s.is_empty())
+        && let Some(pos) = adapters.iter().position(|(_, desc)| {
+            let len = desc.Description.iter().position(|&c| c == 0).unwrap_or(desc.Description.len());
+            String::from_utf16_lossy(&desc.Description[..len]).to_ascii_lowercase().contains(&want)
+        })
+    {
+        adapters.swap(0, pos);
+    }
 
     let mut last_error = None;
     let usable = adapters.into_iter().filter_map(|(adapter, desc)| {
@@ -4587,6 +4599,25 @@ fn create(
             }
         };
         let policy = crate::vendor::init(desc.VendorId, desc.DeviceId, name, wave, || umd);
+        // Pack GTX10: tell the shader translator whether this device supports
+        // ray-tracing tier 1.1 before any shader is translated or manifest
+        // identity is computed: on cards below 1.1 (GTX 10 / Pascal, Vega,
+        // Polaris, RDNA 1) the substituted sites miss, as `LARP_RT_MISS=1`
+        // makes them, instead of being refused and dropped.
+        {
+            let mut options = D3D12_FEATURE_DATA_D3D12_OPTIONS5::default();
+            let asked = device.CheckFeatureSupport(
+                D3D12_FEATURE_D3D12_OPTIONS5,
+                (&raw mut options).cast(),
+                size_of_val(&options) as u32,
+            );
+            let tier = if asked.is_ok() { options.RaytracingTier.0 } else { 0 };
+            larp_shader::emit::sites::set_host_no_rt(tier < D3D12_RAYTRACING_TIER_1_1.0);
+            tracing::info!(
+                tier = format_args!("{}.{}", tier / 10, tier % 10),
+                "host device: ray-tracing tier (below 1.1: the substituted sites miss)"
+            );
+        }
         // Gameplay can initialize Streamline below. Prime before any SDK
         // has a chance to compile a pipeline, just as in offline preparation.
         let sampler_pipelines = if policy.sampler_priming == crate::vendor::SamplerPriming::WinePipelines {

@@ -111,6 +111,7 @@ pub struct EffectiveSettings {
     pub promote_bindings: bool,
     pub root_budget_guard: bool,
     pub no_live_quads: bool,
+    pub rt_missed: bool,
     pub kills: Option<String>,
     pub switches: Vec<(&'static str, Option<OsString>)>,
     pub later: Vec<(&'static str, OsString)>,
@@ -144,6 +145,7 @@ pub fn effective_settings() -> EffectiveSettings {
             promote_bindings: lower::global_promote_bindings_enabled(),
             root_budget_guard: root_budget_guard(),
             no_live_quads: no_live_quads(),
+            rt_missed: sites::missed(),
             kills: kills_go_on_key(),
             switches: crate::SWITCHES
                 .iter()
@@ -167,7 +169,8 @@ fn bytes(out: &mut Vec<u8>, v: &[u8]) {
 }
 impl EffectiveSettings {
     pub fn custom(&self) -> bool {
-        self.switches.iter().any(|(_, v)| v.is_some())
+        self.rt_missed
+            || self.switches.iter().any(|(_, v)| v.is_some())
             || !self.later.is_empty()
             || self.profile_file.is_some()
             || EMULATION.iter().any(|name| std::env::var_os(name).is_some())
@@ -196,6 +199,7 @@ impl EffectiveSettings {
             promote_bindings,
             root_budget_guard,
             no_live_quads,
+            rt_missed,
             kills,
             switches,
             later,
@@ -269,6 +273,9 @@ impl EffectiveSettings {
         if *rdna3 != (*amd && !*rdna2 && !*rx9000) {
             out.extend(b"rdna3-override");
         }
+        if *rt_missed {
+            out.extend(b"rt-missed");
+        }
         out
     }
     pub fn text(&self) -> String {
@@ -280,6 +287,27 @@ pub fn settings_hash(s: &EffectiveSettings) -> [u8; 32] {
 }
 pub fn signature_of(s: &EffectiveSettings) -> [u8; 16] {
     settings_hash(s)[..16].try_into().unwrap()
+}
+
+#[cfg(test)]
+mod rt_miss_tests {
+    use super::*;
+
+    #[test]
+    fn host_no_rt_updates_settings_generation_and_hash() {
+        let before_gen = settings_generation();
+        let before = effective_settings();
+        sites::set_host_no_rt(true);
+        let during_gen = settings_generation();
+        let during = effective_settings();
+        sites::set_host_no_rt(false);
+        assert!(during.rt_missed);
+        assert!(during.custom());
+        if !before.rt_missed {
+            assert!(during_gen > before_gen);
+            assert_ne!(settings_hash(&during), settings_hash(&before));
+        }
+    }
 }
 
 #[cfg(test)]
