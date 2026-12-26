@@ -1,5 +1,25 @@
 # Changelog
 
+## deVIant-2 v0.3.0
+
+Major performance, frame-pacing, VRAM stability, and image-quality release for **NVIDIA Pascal (GTX 10)** on **VODKA 0.9.2** — preserving full console-grade visuals (`neutral=0`, 16× AF, native Series S LOD/cull/shadows/volumetrics/SSRO, `0` dropped meshes).
+
+- **Native 1-step Direct-to-Corner-VS in `larp-shader` (`LARP_NATIVE_CORNER_VS=1`):** Lowers eligible GFX10 `ms_6_6` shaders directly into `vs_6_6` Corner Vertex Shaders inside SSA IR (Phase A primitive/index slice → early `NaN` cull exit → Phase B live-only vertex shading), compiling plain native `VS+PS` Graphics PSOs with full 64-DWORD root signatures and bypassing the external `meshemu` proxy (`>16,384` native PSOs; direct `meshemu` draws cut by **99.1%**, indirect by **38.6%**). Includes:
+  - **Prefix-sharing:** Phase B reuses Phase A meshlet-header/descriptor values for uniform dominating blocks already live in Phase A (zero extra work on dead/culled corners).
+  - **Dead diamond-PHI arm pruning (`prune_dead_phi_arms`):** Eliminates dead vertex-unpacking blocks in Phase A (`-28%` Phase A instructions on top meshes, `-23%..-31%` buffer loads).
+  - **Per-primitive outputs (`storePrimitiveOutput` → `nointerpolation` `OSG1`)** and **loop-aware Corner VS `OptProfile::Auto`**.
+- **Loop-aware pixel-only `OptProfile::Auto` for Pascal GP104:** Selects `AggressiveSinkRematWide` for loop-free high-pressure pixel shaders and `BalancedRematWide` for loop-bearing pixel shaders (while keeping compute on `Balanced` and `meshemu` `.cv11` byte-stable).
+- **Frame pacing & combat responsiveness:** Configured waitable swapchain frame latency (`LARP_SWAPCHAIN_BUFFERS=4`, `LARP_SWAPCHAIN_MAX_LATENCY=4`) and raised `TURN_RESET_RATE_CAP_DEG` to `45°` (`LARP_FG_TURN_RESET_RATE=400`), dropping `pacer_present_ms` from `11.46 ms` to **`0.17–0.18 ms`** (`~65×` reduction, `fg_present >= 15 ms = 0`).
+- **8 GB VRAM stability under MVFG:** Reworked `cardmem.rs` / `dlssfg.rs` so built-in MVFG uses a modest `64 MiB` headroom instead of external-SDK FG reserves (`+1.6 GB` copy cap reclaimed; `FgReserve = 0`, `no_room = 0`, `level = 0`, `+710 MB` copy room in dense 100%-traffic stress runs).
+- **Eliminated >120 ms runtime freezes:** Pre-warms `ambient` shaders at startup alongside `mvfg::prewarm` (eliminating the `522 ms` first-frame stall), adds `ambient` `cardzones` profiling tags, and guards `drivercache` `long_wait` `VirtualUnlock` retrims when `> 4 GiB` system RAM is free (eliminating `151 ms` retrim hitches).
+- **Cleaner FSR `0.7` image quality:** Switched defaults to `LARP_SECONDARY_MIP_BIAS=soft` (`-0.515` AMD FSR 3.1 spec, automatically enabling the native vectorized `d4f7cbbbf181e452` road shader with zero black roads) and `LARP_SHARPENING=0.25` (eliminating `RCAS 0.5` pixelation and wheel/foliage micro-sparkles).
+- **Measured on GTX 1070 8 GB OC (`1920×1080`, FSR `0.7`, MVFG `2×`, no RTSS):**
+  - Clean reference city scene (`traffic=0%`): **`47.04 ms` raw / `47.08 ms` norm (`21.24` real FPS, 1% low `20.1–20.2` real FPS)** — **`−3.09 ms`** vs Baseline v3 (`−6.5 ms` vs `v0.2.1` parking).
+  - Dense 100%-traffic stress run (`28` windows / `2,894` frames, `5,549–6,271` draws): **`49.78 ms` raw / `49.60 ms` norm (`20.16` real FPS, ~`40–42` FPS MVFG `2×`)** — **`−3.76 ms`** vs Phase 1.
+  - Profiler GPU queue: **`50.97 ms`** (**`−3.41 ms`** pure GPU drop).
+
+> **Upgrading from `v0.2.1`:** Keep your `data\` folder (saves and settings). Because `LARP_NATIVE_CORNER_VS=1` compiles native `VS+PS` pipelines directly, the first launch after upgrading runs a one-time shader/PSO warmup (~5–15 min depending on CPU); subsequent launches start in ~18 seconds.
+
 ## deVIant-2 v0.2.1
 
 First public release of **deVIant-2** — porting the Pascal / non-mesh GPU stack onto **VODKA 0.9.2** with a visual-quality-first priority.
