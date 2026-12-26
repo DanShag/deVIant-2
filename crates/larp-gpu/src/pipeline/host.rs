@@ -2452,6 +2452,23 @@ impl HostPipeline {
             crate::host::name(&pso, || format!("{shaders:?}"));
             let pso_unk = pso.cast::<windows::core::IUnknown>().ok();
             let root_unk = root.cast::<windows::core::IUnknown>().ok();
+            if let Some(ms) = mesh
+                && translation(ms, false, fallback, lean.of(0)).is_some_and(|t| !t.replaced)
+            {
+                static SKIPPED_MESHES: std::sync::LazyLock<Mutex<std::collections::BTreeSet<String>>> =
+                    std::sync::LazyLock::new(|| Mutex::new(std::collections::BTreeSet::new()));
+                let mut set = SKIPPED_MESHES.lock().unwrap_or_else(|e| e.into_inner());
+                if set.insert(ms.hash.clone()) {
+                    let unique = set.len();
+                    tracing::info!(
+                        unique_skipped = unique,
+                        mesh = %ms.hash,
+                        root_dwords,
+                        ?shaders,
+                        "mesh shader stayed on meshemu proxy (not lowered to native corner VS)"
+                    );
+                }
+            }
             return Some(HostPipeline {
                 bind_trace: BindTrace::new(name),
                 compute: false,
@@ -2625,22 +2642,6 @@ impl HostPipeline {
                     root_dwords,
                     ?shaders,
                     "native corner VS pipeline built (bypassing meshemu proxy)"
-                );
-            }
-        } else if let Some(ms) = mesh
-            && translation(ms, false, fallback, lean.of(0)).is_some_and(|t| !t.replaced)
-        {
-            static SKIPPED_MESHES: std::sync::LazyLock<Mutex<std::collections::BTreeSet<String>>> =
-                std::sync::LazyLock::new(|| Mutex::new(std::collections::BTreeSet::new()));
-            let mut set = SKIPPED_MESHES.lock().unwrap_or_else(|e| e.into_inner());
-            if set.insert(ms.hash.clone()) {
-                let unique = set.len();
-                tracing::info!(
-                    unique_skipped = unique,
-                    mesh = %ms.hash,
-                    root_dwords,
-                    ?shaders,
-                    "mesh shader stayed on meshemu proxy (not lowered to native corner VS)"
                 );
             }
         }
