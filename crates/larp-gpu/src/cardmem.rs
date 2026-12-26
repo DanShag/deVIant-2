@@ -48,7 +48,9 @@ use std::time::{Duration, Instant};
 
 use crate::hostmem::Pool;
 
+pub(crate) mod commit;
 pub(crate) mod placeline;
+pub(crate) mod trim;
 mod observed;
 pub use observed::observe_settings;
 pub(crate) use observed::{observe_adapter, observed_vendor, vram_settings};
@@ -583,6 +585,7 @@ fn shortage(refused: u64, space: u64, budget: u64, next_budget: Option<u64>) -> 
 /// nothing.
 /// (LarpCity PR #5691: compaction cadence hook.)
 pub(crate) fn pressure_tick(frame: u64) {
+    trim::start();
     let last = PRESSURE_FRAME.load(Relaxed);
     if last == frame || PRESSURE_FRAME.compare_exchange(last, frame, Relaxed, Relaxed).is_err() {
         return;
@@ -1148,7 +1151,8 @@ pub(crate) fn line(a: &crate::hostmem::Account, kept: u64) -> String {
         c[PLACED],
         c[PLACED_SMALL],
         mb(c[PLACED_SMALL_SAVED]),
-    )
+    ) + &commit::summary_line()
+        + &trim::summary_line()
 }
 
 #[cfg(test)]

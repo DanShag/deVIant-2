@@ -458,6 +458,9 @@ pub(crate) struct Hosted {
     left: AtomicBool,
     /// The registry's entries that hold it.
     entries: std::sync::atomic::AtomicU32,
+    /// Whether any registry entry or view slot has exposed this texture to
+    /// readers (`crate::mips` upload pacing never defers an exposed texture).
+    exposed: AtomicBool,
     /// A texture made early, ahead of the drain (`crate::mips`), until
     /// `made` takes it: locked while it is made, so a drain that asks for
     /// the texture meanwhile waits for that making, not makes another
@@ -697,6 +700,7 @@ impl Hosted {
             queued: Default::default(),
             left: AtomicBool::new(false),
             entries: Default::default(),
+            exposed: AtomicBool::new(false),
             early: Early::new(),
             early_state: Default::default(),
             rest: SHADER_READ,
@@ -725,6 +729,14 @@ impl Hosted {
     /// The state each drain leaves it in ([`Hosted::rest`]).
     pub(crate) fn rest(&self) -> D3D12_RESOURCE_STATES {
         self.rest
+    }
+
+    pub(crate) fn exposed(&self) -> bool {
+        self.exposed.load(Relaxed)
+    }
+
+    fn expose(&self) {
+        self.exposed.store(true, Relaxed);
     }
 
     /// The host's description of it.
@@ -797,8 +809,11 @@ impl Hosted {
     pub(crate) fn texture(&self, by: Maker) -> Option<&ID3D12Resource> {
         // Both early SRVs (including cache hits) and loaded resource objects
         // pass here. Mark before handing out the resource, even on failure.
-        if matches!(by, Maker::Slot) && !self.ready() {
-            self.slot_requested.store(true, std::sync::atomic::Ordering::Release);
+        if matches!(by, Maker::Slot) {
+            self.expose();
+            if !self.ready() {
+                self.slot_requested.store(true, std::sync::atomic::Ordering::Release);
+            }
         }
         self.made
             .get_or_init(|| {
@@ -2904,6 +2919,7 @@ pub(crate) fn placed(view: &View) {
     with_registry(|r| {
         if !refilled {
             hosted.enter();
+            hosted.expose();
             let replaced = r.entries.insert(
                 address,
                 Entry {
@@ -4216,6 +4232,7 @@ pub(crate) fn handle_shows(handle: u64, key: [u32; 14], first: u32, shape: Arc<S
             add(HANDLE_WAITED, 1);
             return false;
         }
+        entry.hosted.expose();
         if let Some(old) = r.entries.insert(handle, entry) {
             old.hosted.leave();
         }
@@ -4283,6 +4300,7 @@ fn handle_sent_in(r: &mut Registry, handle: u64, hosted: &Arc<Hosted>) -> bool {
         entry.hosted.leave();
         return false;
     };
+    entry.hosted.expose();
     std::mem::replace(shown, entry).hosted.leave();
     add(HANDLE_SENT, 1);
     true

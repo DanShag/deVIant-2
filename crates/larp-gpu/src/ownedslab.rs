@@ -704,10 +704,12 @@ fn make(shared: bool, capacity: u64) -> Option<ID3D12Heap> {
         Alignment: 0,
         Flags: D3D12_HEAP_FLAG_ALLOW_ONLY_BUFFERS,
     };
-    let mut heap: Option<ID3D12Heap> = None;
-    // SAFETY: plain creation.
-    let made = unsafe { host.device.CreateHeap(&desc, &mut heap) };
-    let Some(heap) = made.as_ref().ok().and(heap) else {
+    let made = crate::cardmem::commit::retry_d3d12_oom("buffer copy slab heap", desc.SizeInBytes, || {
+        let mut heap: Option<ID3D12Heap> = None;
+        // SAFETY: plain creation.
+        unsafe { host.device.CreateHeap(&desc, &mut heap) }.map(|()| heap)
+    });
+    let Some(heap) = made.as_ref().ok().and_then(|h| h.clone()) else {
         static SAID: [std::sync::Once; 2] = [const { std::sync::Once::new() }; 2];
         SAID[usize::from(shared)].call_once(|| {
             tracing::warn!(error = ?made.err(), shared, "host copies: no heap to place them in: each is made on its own (said once)")

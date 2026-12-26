@@ -789,11 +789,13 @@ fn grow(device: &ID3D12Device, kind: Kind, len: u64) -> Option<(ID3D12Heap, usiz
         Alignment: 0,
         Flags: D3D12_HEAP_FLAG_ALLOW_ONLY_BUFFERS,
     };
-    let mut heap: Option<ID3D12Heap> = None;
-    // SAFETY: plain creation.
-    let made = unsafe { device.CreateHeap(&desc, &mut heap) };
+    let made = crate::cardmem::commit::retry_d3d12_oom("placed buffer heap", desc.SizeInBytes, || {
+        let mut heap: Option<ID3D12Heap> = None;
+        // SAFETY: plain creation.
+        unsafe { device.CreateHeap(&desc, &mut heap) }.map(|()| heap)
+    });
     let error = made.as_ref().err().map(|e| e.code());
-    let Some(heap) = made.ok().and(heap) else {
+    let Some(heap) = made.ok().flatten() else {
         if len == 0 {
             return None;
         }
