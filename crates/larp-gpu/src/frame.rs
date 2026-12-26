@@ -206,6 +206,15 @@ fn wait_for_deadline(deadline: Instant, mode: WaitMode) -> (Duration, Duration) 
     wait_with_timer(deadline, mode, Instant::now, std::thread::sleep, None::<fn(Instant) -> bool>)
 }
 
+/// Sleeps for `wait` using the per-thread waitable timer (where enabled) with a
+/// precise spin tail, for [`crate::tickhold`].
+pub(crate) fn sleep_precise_tail(wait: Duration, _spin: Duration) {
+    if wait.is_zero() {
+        return;
+    }
+    let _ = wait_for_deadline(Instant::now() + wait, WaitMode::Precise);
+}
+
 #[derive(Clone, Copy)]
 struct Clock {
     start: Instant,

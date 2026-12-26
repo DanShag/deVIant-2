@@ -131,6 +131,14 @@ pub(crate) struct Frame<'a> {
     /// The title's picture, in the same state; and the generated ones' textures, in the state of unordered access.
     /// Each is left as it was.
     pub picture: &'a ID3D12Resource,
+    /// Optional shared owner that keeps `picture` immutable while held as the next frame's history (`frameA`).
+    /// When `Some`, MVFG swaps picture references zero-copy instead of issuing a full-frame `CopyResource`
+    /// every frame, returning the displaced previous owner for fence-guarded retirement.
+    pub picture_hold: Option<Arc<dyn Any + Send + Sync>>,
+    /// The state `picture` rests in between calls when `picture_hold` is `Some`. If this state already includes
+    /// `NON_PIXEL_SHADER_RESOURCE`, reading the borrowed history picture needs zero barriers; otherwise MVFG
+    /// brackets `picture_rest -> NON_PIXEL_SHADER_RESOURCE -> picture_rest` around its dispatches.
+    pub picture_rest: D3D12_RESOURCE_STATES,
     pub outputs: &'a [ID3D12Resource],
     pub size: [u32; 2],
     pub format: DXGI_FORMAT,
@@ -271,17 +279,26 @@ struct BorrowedInputs {
     hold: Arc<dyn Any + Send + Sync>,
 }
 
+/// Zero-copy reference to the previous frame's picture (ping-pong `kept[2]` or pooled `hudless`), pinned by
+/// `hold` until displaced and retired behind the command list's fence.
+struct BorrowedPicture {
+    picture: ID3D12Resource,
+    hold: Arc<dyn Any + Send + Sync>,
+    rest: D3D12_RESOURCE_STATES,
+}
+
 /// Pre-compiles MVFG's eight compute passes off the gameplay present thread so the
 /// first generated frame does not stall for ~850 ms inside `D3DCompile`.
 pub(crate) fn prewarm(device: &ID3D12Device) {
     let _ = shared(device);
 }
 
-/// The frame before: our copy of its picture, its depth and motion vectors (zero-copy when the caller passes
-/// [`Frame::inputs_hold`], else our own copies), the part of the latter in use and their scale; `valid` once a
-/// generation has recorded them.
+/// The frame before: our copy of its picture (zero-copy when the caller passes [`Frame::picture_hold`], else our
+/// own copy), its depth and motion vectors (zero-copy when the caller passes [`Frame::inputs_hold`], else our
+/// own copies), the part of the latter in use and their scale; `valid` once a generation has recorded them.
 struct History {
-    picture: ID3D12Resource,
+    picture: Option<ID3D12Resource>,
+    borrowed_picture: Option<BorrowedPicture>,
     borrowed: Option<BorrowedInputs>,
     depth: Option<ID3D12Resource>,
     vectors: Option<ID3D12Resource>,
@@ -400,8 +417,7 @@ impl Context {
             levels.push(make_resource(&texture_desc(s, DXGI_FORMAT_R16G16B16A16_FLOAT, uav), state, "a motion level")?);
             level_size.push(s);
         }
-        let picture = make_resource(&texture_desc(size, format, D3D12_RESOURCE_FLAG_NONE), HISTORY_REST, "the picture before")?;
-        let memory = 8 * u64::from(render[0]) * u64::from(render[1]) * 2 + elements * 4 + 4 * u64::from(size[0]) * u64::from(size[1]);
+        let memory = 8 * u64::from(render[0]) * u64::from(render[1]) * 2 + elements * 4;
         Ok(Context {
             size,
             format,
@@ -411,7 +427,8 @@ impl Context {
             levels,
             level_size,
             history: Mutex::new(History {
-                picture,
+                picture: None,
+                borrowed_picture: None,
                 borrowed: None,
                 depth: None,
                 vectors: None,
@@ -446,15 +463,12 @@ impl Context {
         }
         let mut history = self.history.lock().unwrap_or_else(|e| e.into_inner());
         let zero_copy_inputs = f.inputs_hold.is_some();
-        let (depth_a, vectors_a, has_inputs_a) = if zero_copy_inputs {
+        let zero_copy_picture = f.picture_hold.is_some();
+        // Perform all mutable updates to `history` before taking shared references.
+        if zero_copy_inputs {
             // Release any unused owned scratch copies if a caller ever transitions to zero-copy.
             history.depth = None;
             history.vectors = None;
-            match history.borrowed.as_ref() {
-                Some(prev) => (&prev.depth, &prev.vectors, true),
-                // First frame: `show_b` is forced below so t4/t5 are never read, only bound validly.
-                None => (f.depth, f.vectors, false),
-            }
         } else {
             history.borrowed = None;
             // Fallback when the caller provides no shared pool owner: own scratch copies made again on shape change.
@@ -477,12 +491,47 @@ impl Context {
                 history.vectors = Some(make_resource(&like(f.vectors), HISTORY_REST, "the motion vectors before")?);
                 history.valid = false;
             }
+        }
+        if zero_copy_picture {
+            history.picture = None;
+        } else {
+            history.borrowed_picture = None;
+            if history.picture.is_none() {
+                history.picture = Some(make_resource(
+                    &texture_desc(self.size, self.format, D3D12_RESOURCE_FLAG_NONE),
+                    HISTORY_REST,
+                    "the picture before",
+                )?);
+                history.valid = false;
+            }
+        }
+        let (depth_a, vectors_a, has_inputs_a) = if zero_copy_inputs {
+            match history.borrowed.as_ref() {
+                Some(prev) => (&prev.depth, &prev.vectors, true),
+                // First frame: `show_b` is forced below so t4/t5 are never read, only bound validly.
+                None => (f.depth, f.vectors, false),
+            }
+        } else {
             let (Some(d), Some(v)) = (history.depth.as_ref(), history.vectors.as_ref()) else {
                 return Err("no copies of the frame before".to_owned());
             };
             (d, v, history.valid)
         };
-        let show_b = !history.valid || !has_inputs_a || f.reset;
+        let (picture_a, picture_a_transition, has_picture_a) = if zero_copy_picture {
+            match history.borrowed_picture.as_ref() {
+                Some(prev) => {
+                    let needs = (prev.rest.0 & D3D12_RESOURCE_STATE_NON_PIXEL_SHADER_RESOURCE.0) == 0;
+                    (&prev.picture, needs.then_some(prev.rest), true)
+                }
+                None => (f.picture, None, false),
+            }
+        } else {
+            let Some(pic) = history.picture.as_ref() else {
+                return Err("no copy of the picture before".to_owned());
+            };
+            (pic, None, history.valid)
+        };
+        let show_b = !history.valid || !has_inputs_a || !has_picture_a || f.reset;
         let mut flags = switches();
         if f.depth_inverted {
             flags |= F_DEPTH_INVERTED;
@@ -547,7 +596,7 @@ impl Context {
         for k in 0..count {
             let slot = (first + k as u32) % TABLES * TABLE;
             let cpu = |at: u32| D3D12_CPU_DESCRIPTOR_HANDLE { ptr: shared.cpu + ((slot + at) * shared.step) as usize };
-            srv(&history.picture, f.format, cpu(0));
+            srv(picture_a, f.format, cpu(0));
             srv(f.picture, f.format, cpu(1));
             srv(f.depth, formats[0], cpu(2));
             srv(f.vectors, formats[1], cpu(3));
@@ -586,6 +635,9 @@ impl Context {
                 let (x, y) = groups(size);
                 list.Dispatch(x, y, 1);
             };
+            if let Some(rest) = picture_a_transition {
+                list.ResourceBarrier(&[transition(picture_a, rest, D3D12_RESOURCE_STATE_NON_PIXEL_SHADER_RESOURCE)]);
+            }
             list.SetDescriptorHeaps(&[Some(shared.views.clone())]);
             list.SetComputeRootSignature(&shared.root);
             for_each_generate_step(show_b, count, |step| {
@@ -603,8 +655,12 @@ impl Context {
                 dispatch(step.pass, tables[step.table_index], &c, size);
                 emit_uav_barriers(list, &step.post_barriers, |t| resolve_target(self, f, t));
             });
-            // This frame becomes the frame before. Depth and motion vectors swap zero-copy when the caller passed
-            // `inputs_hold`, avoiding two full-frame CopyResource calls and four barriers every frame.
+            if let Some(rest) = picture_a_transition {
+                list.ResourceBarrier(&[transition(picture_a, D3D12_RESOURCE_STATE_NON_PIXEL_SHADER_RESOURCE, rest)]);
+            }
+            // This frame becomes the frame before. Picture, depth, and motion vectors all swap zero-copy when
+            // the caller provides shared owners (`picture_hold` / `inputs_hold`), avoiding full-frame
+            // CopyResource calls and barrier pairs every frame.
             let copy = |from: &ID3D12Resource, to: &ID3D12Resource| {
                 list.ResourceBarrier(&[
                     transition(from, D3D12_RESOURCE_STATE_NON_PIXEL_SHADER_RESOURCE, D3D12_RESOURCE_STATE_COPY_SOURCE),
@@ -616,18 +672,32 @@ impl Context {
                     transition(to, D3D12_RESOURCE_STATE_COPY_DEST, HISTORY_REST),
                 ]);
             };
-            copy(f.picture, &history.picture);
+            if !zero_copy_picture && let Some(dst_pic) = history.picture.as_ref() {
+                copy(f.picture, dst_pic);
+            }
             if !zero_copy_inputs {
                 copy(f.depth, depth_a);
                 copy(f.vectors, vectors_a);
             }
         }
-        let retired = f.inputs_hold.as_ref().and_then(|hold| {
+        let retired_inputs = f.inputs_hold.as_ref().and_then(|hold| {
             history
                 .borrowed
                 .replace(BorrowedInputs { depth: f.depth.clone(), vectors: f.vectors.clone(), hold: hold.clone() })
-                .map(|old| -> Box<dyn Any + Send> { Box::new(old.hold) })
+                .map(|old| old.hold)
         });
+        let retired_picture = f.picture_hold.as_ref().and_then(|hold| {
+            history
+                .borrowed_picture
+                .replace(BorrowedPicture { picture: f.picture.clone(), hold: hold.clone(), rest: f.picture_rest })
+                .map(|old| old.hold)
+        });
+        let retired: Option<Box<dyn Any + Send>> = match (retired_inputs, retired_picture) {
+            (None, None) => None,
+            (Some(a), None) => Some(Box::new(a)),
+            (None, Some(b)) => Some(Box::new(b)),
+            (Some(a), Some(b)) => Some(Box::new((a, b))),
+        };
         history.render = f.render;
         history.vectors_scale = f.vectors_scale;
         history.valid = true;

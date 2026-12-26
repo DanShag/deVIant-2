@@ -1052,8 +1052,8 @@ pub(crate) fn frame_load(load: Load) {
     let Some(change) = watch.frame(api, load, sleep_held(), || frames().stamp) else { return };
     CPU_BOUND.store(if change == Change::Begins { watch.generation } else { 0 }, Relaxed);
     // Now, not at the next tick: a busy card has its low latency mode back
-    // for the frames already on their way.
-    let (_, sleeps) = pace_now(api);
+    // for the frames already on their way (unless our own tick hold owns pacing).
+    let (_, sleeps) = pace_now(api, own_tick_hold_active());
     let reading = watch.reading;
     let present_us = watch.bound.present_us();
     let need = watch.bound.need;
@@ -1427,10 +1427,13 @@ impl Frames {
     ///
     /// A call the driver refused is made again at the next tick. Until then
     /// the sleep goes by the mode the driver really has.
-    fn pace(&mut self, api: &Api, boost: bool, policy: CpuSleep, verdict: u64, held: bool) -> bool {
-        let sleeps = should_sleep(policy, cpu_bound_in(verdict, self.stamp.generation), held);
+    fn pace(&mut self, api: &Api, boost: bool, policy: CpuSleep, verdict: u64, held: bool, own: bool) -> bool {
+        let sleeps = !own && should_sleep(policy, cpu_bound_in(verdict, self.stamp.generation), held);
         if self.active && sleeps == self.paused {
-            if api.give_mode(sleeps, sleeps && boost) == 0 {
+            let give_boost = (sleeps || own) && boost || GIVEN_LIFT.load(Relaxed);
+            let ok = api.give_mode(sleeps, give_boost) == 0
+                || (!sleeps && give_boost && api.give_mode(false, false) == 0);
+            if ok {
                 self.paused = !sleeps;
             } else {
                 REFUSED.fetch_add(1, Relaxed);
@@ -1469,23 +1472,23 @@ impl Frames {
     }
 
     /// The update thread is about to flip the heaps ([`frame_built`]).
-    fn built(&mut self, mark: &mut impl FnMut(u64, Kind)) {
-        if let Some(frame) = self.finish_simulation(mark)
-            && std::mem::replace(&mut self.built, frame) != 0
-        {
+    fn built(&mut self, mark: &mut impl FnMut(u64, Kind)) -> Option<u64> {
+        let frame = self.finish_simulation(mark)?;
+        if std::mem::replace(&mut self.built, frame) != 0 {
             NOT_BEGUN.fetch_add(1, Relaxed);
         }
+        Some(frame)
     }
 
     /// The render thread posted a frame's token item ([`frame_posted`]).
-    fn posted(&mut self, token: u64, number: impl FnOnce() -> u64) {
+    fn posted(&mut self, token: u64, number: impl FnOnce() -> u64) -> Option<u64> {
         let built = std::mem::take(&mut self.built);
         if token != 0 {
             NOT_BEGUN.fetch_add(u64::from(built != 0), Relaxed);
-            return;
+            return None;
         }
         if !self.active {
-            return;
+            return None;
         }
         let frame = if built != 0 { (built, true) } else { (number(), false) };
         self.posted.push_back(frame);
@@ -1493,6 +1496,7 @@ impl Frames {
             self.posted.pop_front();
             NOT_RUN.fetch_add(1, Relaxed);
         }
+        Some(frame.0)
     }
 
     /// The submit thread begins a frame ([`submit_begin`]).
@@ -1608,26 +1612,42 @@ fn mark(api: Backend, frame: u64, kind: Kind) {
 
 /// [`Frames::pace`] as things stand: the activation, `None` with the mode
 /// off, and whether its ticks sleep.
-fn pace_now(api: &Api) -> (Option<u64>, bool) {
+fn pace_now(api: &Api, own: bool) -> (Option<u64>, bool) {
     let held = sleep_held();
     let mut frames = frames();
     // [`give`] changes it under this lock.
     let boost = GIVEN.load(Relaxed) == Mode::Boost as u8;
-    let sleeps = frames.pace(api, boost, cpu_sleep_policy(), CPU_BOUND.load(Relaxed), held);
+    let sleeps = frames.pace(api, boost, cpu_sleep_policy(), CPU_BOUND.load(Relaxed), held, own);
     (frames.tick_activation(), sleeps)
 }
 
+/// Whether the layer's own GPU-paced tick hold (`crate::tickhold`, `LARP_TICK_HOLD`)
+/// should pace this tick instead of the driver's Reflex sleep.
+fn own_tick_hold_active() -> bool {
+    if !crate::tickhold::enabled() || crate::tickhold::given_up() {
+        return false;
+    }
+    let refresh = crate::host::vsync_requested() && !crate::tickhold::roomy();
+    let limited = !matches!(GIVEN_LIMIT.load(Relaxed), 0 | u32::MAX);
+    !refresh && !limited && crate::tickhold::useful()
+}
+
 /// The title's update thread is about to run a game tick: the driver's
-/// sleep, then the simulation of a new frame begins.
+/// sleep (or [`crate::tickhold`] when enabled), then the simulation of a new frame begins.
 pub fn tick_begin() {
     let Some(api) = api() else { return };
+    let own = own_tick_hold_active();
     let (activation, sleeps) = match api {
-        Backend::Streamline => (frames().tick_activation(), sl_sleep_now()),
-        Backend::Nvapi(api) => pace_now(api),
+        Backend::Streamline => (frames().tick_activation(), !own && sl_sleep_now()),
+        Backend::Nvapi(api) => pace_now(api, own),
     };
     let Some(activation) = activation else { return };
+    // If NVAPI refused to pause low-latency mode, let the driver sleep so it
+    // does not retaliate by blocking inside `Present`.
+    let own = own && !sleeps;
     // Numbered first: Streamline's sleep is for the frame about to begin.
     let frame = number();
+    let mut driver_us = 0u64;
     if !sleeps {
         UNSLEPT.fetch_add(1, Relaxed);
     } else {
@@ -1646,6 +1666,11 @@ pub fn tick_begin() {
         SLEEPS.fetch_add(1, Relaxed);
         SLEPT_US.fetch_add(slept, Relaxed);
         LONGEST_US.fetch_max(slept, Relaxed);
+        driver_us = slept;
+    }
+    let held = crate::tickhold::tick(frame, own, driver_us);
+    if held != 0 {
+        crate::host::note_hitch_us(crate::host::HITCH_REFLEX, held);
     }
     frames().tick_begun(activation, frame, &mut |frame, kind| mark(api, frame, kind));
 }
@@ -1663,7 +1688,10 @@ pub fn tick_end() {
 /// a tick's second flip, nothing.
 pub fn frame_built() {
     if ACTIVE.load(Relaxed) && let Some(api) = api() {
-        frames().built(&mut |frame, kind| mark(api, frame, kind));
+        let frame = frames().built(&mut |frame, kind| mark(api, frame, kind));
+        if let Some(frame) = frame {
+            crate::tickhold::built(frame);
+        }
     }
 }
 
@@ -1673,8 +1701,10 @@ pub fn frame_built() {
 /// event; its present takes a number of its own.
 pub fn frame_posted(token: u64) {
     // With the mode off nothing is built or posted (a change forgets both).
-    if ACTIVE.load(Relaxed) {
-        frames().posted(token, number);
+    if ACTIVE.load(Relaxed)
+        && let Some(frame) = frames().posted(token, number)
+    {
+        crate::tickhold::taken(frame);
     }
 }
 
@@ -2321,7 +2351,11 @@ mod tests {
         }
 
         fn pace(&mut self, policy: CpuSleep, held: bool) -> bool {
-            self.f.pace(&told(), self.boost, policy, self.verdict, held)
+            self.f.pace(&told(), self.boost, policy, self.verdict, held, false)
+        }
+
+        fn pace_own(&mut self, policy: CpuSleep, held: bool, own: bool) -> bool {
+            self.f.pace(&told(), self.boost, policy, self.verdict, held, own)
         }
 
         /// Presents the next frame with the one before it reported.
@@ -2336,6 +2370,23 @@ mod tests {
             }
             change
         }
+    }
+
+    #[test]
+    fn own_tick_hold_pauses_nvapi_low_latency_preserving_boost() {
+        let mut s = Paced::on(true);
+        // Active tickhold pauses NVAPI low_latency (so driver does not block Present)
+        // while keeping boost enabled.
+        assert!(!s.pace_own(CpuSleep::Auto, true, true));
+        assert!(s.f.paused);
+        assert_eq!(MODES.take(), [(0, 1)]);
+        // Staying in own hold makes no redundant NVAPI call.
+        assert!(!s.pace_own(CpuSleep::Auto, true, true));
+        assert!(MODES.take().is_empty());
+        // Handing pacing back to NVAPI resumes low_latency with boost.
+        assert!(s.pace_own(CpuSleep::Auto, true, false));
+        assert!(!s.f.paused);
+        assert_eq!(MODES.take(), [(1, 1)]);
     }
 
     #[test]
@@ -2928,9 +2979,13 @@ mod tests {
                         self.f.tick_begun(a, frame, &mut mark);
                     }
                 }
-                "flip" => self.f.built(&mut mark),
+                "flip" => {
+                    self.f.built(&mut mark);
+                }
                 "end" => self.f.tick_ended(&mut mark),
-                "post" => self.f.posted(0, &mut number),
+                "post" => {
+                    self.f.posted(0, &mut number);
+                }
                 "submit" => self.f.submit_begun(&mut number, &mut mark),
                 "pace_wait" => self.f.submit_end_before_pace(&mut mark),
                 "present_prepare" => self.presenting = self.f.present_prepare(&mut number, &mut mark),

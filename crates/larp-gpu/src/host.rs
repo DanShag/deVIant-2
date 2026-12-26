@@ -4962,6 +4962,14 @@ impl<R, S> CardBudget<R, S> {
 }
 
 static BUDGET_FALLBACKS: AtomicU64 = AtomicU64::new(0);
+static BUDGET_BEGINS_SKIPPED: AtomicU64 = AtomicU64::new(0);
+static BUDGET_CLOSE_ZEROS: AtomicU64 = AtomicU64::new(0);
+/// Most recently submitted graphics-queue flight number (`crate::tickhold`).
+static LAST_GRAPHICS_FLIGHT: AtomicU64 = AtomicU64::new(0);
+
+fn budget_immediate_zeros(at: u64) -> [D3D12_WRITEBUFFERIMMEDIATE_PARAMETER; crate::bubbles::BUDGET_WORDS] {
+    std::array::from_fn(|k| D3D12_WRITEBUFFERIMMEDIATE_PARAMETER { Dest: at + (k * 4) as u64, Value: 0 })
+}
 
 struct RecordFlags {
     dred: bool,
@@ -5342,8 +5350,17 @@ pub(crate) struct HostList {
     budget: OnceLock<Option<(ID3D12Resource, usize)>>,
     /// The same words in the card's own memory ([`card_budget`]), which the
     /// clamp uses instead when there is one: zeroed in the list before its
-    /// first clamp, its notes copied to `budget` only for diagnostics.
+    /// first clamp (or at its close under `crate::bubbles`), its notes copied
+    /// to `budget` only for diagnostics.
     card_budget: OnceLock<Option<CardBudget>>,
+    /// Whether the list's last submitted recording left `card_budget` zeroed in
+    /// `COMMON` (`crate::bubbles`).
+    card_budget_primed: std::sync::atomic::AtomicBool,
+    /// Whether the current recording's close leaves `card_budget` zeroed in
+    /// `COMMON`; published into `card_budget_primed` only once submitted.
+    card_budget_zero_at_close: std::sync::atomic::AtomicBool,
+    /// `(queue, fence)` of the last submitted recording that touched `card_budget`.
+    card_budget_submission: Mutex<Option<(usize, u64)>>,
     /// Device-local scratch buffer for clamped indirect arguments (`indirect`),
     /// grown to the largest indirect execution recorded on the list.
     indirect_args: Mutex<Option<(ID3D12Resource, u64)>>,
@@ -9853,6 +9870,8 @@ struct Deferred {
     /// Whether the indirect-work budget is zeroed for this recording (a
     /// step on the CPU, or in the list for the card's copy).
     budget_zeroed: bool,
+    /// Current state of `card_budget` in this recording (`crate::bubbles::STATE_*`).
+    budget_state: u8,
     /// The bytes of the indirect scratch buffer the clamps of this
     /// recording wrote, from its start ([`HostList::indirect_slot`]).
     indirect_used: u64,
@@ -9974,6 +9993,7 @@ impl Deferred {
     /// common state at its end ([`HostList::card_budget_out`]).
     fn next_recording(&mut self) {
         self.budget_zeroed = false;
+        self.budget_state = crate::bubbles::STATE_COMMON;
     }
 
     fn note_gpu_write(&mut self, address: usize, len: usize) {
@@ -10015,6 +10035,7 @@ impl Deferred {
             readbacks,
             readback_backs,
             budget_zeroed,
+            budget_state,
             indirect_used,
             open_uses,
             at_close,
@@ -10042,6 +10063,7 @@ impl Deferred {
         readbacks.reuse();
         readback_backs.reuse();
         *budget_zeroed = false;
+        *budget_state = crate::bubbles::STATE_COMMON;
         *indirect_used = 0;
         open_uses.reuse();
         at_close.reuse();
@@ -10688,6 +10710,8 @@ struct Sent {
     layers: Vec<crate::cardzones::Layer>,
     /// How its lists were sent (`crate::cardzones::sent_at`).
     sent_at: crate::cardzones::Sending,
+    /// Wall-clock instant the submission was sent to its queue (`crate::tickhold`).
+    at: std::time::Instant,
 }
 
 /// A submission on the card that has not been waited for ([`late`]): its
@@ -10711,6 +10735,8 @@ struct Flight {
     layers: Vec<crate::cardzones::Layer>,
     /// As [`Sent`]'s.
     sent_at: crate::cardzones::Sending,
+    /// Wall-clock instant the submission was sent (`crate::tickhold`).
+    at: std::time::Instant,
 }
 
 impl Flight {
@@ -13745,6 +13771,9 @@ impl Host {
                 leases: Mutex::new([lease, None]),
                 budget: OnceLock::new(),
                 card_budget: OnceLock::new(),
+                card_budget_primed: std::sync::atomic::AtomicBool::new(false),
+                card_budget_zero_at_close: std::sync::atomic::AtomicBool::new(false),
+                card_budget_submission: Mutex::new(None),
                 indirect_args: Mutex::default(),
                 rt_read: std::sync::atomic::AtomicBool::new(false),
                 rt_write: std::sync::atomic::AtomicBool::new(false),
@@ -16441,6 +16470,9 @@ impl Host {
             match item {
                 Late::Run(mut flight) => {
                     last = flight.number;
+                    if flight.queue == crate::queues::GRAPHICS {
+                        crate::tickhold::landed(flight.number, flight.at, landing);
+                    }
                     for (run, &i) in flight.order.iter().enumerate() {
                         crate::cardzones::layers_landed(&mut flight.layers, run, flight.sent_at);
                         read_backs(flight.lists[i].host());
@@ -17158,6 +17190,7 @@ impl Host {
                 touch: sent.touch,
                 layers: sent.layers,
                 sent_at: sent.sent_at,
+                at: sent.at,
             }));
             items.extend(sent.writes.into_iter().map(|(at, what, bytes, mark)| Late::Write(at, what, bytes, mark)));
             *flying >= LATE_MOST
@@ -17271,6 +17304,7 @@ impl Host {
                 touch: sent.touch,
                 layers: sent.layers,
                 sent_at: sent.sent_at,
+                at: sent.at,
             }));
             items.extend(sent.writes.into_iter().map(|(at, what, bytes, mark)| Late::Write(at, what, bytes, mark)));
         }
@@ -17586,6 +17620,7 @@ impl Host {
         // Where groups of `lists` end ([`Host::send_groups`]).
         let mut ends = SUBMIT_ENDS.take();
         ends.clear();
+        let mut budget_primes: smallvec::SmallVec<[&HostList; 16]> = smallvec::SmallVec::new();
         let (fill_waits, has_plans) = PLANNED.with_borrow(replay_plans);
         for (i, list) in runs.iter().enumerate() {
             crate::submitzones::to(crate::submitzones::Place::Steps);
@@ -17681,6 +17716,17 @@ impl Host {
                 crate::hudless::submitted(list.hudless.swap(0, Ordering::Relaxed));
                 lists.push(Some((*list.list).clone()));
                 carried::sent(list.segments());
+                if (crate::bubbles::budget_zero_at_close() || list.card_budget_primed.load(Ordering::Relaxed))
+                    && list.card_budget_used()
+                {
+                    let prior = *list.card_budget_submission.lock().unwrap_or_else(|e| e.into_inner());
+                    if let Some((prior_queue, fence)) = prior
+                        && prior_queue != queue
+                    {
+                        self.order(queue, fence, crate::queues::WHY_SHARED);
+                    }
+                    budget_primes.push(*list);
+                }
             }
             if send_title_list && can_append_prelude(unique && fold_barriers, write_mark, separate) && list.pending_close() {
                 title_tail = Some(*list);
@@ -18001,6 +18047,12 @@ impl Host {
                 |details| finish_failure(claim.take().expect("claimed with the status"), Some(self), details),
             );
             self.card_sent_at(queue, fence);
+            if queue == crate::queues::GRAPHICS {
+                LAST_GRAPHICS_FLIGHT.store(this_submission, Ordering::Release);
+            }
+            for list in budget_primes.drain(..) {
+                list.card_budget_submitted(queue, fence);
+            }
             if cfg!(test) || crate::rrraw::ever_armed() {
                 for list in runs {
                     let work = std::mem::take(&mut list.deferred().after_signal);
@@ -18068,6 +18120,7 @@ impl Host {
                 touch,
                 layers: crate::cardzones::layers_sent(runs.len(), queue),
                 sent_at: crate::cardzones::sent_at(),
+                at: std::time::Instant::now(),
             };
             sendprep::sent(&sent, runs.len());
             working(was_working);
@@ -18098,6 +18151,9 @@ impl Host {
             unsafe {
                 let waited = self.send_lists(&mut submitted, crate::queues::GRAPHICS, group).and_then(|value| {
                     self.card_sent_at(crate::queues::GRAPHICS, value);
+                    for list in budget_primes.drain(..) {
+                        list.card_budget_submitted(crate::queues::GRAPHICS, value);
+                    }
                     self.fences[crate::queues::GRAPHICS].SetEventOnCompletion(value, self.event)
                 });
                 match waited {
@@ -20470,7 +20526,7 @@ impl HostList {
             if !deferred.budget_zeroed {
                 deferred.budget_zeroed = true;
                 drop(deferred);
-                self.zero_card_budget(card);
+                self.begin_card_budget(card);
             }
             // SAFETY: the card buffer lives for the lifetime of this list.
             return Some(unsafe { card.GetGPUVirtualAddress() });
@@ -20516,13 +20572,13 @@ impl HostList {
                     asked[1].fetch_max(u64::from(words.add(8).read_volatile()), Ordering::Relaxed);
                     asked[2].fetch_max(u64::from(words.add(9).read_volatile()), Ordering::Relaxed);
                 }
-                for k in 0..10 {
+                for k in 0..crate::bubbles::BUDGET_WORDS {
                     words.add(k).write_volatile(0);
                 }
             })));
             drop(deferred);
             if let Some(card) = card {
-                self.zero_card_budget(card);
+                self.begin_card_budget(card);
             }
         }
         // SAFETY: a live buffer.
@@ -20554,6 +20610,45 @@ impl HostList {
         Some(budget)
     }
 
+    /// At the recording's first use of the card's copy of the budget: zeroed
+    /// here ([`HostList::zero_card_budget`]), or, when the list's last
+    /// submitted recording zeroed it at its close (`crate::bubbles`), left
+    /// `COMMON` with nothing recorded so no barrier stands ahead of the first
+    /// draw or dispatch.
+    fn begin_card_budget(&self, card: &ID3D12Resource) {
+        let primed = self.card_budget_primed.load(Ordering::Relaxed);
+        if crate::bubbles::zero_at_begin(crate::bubbles::budget_zero_at_close(), primed) {
+            self.zero_card_budget(card);
+            self.deferred().budget_state = crate::bubbles::STATE_UAV;
+        } else {
+            BUDGET_BEGINS_SKIPPED.fetch_add(1, Ordering::Relaxed);
+        }
+    }
+
+    /// A clamp (or the diagnostics' record check) recorded a dispatch that
+    /// writes the budget ([`HostList::budget`]): a primed card budget was
+    /// promoted from `COMMON` to unordered access by it.
+    pub(crate) fn budget_charged(&self) {
+        let mut deferred = self.deferred();
+        if deferred.budget_state != crate::bubbles::STATE_UAV {
+            deferred.budget_state = crate::bubbles::STATE_UAV;
+        }
+    }
+
+    /// The list's recording was submitted to `queue`, signalled at `fence`:
+    /// whether its close left the card budget zeroed is what the next
+    /// recording goes by ([`HostList::begin_card_budget`]).
+    fn card_budget_submitted(&self, queue: usize, fence: u64) {
+        self.card_budget_primed.store(self.card_budget_zero_at_close.load(Ordering::Relaxed), Ordering::Relaxed);
+        *self.card_budget_submission.lock().unwrap_or_else(|e| e.into_inner()) = Some((queue, fence));
+    }
+
+    /// Whether this recording used the card budget, so its submission
+    /// decides what the next recording finds there.
+    fn card_budget_used(&self) -> bool {
+        matches!(self.card_budget.get(), Some(Some(_))) && self.deferred().budget_zeroed
+    }
+
     /// Records, before the list's first clamp, the zeroing of the card's
     /// copy of the budget: common, written as a copy, then left for
     /// unordered access until the list closes ([`HostList::card_budget_out`]).
@@ -20564,10 +20659,7 @@ impl HostList {
         };
         // SAFETY: a live buffer.
         let at = unsafe { card.GetGPUVirtualAddress() };
-        let zeros = [0u64, 4, 8, 12, 16, 20, 24, 28, 32, 36].map(|offset| D3D12_WRITEBUFFERIMMEDIATE_PARAMETER {
-            Dest: at + offset,
-            Value: 0,
-        });
+        let zeros = budget_immediate_zeros(at);
         // SAFETY: an open list; the buffer is the list's own and in the
         // common state at the start of every recording.
         unsafe {
@@ -20586,40 +20678,52 @@ impl HostList {
     }
 
     /// Before the list closes, if this recording charged the card's copy
-    /// of the budget, return it to common for reuse. Only a list collecting
-    /// diagnostics needs to stage the counters for the next submission.
+    /// of the budget, return it to common for reuse. With
+    /// `LARP_BUDGET_ZERO_AT_CLOSE` the words are zeroed here, behind the
+    /// list's last clamp, so the next recording needs no zeroing at its start
+    /// (`crate::bubbles`).
     fn card_budget_out(&self) {
-        if !self.deferred().budget_zeroed {
-            return;
-        }
+        let (zeroed, state) = {
+            let deferred = self.deferred();
+            (deferred.budget_zeroed, deferred.budget_state)
+        };
         let Some(Some(budget)) = self.card_budget.get() else {
             return;
         };
         let card = &budget.resource;
+        let zero_at_close = crate::bubbles::budget_zero_at_close();
+        let close = crate::bubbles::at_close(zeroed, state, zero_at_close);
+        let primed = self.card_budget_primed.load(Ordering::Relaxed);
+        self.card_budget_zero_at_close
+            .store(crate::bubbles::leaves_zeroed(close, zero_at_close, primed), Ordering::Relaxed);
+        let crate::bubbles::Close::Out { zero } = close else {
+            return;
+        };
         self.note_gpu_work();
+        let mapped = match self.budget.get() {
+            Some(Some((mapped, _))) => Some(mapped),
+            _ => None,
+        };
+        let mut cur_state = D3D12_RESOURCE_STATE_UNORDERED_ACCESS;
         // SAFETY: an open list; both buffers are the list's own. The
         // mapped one is promoted from common to the copy destination.
         unsafe {
-            let Some(Some((mapped, _))) = self.budget.get() else {
-                self.list.ResourceBarrier(&[transition(
-                    card,
-                    D3D12_RESOURCE_STATE_UNORDERED_ACCESS,
-                    D3D12_RESOURCE_STATE_COMMON,
-                )]);
-                return;
-            };
-            self.list.ResourceBarrier(&[transition(
-                card,
-                D3D12_RESOURCE_STATE_UNORDERED_ACCESS,
-                D3D12_RESOURCE_STATE_COPY_SOURCE,
-            )]);
-            // The budget spent too, for the frame line (`BUDGET_SPENT`).
-            self.list.CopyBufferRegion(mapped, 0, card, 0, 40);
-            self.list.ResourceBarrier(&[transition(
-                card,
-                D3D12_RESOURCE_STATE_COPY_SOURCE,
-                D3D12_RESOURCE_STATE_COMMON,
-            )]);
+            if let Some(mapped) = mapped {
+                self.list.ResourceBarrier(&[transition(card, cur_state, D3D12_RESOURCE_STATE_COPY_SOURCE)]);
+                cur_state = D3D12_RESOURCE_STATE_COPY_SOURCE;
+                let size = (crate::bubbles::BUDGET_WORDS * size_of::<u32>()) as u64;
+                self.list.CopyBufferRegion(mapped, 0, card, 0, size);
+            }
+            if zero && let Ok(list2) = self.list.cast::<ID3D12GraphicsCommandList2>() {
+                self.list.ResourceBarrier(&[transition(card, cur_state, D3D12_RESOURCE_STATE_COPY_DEST)]);
+                cur_state = D3D12_RESOURCE_STATE_COPY_DEST;
+                let zeros = budget_immediate_zeros(card.GetGPUVirtualAddress());
+                list2.WriteBufferImmediate(zeros.len() as u32, zeros.as_ptr(), None);
+                BUDGET_CLOSE_ZEROS.fetch_add(1, Ordering::Relaxed);
+            } else if zero {
+                self.card_budget_zero_at_close.store(false, Ordering::Relaxed);
+            }
+            self.list.ResourceBarrier(&[transition(card, cur_state, D3D12_RESOURCE_STATE_COMMON)]);
         }
     }
 
@@ -22926,6 +23030,14 @@ impl Meter {
             self.intervals_line();
             crate::submitahead::line(frames);
             crate::reflex::line();
+            crate::tickhold::line();
+            {
+                let skipped = BUDGET_BEGINS_SKIPPED.swap(0, Ordering::Relaxed);
+                let closed = BUDGET_CLOSE_ZEROS.swap(0, Ordering::Relaxed);
+                if skipped != 0 || closed != 0 {
+                    tracing::info!(skipped, closed, "bubbles: indirect budget zero-at-close (5s)");
+                }
+            }
             #[cfg(feature = "diagnostics")]
             crate::descriptor::makings_line();
             #[cfg(feature = "diagnostics")]
@@ -23390,6 +23502,7 @@ impl Host {
                 Some(i) => {
                     let flown = self.execute_own(copy);
                     p.ahead[i].1 = flown;
+                    crate::tickhold::presented(crate::reflex::presenting_frame(), flown);
                     flown
                 }
                 None => {
@@ -23436,8 +23549,10 @@ impl Host {
                     p.swap_chain.Present(sync_interval, flags)
                 };
                 crate::reflex::present_call_end(reflex_frame);
+                let present_us = present_t0.elapsed().as_micros() as u64;
                 presented(hr);
-                note_hitch_us(HITCH_PRESENT, present_t0.elapsed().as_micros() as u64);
+                note_hitch_us(HITCH_PRESENT, present_us);
+                crate::tickhold::blocked(reflex_frame, present_us);
                 if let Some(arrival) = arrival {
                     arrival.finish(entry, hr.0 == 0, &mut p.meter.gate);
                 }
@@ -23457,6 +23572,11 @@ impl Host {
             #[cfg(not(feature = "diagnostics"))]
             Some(false)
         }
+    }
+
+    /// Most recent graphics-queue flight number submitted (`crate::tickhold` for MVFG).
+    pub(crate) fn last_graphics_flight(&self) -> u64 {
+        LAST_GRAPHICS_FLIGHT.load(Ordering::Acquire)
     }
 
     /// Graphics queue timestamp frequency in Hz for GPU timing passes (`framewarp`).

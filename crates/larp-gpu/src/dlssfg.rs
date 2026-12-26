@@ -108,12 +108,14 @@ const MOST_GENERATED: u32 = 3;
 /// The state our input copies are in between the lists that use them.
 const INPUT_REST: D3D12_RESOURCE_STATES = D3D12_RESOURCE_STATE_NON_PIXEL_SHADER_RESOURCE;
 
-/// The state our pictures (the kept frame and the generated ones) are in
-/// between the lists that use them: the two they are shown from, a copy
-/// where a picture has the window's size and nothing lies over it, a draw
-/// where not.
-const PICTURE_REST: D3D12_RESOURCE_STATES =
-    D3D12_RESOURCE_STATES(D3D12_RESOURCE_STATE_COPY_SOURCE.0 | D3D12_RESOURCE_STATE_PIXEL_SHADER_RESOURCE.0);
+/// The state our pictures (the ping-pong kept frames and the generated ones) are in
+/// between the lists that use them: copy source, pixel shader read, and compute SRV read
+/// (all D3D12 read bits, so MVFG reads `kept[prev]` and `kept[cur]` with zero barriers).
+const PICTURE_REST: D3D12_RESOURCE_STATES = D3D12_RESOURCE_STATES(
+    D3D12_RESOURCE_STATE_COPY_SOURCE.0
+        | D3D12_RESOURCE_STATE_PIXEL_SHADER_RESOURCE.0
+        | D3D12_RESOURCE_STATE_NON_PIXEL_SHADER_RESOURCE.0,
+);
 
 /// The state our copies of the planes over the picture are in between the
 /// lists that use them: the one they are drawn from.
@@ -1553,11 +1555,12 @@ struct OwnList {
     sent: u64,
 }
 
-/// The pictures of ours a frame goes through: the title's own, kept until
-/// it is shown, and the generated ones; and our copies of the planes the
-/// title lays over its picture, each with the format it is read in.
+/// The pictures of ours a frame goes through: two ping-pong kept copies of
+/// the title's picture (so MVFG reads the prior frame zero-copy without
+/// copying or colliding with the pacer's read of the active frame) and the
+/// generated ones; plus our copies of the planes laid over the picture.
 struct Pictures {
-    kept: ID3D12Resource,
+    kept: [Arc<ID3D12Resource>; 2],
     generated: Vec<ID3D12Resource>,
     over: Vec<(ID3D12Resource, DXGI_FORMAT)>,
     made_for: (u32, u32, i32),
@@ -1650,7 +1653,13 @@ enum Of {
 #[derive(Clone, Copy, PartialEq)]
 enum Shown {
     Generated(usize),
-    Kept,
+    Kept(usize),
+}
+
+impl Shown {
+    fn is_kept(self) -> bool {
+        matches!(self, Shown::Kept(_))
+    }
 }
 
 // As in dlss/nr.rs, a removed device completes no work, even at sent zero.
@@ -1844,6 +1853,7 @@ struct Presenting {
     /// to the feature.
     anew: bool,
     failures: u32,
+    kept_slot: usize,
     kept_failures: u32,
 }
 
@@ -1880,6 +1890,7 @@ impl Presenting {
             earlier: None,
             anew: true,
             failures: 0,
+            kept_slot: 0,
             kept_failures: 0,
         })
     }
@@ -2028,7 +2039,7 @@ impl Presenting {
         let Some(pictures) = self.pictures.clone() else { return Show::NotSubmitted };
         let relaxed = self.relaxed_cadence();
         let source = match shown {
-            Shown::Kept => &pictures.kept,
+            Shown::Kept(slot) => pictures.kept[slot].as_ref(),
             Shown::Generated(i) => &pictures.generated[i],
         };
         // SAFETY: our swap chain.
@@ -2074,7 +2085,7 @@ impl Presenting {
                 }
                 to(&mut state, D3D12_RESOURCE_STATE_PRESENT);
             }
-        }, |cadence| shown == Shown::Kept || relaxed || cadence.permit(Instant::now(), false));
+        }, |cadence| shown.is_kept() || relaxed || cadence.permit(Instant::now(), false));
         if !ran {
             return Show::NotSubmitted;
         }
@@ -2095,6 +2106,9 @@ impl Presenting {
         let returned = Instant::now();
         crate::reflex::present_call_end(reflex_frame);
         let present_us = returned.duration_since(entered).as_micros() as u64;
+        if !on_pacer && reflex_frame != 0 {
+            crate::tickhold::blocked(reflex_frame, present_us);
+        }
         crate::host::note_hitch_us(
             if on_pacer { HITCH_FG_PACER_PRESENT } else { HITCH_FG_PRESENT },
             present_us,
@@ -2111,7 +2125,7 @@ impl Presenting {
             n if n > 0 => &STATUS,
             _ => &ERRORS,
         }.fetch_add(1, Relaxed);
-        tracing::trace!(?entered, ?returned, kept = shown == Shown::Kept, on_pacer, hr = hr.0, "FSR Present");
+        tracing::trace!(?entered, ?returned, kept = shown.is_kept(), on_pacer, hr = hr.0, "FSR Present");
         Show::Called { entered, returned, hr: hr.0 }
     }
 
@@ -2128,7 +2142,7 @@ impl Presenting {
         self.kept_failures = 0;
     }
 
-    fn real_only(&mut self, host: &Host, reason: &'static str) -> bool {
+    fn real_only(&mut self, host: &Host, slot: usize, reason: &'static str) -> bool {
         tracing::trace!(reason, "FSR real frame only");
         self.cut();
         if !self.relaxed_cadence()
@@ -2136,14 +2150,14 @@ impl Presenting {
         {
             wait_for_picture(at);
         }
-        self.kept(host, false, false)
+        self.kept(host, slot, false, false)
     }
 
-    fn kept(&mut self, host: &Host, paired: bool, on_pacer: bool) -> bool {
+    fn kept(&mut self, host: &Host, slot: usize, paired: bool, on_pacer: bool) -> bool {
         let relaxed = self.relaxed_cadence();
         // Paired pictures belong to an earlier frame, whether the pacer
         // delivers them or the title catches up during its next present.
-        match deliver_kept(paired, || self.show(host, Shown::Kept, !paired, on_pacer)) {
+        match deliver_kept(paired, || self.show(host, Shown::Kept(slot), !paired, on_pacer)) {
             Show::Called { entered, returned, hr } => {
                 if relaxed {
                     let done = self.observe();
@@ -2193,19 +2207,19 @@ impl Presenting {
                 Shown::Generated(_) => {
                     DROPPED.fetch_add(1, Relaxed);
                 }
-                Shown::Kept => {
-                    kept_due = Some(due);
+                Shown::Kept(slot) => {
+                    kept_due = Some((due, slot));
                 }
             }
         }
-        if let Some(due) = kept_due {
+        if let Some((due, slot)) = kept_due {
             if !self.relaxed_cadence() {
                 wait_for_picture(due);
             }
             LATE.fetch_add(1, Relaxed);
             PACING_LATE.fetch_add(1, Relaxed);
             tracing::trace!(?due, wake = ?Instant::now(), "kept picture claimed by title");
-            self.kept(host, true, false);
+            self.kept(host, slot, true, false);
         }
         true
     }
@@ -2235,7 +2249,7 @@ impl Presenting {
             Flags: D3D12_RESOURCE_FLAG_ALLOW_UNORDERED_ACCESS,
             ..Default::default()
         };
-        let kept = texture(&desc, PICTURE_REST)?;
+        let kept = [Arc::new(texture(&desc, PICTURE_REST)?), Arc::new(texture(&desc, PICTURE_REST)?)];
         let generated = (0..count).map(|_| texture(&desc, PICTURE_REST)).collect::<Option<Vec<_>>>()?;
         // As the title's, less what only its own use needs: a copy is
         // written by copies and read by the draw.
@@ -2692,6 +2706,9 @@ pub(crate) fn present(
     // Why the generation failed, if it did.
     let mut failure: Option<String> = None;
     let mut retired_mvfg_history: Option<Box<dyn std::any::Any + Send>> = None;
+    let slot = p.kept_slot;
+    p.kept_slot ^= 1;
+    let kept = &pictures.kept[slot];
     let swap_chain = p.swap_chain.as_raw();
     let frame_ms = step.as_secs_f32() * 1000.0;
     let ran = p.run(host, |list| {
@@ -2711,8 +2728,8 @@ pub(crate) fn present(
                 unread.extend(from);
             }
             crate::barriers::record_textures(list, &read);
-            list.ResourceBarrier(&[transition(&pictures.kept, PICTURE_REST, D3D12_RESOURCE_STATE_COPY_DEST)]);
-            list.CopyResource(&pictures.kept, &shown.texture);
+            list.ResourceBarrier(&[transition(kept.as_ref(), PICTURE_REST, D3D12_RESOURCE_STATE_COPY_DEST)]);
+            list.CopyResource(kept.as_ref(), &shown.texture);
             for ((ours, _), plane) in pictures.over.iter().zip(over) {
                 list.ResourceBarrier(&[transition(ours, OVER_REST, D3D12_RESOURCE_STATE_COPY_DEST)]);
                 list.CopyResource(ours, &plane.0.texture);
@@ -2720,9 +2737,9 @@ pub(crate) fn present(
             }
             crate::barriers::record_textures(list, &unread);
             list.ResourceBarrier(&[transition(
-                &pictures.kept,
+                kept.as_ref(),
                 D3D12_RESOURCE_STATE_COPY_DEST,
-                D3D12_RESOURCE_STATE_NON_PIXEL_SHADER_RESOURCE,
+                PICTURE_REST,
             )]);
             if let Some(feature) = &feature {
                 let to_write: Vec<_> = pictures
@@ -2733,12 +2750,17 @@ pub(crate) fn present(
                 list.ResourceBarrier(&to_write);
                 match &feature.of {
                     Of::Fsr(context) => {
+                        list.ResourceBarrier(&[transition(
+                            kept.as_ref(),
+                            PICTURE_REST,
+                            D3D12_RESOURCE_STATE_NON_PIXEL_SHADER_RESOURCE,
+                        )]);
                         let [right, up, forward, position] = view.axes();
                         let frame = crate::fsrfg::Frame {
                             swap_chain,
                             depth: &inputs.copies.depth,
                             vectors: &inputs.copies.vectors,
-                            picture: &pictures.kept,
+                            picture: kept.as_ref(),
                             output: &pictures.generated[0],
                             size,
                             format,
@@ -2755,23 +2777,42 @@ pub(crate) fn present(
                             forward,
                         };
                         failure = context.generate(list, &frame).err();
+                        list.ResourceBarrier(&[transition(
+                            kept.as_ref(),
+                            D3D12_RESOURCE_STATE_NON_PIXEL_SHADER_RESOURCE,
+                            PICTURE_REST,
+                        )]);
                     }
                     Of::Mvfg(context) => {
                         // Separate interface planes already bypass interpolation. A
                         // single-plane composite instead needs the pre-HUD copy.
-                        let bare = hudless.as_deref().filter(|_| over.is_empty());
+                        let bare = hudless.as_ref().filter(|_| over.is_empty());
                         if let Some(bare) = bare {
                             list.ResourceBarrier(&[transition(
-                                bare,
+                                bare.as_ref(),
                                 D3D12_RESOURCE_STATE_COPY_DEST,
                                 D3D12_RESOURCE_STATE_NON_PIXEL_SHADER_RESOURCE,
                             )]);
                         }
+                        let (pic_ref, pic_hold, pic_rest) = match bare {
+                            Some(b) => (
+                                b.as_ref(),
+                                Some(b.clone() as Arc<dyn std::any::Any + Send + Sync>),
+                                D3D12_RESOURCE_STATE_COPY_DEST,
+                            ),
+                            None => (
+                                kept.as_ref(),
+                                Some(kept.clone() as Arc<dyn std::any::Any + Send + Sync>),
+                                PICTURE_REST,
+                            ),
+                        };
                         let frame = crate::mvfg::Frame {
                             depth: &inputs.copies.depth,
                             vectors: &inputs.copies.vectors,
                             inputs_hold: Some(inputs.copies.clone()),
-                            picture: bare.unwrap_or(&pictures.kept),
+                            picture: pic_ref,
+                            picture_hold: pic_hold,
+                            picture_rest: pic_rest,
                             outputs: &pictures.generated,
                             size,
                             format,
@@ -2789,8 +2830,8 @@ pub(crate) fn present(
                             if failure.is_none() {
                                 failure = crate::mvfg::interface(
                                     list,
-                                    &pictures.kept,
-                                    bare,
+                                    kept.as_ref(),
+                                    bare.as_ref(),
                                     &pictures.generated,
                                     size,
                                     format,
@@ -2798,7 +2839,7 @@ pub(crate) fn present(
                                 .err();
                             }
                             list.ResourceBarrier(&[transition(
-                                bare,
+                                bare.as_ref(),
                                 D3D12_RESOURCE_STATE_NON_PIXEL_SHADER_RESOURCE,
                                 D3D12_RESOURCE_STATE_COPY_DEST,
                             )]);
@@ -2812,7 +2853,6 @@ pub(crate) fn present(
                     .collect();
                 list.ResourceBarrier(&to_show);
             }
-            list.ResourceBarrier(&[transition(&pictures.kept, D3D12_RESOURCE_STATE_NON_PIXEL_SHADER_RESOURCE, PICTURE_REST)]);
         }
     });
     // What the list names, until it has run (including any displaced MVFG history inputs read by this list).
@@ -2836,6 +2876,7 @@ pub(crate) fn present(
         give_up(generator, format_args!("a list of ours did not run"));
         return aside(p, failed);
     }
+    crate::tickhold::presented(crate::reflex::presenting_frame(), host.last_graphics_flight());
     if feature.is_none() || failure.is_some() {
         RESERVED_EACH.store(0, Relaxed);
         failed.fetch_add(1, Relaxed);
@@ -2853,7 +2894,7 @@ pub(crate) fn present(
             }
         }
         // The title's picture is in ours: shown from there, once.
-        return p.real_only(host, "generation failed");
+        return p.real_only(host, slot, "generation failed");
     }
     RESERVED_EACH.store(each, Relaxed);
     p.failures = 0;
@@ -2872,7 +2913,7 @@ pub(crate) fn present(
         } else {
             PACING_DROPPED_PERMIT.fetch_add(u64::from(each), Relaxed);
         }
-        return p.real_only(host, if caught_up { "catch-up" } else { "spacing" });
+        return p.real_only(host, slot, if caught_up { "catch-up" } else { "spacing" });
     }
     let first = p.show(host, Shown::Generated(0), true, false);
     let previous = p.cadence.kept_due.filter(|_| p.cadence.paired);
@@ -2908,14 +2949,14 @@ pub(crate) fn present(
                 UNDELIVERED.fetch_add(1, Relaxed);
                 true
             }
-            _ => p.real_only(host, "generated picture rejected or unavailable"),
+            _ => p.real_only(host, slot, "generated picture rejected or unavailable"),
         };
     };
     if let Show::Called { returned, .. } = first {
         tracing::trace!(?due, ?returned, already_due = returned >= due, "kept deadline");
     }
     p.cadence.kept_due = Some(due);
-    p.waiting.push((due, Shown::Kept));
+    p.waiting.push((due, Shown::Kept(slot)));
     // Before the pacer can take the kept picture and find its present failed.
     let backend = if generator == Generator::Mvfg { Backend::Mvfg } else { Backend::Fsr };
     OBSERVED.shown(backend, each + 1);
@@ -3219,7 +3260,7 @@ fn streamline_frame(
     // has the window's size, drawn stretched where not). With it DLSS-G
     // leaves the interface and the panel out of what it moves.
     let hudless: Option<ID3D12Resource> = if size == window {
-        p.pictures_for(size, format, 0, &[]).map(|pictures| pictures.kept.clone())
+        p.pictures_for(size, format, 0, &[]).map(|pictures| pictures.kept[0].as_ref().clone())
     } else {
         sl_stretched(p, window, format)
     };
@@ -3698,9 +3739,9 @@ fn pacer(host: &'static Host) {
                     tracing::trace!(?due, i, late_us = (now - due).as_micros() as u64, "worker generated picture");
                     let _ = p.show(host, Shown::Generated(i), false, true);
                 }
-                Shown::Kept => {
+                Shown::Kept(slot) => {
                     tracing::trace!(?due, late_us = (now - due).as_micros() as u64, "worker kept picture");
-                    p.kept(host, true, true);
+                    p.kept(host, slot, true, true);
                 }
             }
         }
