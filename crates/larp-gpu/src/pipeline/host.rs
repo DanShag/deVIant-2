@@ -1733,7 +1733,10 @@ impl HostPipeline {
             tracing::warn!(?shaders, "host pipeline: shader DXIL unavailable");
             return None;
         }
-        if let Some(ms) = mesh.filter(|_| dxils.len() == 2) {
+        // Guard `link_mesh` on native Corner VS: stage 0 is already lowered to
+        // `vs_6_6` (VS+PS PSO), where D3D12 matches VS OSG1 to PS ISG1 natively
+        // and re-translating `ms.container` could trip `linked != original.host`.
+        if let Some(ms) = mesh.filter(|_| dxils.len() == 2 && native_corner_vertices == 0) {
             let original = translation(ms, false, fallback, lean.of(0))?;
             if !original.replaced && !ms.container.is_empty() {
                 let linked = larp_shader::emit::link_mesh(
@@ -2622,6 +2625,22 @@ impl HostPipeline {
                     root_dwords,
                     ?shaders,
                     "native corner VS pipeline built (bypassing meshemu proxy)"
+                );
+            }
+        } else if let Some(ms) = mesh
+            && translation(ms, false, fallback, lean.of(0)).is_some_and(|t| !t.replaced)
+        {
+            static SKIPPED_MESHES: std::sync::LazyLock<Mutex<std::collections::BTreeSet<String>>> =
+                std::sync::LazyLock::new(|| Mutex::new(std::collections::BTreeSet::new()));
+            let mut set = SKIPPED_MESHES.lock().unwrap_or_else(|e| e.into_inner());
+            if set.insert(ms.hash.clone()) {
+                let unique = set.len();
+                tracing::info!(
+                    unique_skipped = unique,
+                    mesh = %ms.hash,
+                    root_dwords,
+                    ?shaders,
+                    "mesh shader stayed on meshemu proxy (not lowered to native corner VS)"
                 );
             }
         }

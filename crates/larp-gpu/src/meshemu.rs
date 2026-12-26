@@ -143,9 +143,13 @@ pub(crate) fn corner(pso: &ID3D12PipelineState) -> u32 {
     }
 }
 
-/// Indirect mesh executions recorded as corner draws, and passes that
-/// converted their records, since the start.
+/// Indirect mesh executions recorded as corner draws via `meshemu.dll`,
+/// indirect and direct mesh draws lowered to native Corner VS
+/// (`LARP_NATIVE_CORNER_VS`), and passes that converted indirect records,
+/// since the start.
 pub(crate) static DRAWN: AtomicU64 = AtomicU64::new(0);
+pub(crate) static NATIVE_INDIRECT: AtomicU64 = AtomicU64::new(0);
+pub(crate) static NATIVE_DIRECT: AtomicU64 = AtomicU64::new(0);
 pub(crate) static PASSES: AtomicU64 = AtomicU64::new(0);
 
 /// The jobs of one pass.
@@ -355,10 +359,16 @@ impl Batch {
         crate::barriers::clamp_after(list, &scratch);
         let passes = PASSES.fetch_add(1, Ordering::Relaxed) + 1;
         if passes.is_power_of_two() || passes.is_multiple_of(50_000) {
-            let drawn = DRAWN.load(Ordering::Relaxed);
+            let meshemu_indirect = DRAWN.load(Ordering::Relaxed);
+            let native_indirect = NATIVE_INDIRECT.load(Ordering::Relaxed);
+            let native_direct = NATIVE_DIRECT.load(Ordering::Relaxed);
+            let drawn = meshemu_indirect + native_indirect;
             tracing::info!(
                 passes,
                 drawn,
+                meshemu_indirect,
+                native_indirect,
+                native_direct,
                 per_pass = %format!("{:.1}", drawn as f64 / passes as f64),
                 "corner draws: indirect mesh records converted on the card, one wait a pass"
             );
@@ -418,5 +428,16 @@ mod tests {
         assert_eq!(JOBS % 64, 0);
         assert_eq!(TABLE, 16 + 16 * u64::from(JOBS));
         assert_eq!(SLOT, 16);
+    }
+
+    #[test]
+    fn native_and_meshemu_counters_are_distinct() {
+        use std::sync::atomic::Ordering;
+        let a = super::DRAWN.load(Ordering::Relaxed);
+        let b = super::NATIVE_INDIRECT.load(Ordering::Relaxed);
+        let c = super::NATIVE_DIRECT.load(Ordering::Relaxed);
+        assert_ne!(&raw const super::DRAWN, &raw const super::NATIVE_INDIRECT);
+        assert_ne!(&raw const super::NATIVE_INDIRECT, &raw const super::NATIVE_DIRECT);
+        let _ = (a, b, c);
     }
 }

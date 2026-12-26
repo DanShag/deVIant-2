@@ -7766,7 +7766,11 @@ impl State {
         // SAFETY: an open list with everything set; the scratch
         // buffer is the list's, the signature cached.
         unsafe { list.list.ExecuteIndirect(&draw, 1, &scratch, at, None, 0) };
-        crate::meshemu::DRAWN.fetch_add(1, Ordering::Relaxed);
+        if p.native_corner_vertices != 0 {
+            crate::meshemu::NATIVE_INDIRECT.fetch_add(1, Ordering::Relaxed);
+        } else {
+            crate::meshemu::DRAWN.fetch_add(1, Ordering::Relaxed);
+        }
         inc_drawn();
         Some(true)
     }
@@ -12028,6 +12032,7 @@ impl State {
                 self.ensure_triangle_list(list);
                 // SAFETY: an open list with native corner VS+PS PSO and triangle-list topology set.
                 unsafe { list.list.DrawInstanced(native_verts, x, 0, 0) };
+                crate::meshemu::NATIVE_DIRECT.fetch_add(1, Ordering::Relaxed);
             } else {
                 // SAFETY: an open list with everything set. List7 inherits DispatchMesh.
                 unsafe { list.list7.DispatchMesh(x, 1, 1) };
