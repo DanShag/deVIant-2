@@ -52,9 +52,25 @@ pub(crate) fn last_mapped_mb() -> u64 {
     LAST_MAPPED_MB.load(Ordering::Relaxed)
 }
 
+/// Minimum free physical RAM below which a slow pipeline compile triggers a
+/// proactive `VirtualUnlock` retrim (`long_wait`). Above 4 GiB free RAM,
+/// skipping retrim avoids ~150 ms working-set lock stalls during gameplay.
+const LONG_WAIT_RETRIM_FLOOR_BYTES: u64 = 4 << 30;
+
+fn should_retrim_on_long_wait(headroom: Option<(u64, u64)>) -> bool {
+    match headroom {
+        Some((_, physical)) => physical < LONG_WAIT_RETRIM_FLOOR_BYTES,
+        None => true,
+    }
+}
+
 /// The driver can fault a previously trimmed mapping back in before a
-/// compile returns. Request a pass even without a completion notification.
+/// compile returns. Request a pass even without a completion notification,
+/// unless ample physical RAM is free.
 pub(crate) fn long_wait() {
+    if !should_retrim_on_long_wait(crate::pipeline::avail_memory_headroom()) {
+        return;
+    }
     if let Some(worker) = WORKER.get()
         && request_retrim(crate::pipeline::recovering_preloads())
     {
@@ -1740,6 +1756,15 @@ mod tests {
         assert!(super::needs_probe(&[small.clone(), cache_view((1 << 30) - PAGE)]));
         assert!(!super::needs_probe(&[small, cache_view(1 << 30)]));
         assert!(!super::needs_probe(&[cache_view((1 << 30) + PAGE)]));
+    }
+
+    #[test]
+    fn long_wait_skips_retrim_when_ample_physical_ram_is_free() {
+        let gib = 1u64 << 30;
+        assert!(should_retrim_on_long_wait(None));
+        assert!(should_retrim_on_long_wait(Some((16 * gib, LONG_WAIT_RETRIM_FLOOR_BYTES - 1))));
+        assert!(!should_retrim_on_long_wait(Some((16 * gib, LONG_WAIT_RETRIM_FLOOR_BYTES))));
+        assert!(!should_retrim_on_long_wait(Some((40 * gib, 9 * gib))));
     }
 
     #[test]

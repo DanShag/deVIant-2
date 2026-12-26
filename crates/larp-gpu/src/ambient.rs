@@ -1440,6 +1440,15 @@ fn pass() -> Option<&'static Pass> {
     PASS.get()?.as_ref()
 }
 
+/// Starts compiling the stand-in compute pipelines on the background
+/// `victory-ambient` thread at startup (when `LARP_AMBIENT_ASIDE=1`) so the
+/// first gameplay frame never stalls ~300-520 ms waiting for pipeline builds.
+pub(crate) fn prewarm() {
+    if aside() && (set() != Set::Off || specular().is_some()) {
+        let _ = pass();
+    }
+}
+
 /// For the light of a mirror's view ([`crate::mirror`]): what the resolve's
 /// stand-in gives a room, to be given to the mirror's view too. The cells
 /// (their last one the slow mean of the light the picture sends out) and the
@@ -1609,6 +1618,15 @@ pub(crate) fn neutral_after(list: &HostList, role: Role, desc: &D3D12_RESOURCE_D
     }) else { return false };
     let words = [level.to_bits(), desc.Width as u32, desc.Height];
     list.note_gpu_work();
+    crate::cardzones::own(
+        list,
+        match role {
+            Role::Radiance => "layer: ambient (Radiance)",
+            Role::Air => "layer: ambient (Air)",
+            Role::Resolve => "layer: ambient (Resolve)",
+            Role::Miss => "layer: ambient (Miss)",
+        },
+    );
     let l = &list.list;
     // SAFETY: the title just wrote this UAV; its heap remains set and its
     // lifetime is held by the title's dispatch. No depth descriptor is bound.
@@ -1655,6 +1673,7 @@ fn neutral_scene(list: &HostList, level: f32, scene: f32, size: [u32; 2], image:
     words[7] = size[1];
     words[SCENE] = scene.to_bits();
     list.note_gpu_work();
+    crate::cardzones::own(list, "layer: ambient (neutral)");
     let l = &list.list;
     // SAFETY: an open list with the heap of the view set; the title's program
     // has just written the image through this view, so its texture is in the
@@ -2005,6 +2024,7 @@ pub(crate) fn without_depth(list: &HostList, views: &Views) -> bool {
     words[14] = hue().to_bits();
     words[17] = knee().to_bits();
     list.note_gpu_work();
+    crate::cardzones::own(list, "layer: ambient (without_depth)");
     let l = &list.list;
     // SAFETY: an open list with the heap of the view set; the title's program
     // has just written the image through this view, so its texture is in the
@@ -2144,6 +2164,15 @@ pub(crate) fn after(list: &HostList, role: Role, views: &Views) -> bool {
     words[18] = night().to_bits();
     words[SCENE] = scene().to_bits();
     list.note_gpu_work();
+    crate::cardzones::own(
+        list,
+        match role {
+            Role::Radiance => "layer: ambient (Radiance)",
+            Role::Air => "layer: ambient (Air)",
+            Role::Resolve => "layer: ambient (Resolve)",
+            Role::Miss => "layer: ambient (Miss)",
+        },
+    );
     let l = &list.list;
     // SAFETY: an open list with the heap of the views set; the title's
     // program has just used both views, so their textures are in the states

@@ -4092,6 +4092,7 @@ pub fn require_gameplay_device() -> Result<(), &'static str> {
                 .name("larp-mvfg-prewarm".into())
                 .spawn(move || crate::mvfg::prewarm(&dev));
         }
+        crate::ambient::prewarm();
     });
     Ok(())
 }
