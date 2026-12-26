@@ -1,45 +1,27 @@
-# Contributing to VODKA
+# Contributing to deVIant-2
 
-The most useful contribution is a problem you can reproduce and a change someone else can verify. A good report, independent test or confirmation that a bug is fixed on the latest release can save as much review time as a patch.
+Contributions that improve stability, visual fidelity, or frame pacing on pre-mesh / non-RT GPUs are welcome. The most useful contribution is a reproducible bug report, hardware telemetry on an untested GPU, or a focused, verifiable patch.
 
-## Before you write code
+## Project scope & priorities
 
-Search open issues and PRs. If someone has a fix, test it and share the result on that thread. Report bugs with the version, setup and minimum reproduction. Remove personal paths and identifying data from evidence. Never upload saves, proprietary game content, caches or unredacted dumps.
+- **Target hardware:** NVIDIA Pascal (`GTX 10` series, primary reference: GTX 1070 8 GB OC) and other Direct3D 12 GPUs without hardware Mesh Shaders or DXR (Volta, Turing GTX 16, AMD Polaris / Vega / RDNA 1 — see `README.md` for current compatibility notes).
+- **Visual quality first:** Do not trade away visual integrity (dropped meshes, black roads, broken headlights/glass, stripped shadows/volumetrics, disabled 16× AF, or `neutral > 0` flat lighting) for synthetic FPS numbers.
+- **No game assets or personal data:** Never commit or attach proprietary game files, extracted shaders, save files, shader caches, third-party SDK DLLs, or unredacted logs/dumps containing personal usernames or local paths.
+- **License & attribution:** This repository is licensed under **GPL-3.0-or-later**. Preserve upstream copyright headers, license notices, and donor attributions when adapting work from upstream `VODKA`, `PascalVODKA`, `meshemu`, or sibling forks.
 
-Small, obvious bug fixes can go straight to a PR. For larger changes, link the report or discussion. For new features, substantial design changes and platform support, agree on scope with a maintainer first and link that decision. A measured regression counts as a bug.
+## Reporting issues
 
-## One problem per PR
+Before opening an issue, check existing issues and `README.md` (especially *Known Issues* and *Hardware Compatibility*). Include:
 
-Include every part needed for that fix, including configuration, translations and recovery paths. Split unrelated cleanup. Credit the original author and link the source when adapting other work. Maintain attribution and license notices even if the original PR is replaced.
+- `deVIant-2` release tag or commit hash (`vodka.exe --version`).
+- Exact GPU + VRAM, GPU driver version, CPU, RAM, and Windows version.
+- Resolution, upscaler (`FSR` scale / sharpening), frame generation mode (`MVFG 2x/3x/off`), and any changes to `Run-Pascal.cmd` or `ambient-live.txt`.
+- Redacted `last-run.log` and `meshemu\meshemu.log` from the same run (remove usernames and personal paths first).
 
-Use the [template](.github/pull_request_template.md) for drafts too. Give the steps that failed before, expected behavior, what you observed afterward and what remains untested. A passing test count alone leaves the reviewer guessing.
+## Pull requests
 
-- For UI changes attach before and after screenshots, or a short recording for motion and timing. Keep these out of the repository.
-- For graphics and performance give the GPU, driver, scene, settings, [measurement method](docs/development/performance.md), [cache state and invalidation](docs/development/shader-cache.md). Distinguish a shader validation result from a visible fix.
-- For crashes, input and saves give a reproduction and the negative case that must continue to work. Use synthetic save data.
-- Run [targeted checks](docs/development/testing.md). Say which checks or hardware were unavailable.
-
-## AI disclosure
-
-We accept work from any model. You own the result. End every PR with a visible `## AI Disclosure` section. If you used AI, identify the implementation model and harness, including delegates that wrote code. Separate review assistance. Use the name the tool actually reports. Never infer authorship from style.
-
-```markdown
-## AI Disclosure
-
-- Implementation: GPT-6.3 Astra via Codex
-- Review: Claude Opus 5.5 via OpenCode
-```
-
-For work with no AI assistance use this instead.
-
-```markdown
-## AI Disclosure
-
-No AI assistance used.
-```
-
-Repeat the implementation and review bullets for each model involved. For AI review of human code use `- Implementation: Human` with a review line. If your tool hides the model, use `Unknown model via Codex` with your actual harness. Omit unused review lines. An optional `- Human verification: ...` bullet records only checks a person performed. Put automated checks under How to verify.
-
-Disclosure is self-reported. The [offline checks](evals/README.md) exercise formatting with examples. The [verification digest](docs/development/agents.md) is read-only. Maintainers review scope and evidence individually. No PR limits, size labels or automatic disclosure checks are active.
-
-Hardware coverage is NVIDIA RTX and AMD RX 6000+ with at least 8 GB VRAM. Describe the supported portion of a mixed change and identify any hardware you could not verify.
+- Keep each PR focused on one clear fix or improvement.
+- State exact build and test commands run (e.g. `cargo test --locked -p larp-gpu --lib ...`, `cargo build --release --locked --bin vodka`), plus what could **not** be verified on real hardware.
+- For performance or shader changes: include GPU, driver, scene, warm-cache clean measurements (`LARP_CARD_TIMES=0`), before/after frame times, and visual verification confirming zero regressions (asphalt, headlights/glass, foliage, shadows, night/indoor lighting).
+- Any new runtime-only `LARP_*` switch must be registered in `RUNTIME_ONLY` (`crates/larp-gpu/src/pipeline/manifest.rs`) so shader caches are not unnecessarily invalidated.
+- If you used AI assistance, note it honestly in the PR description alongside what you manually verified.

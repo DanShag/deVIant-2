@@ -1,5 +1,18 @@
 # Changelog
 
+## deVIant-2 v0.2.1
+
+First public release of **deVIant-2** — porting the Pascal / non-mesh GPU stack onto **VODKA 0.9.2** with a visual-quality-first priority.
+
+- **Non-mesh & Pascal runtime stack:** Delayloaded SSE2 `d3d12.dll` mesh proxy + `meshemu` corner-draw batching, dynamic Agility SDK selector, `dxil_store_flags` batching classification, 54-DWORD per-pipeline root-signature cap (`0` dropped mesh pipelines across 117M+ corner draws), and background `meshemu` + `MVFG` prewarm (`late-built = 0`).
+- **Lighting & visual quality:** Restored 4 foliage mesh+pixel pairs, 5 local-shadow `.miss.dxil` overrides, `inline_v2` ambient Radiance fix (`neutral=0` directional GI stand-in with `0%` failed dispatches), phone emissive fix, working night headlights/glass without `LARP_SKIP_PIPELINES`, and full native Series S LOD/cull/shadows/volumetrics + 16× AF.
+- **Upscaling & frame generation:** AMD FidelityFX FSR 3.1.6 (`0.7` render scale, `0.5` RCAS sharpening) + built-in D3D12 compute MVFG (`2x` default, `3x` / 60-lock launcher) with HUD-clean two-plane composition, groupshared PASS 1, hoisted PASS 6 reverse-Z, and zero-copy `BorrowedInputs` history swap.
+- **Clean distribution (Option A):** Self-contained setup via `Install.cmd` fetching SHA-256-verified Agility SDK `1.620.2`, FSR `3.1.6`, and `SDL3` directly from publishers.
+
+---
+
+### Upstream VODKA changelog
+
 ## 0.9.2 - Flat frame pacing, DualSense support, mod profiles and Vietnamese
 
 ⚠️ AMD Radeon support is experimental (RDNA 2 or newer). Even high-end GPUs may crash, show missing textures or fail to start. Start with FSR and frame generation off.

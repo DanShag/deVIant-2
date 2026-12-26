@@ -1,20 +1,19 @@
-name: Bug or crash
-description: Something broke, crashed, looks wrong or runs badly.
+name: Bug, crash, or GPU report
+description: Report a crash, visual glitch, performance issue, or test result on your GPU.
 labels: ["bug"]
 body:
   - type: markdown
     attributes:
       value: |
-        Please include logs and specs from the same run. Check for updates before reporting.
-
-        On Windows, check **PC Setup** for recommendations. For experimental Radeon or Linux builds, include the build ID. On Linux, include your distribution, Wine or Proton version, and vkd3d-proton version.
+        Please attach redacted logs from the same run (`last-run.log` and `meshemu\meshemu.log`).
+        **Remove personal usernames/paths before uploading, and never attach saves, game files, or shader caches.**
 
   - type: input
     id: version
     attributes:
-      label: VODKA version
-      description: Include the release tag or build ID. On Windows, check the bottom of the launcher sidebar.
-      placeholder: v0.6.3
+      label: deVIant-2 version / commit
+      description: Release tag or output of `vodka.exe --version`.
+      placeholder: v0.2.1
     validations:
       required: true
 
@@ -22,7 +21,7 @@ body:
     id: gpu
     attributes:
       label: Graphics card and VRAM
-      placeholder: RTX 3070 8 GB
+      placeholder: NVIDIA GeForce GTX 1070 8 GB
     validations:
       required: true
 
@@ -30,8 +29,7 @@ body:
     id: driver
     attributes:
       label: GPU driver version
-      description: Include your driver name and version, such as NVIDIA, AMD Software or Mesa.
-      placeholder: "621.47"
+      placeholder: NVIDIA 582.78
     validations:
       required: true
 
@@ -39,33 +37,24 @@ body:
     id: cpu-ram
     attributes:
       label: CPU and RAM
-      placeholder: Ryzen 7 5800X, 32 GB
+      placeholder: Ryzen 7 5700X, 32 GB
     validations:
       required: true
 
   - type: input
     id: windows
     attributes:
-      label: Operating system and version
-      placeholder: Windows 11 24H2
-    validations:
-      required: true
-
-  - type: dropdown
-    id: console
-    attributes:
-      label: Console profile
-      options:
-        - Series S
-        - Series X
+      label: Windows version
+      placeholder: Windows 11 x64 24H2 / 26300
     validations:
       required: true
 
   - type: input
     id: settings
     attributes:
-      label: Resolution, upscaler and frame generation
-      placeholder: 1920x1080, DLSS Quality, Frame Gen off
+      label: Resolution, upscaler, and MVFG settings
+      description: Include any edits made to `Run-Pascal.cmd` or `ambient-live.txt`.
+      placeholder: 1920x1080 borderless, FSR 3.1.6 (0.7 / 0.5), MVFG 2x, default ambient-live.txt
     validations:
       required: true
 
@@ -74,11 +63,11 @@ body:
     attributes:
       label: When does it happen?
       options:
-        - Preparing shaders
-        - Starting the game / loading screen
-        - In game (gameplay)
-        - In a cutscene
-        - In the launcher
+        - Install / runtime download (`Install.cmd`)
+        - Startup / shader prewarm
+        - Loading screen
+        - Gameplay (driving / combat / exploration)
+        - Visual artifact / lighting / shaders
         - Other
     validations:
       required: true
@@ -87,43 +76,16 @@ body:
     id: what
     attributes:
       label: What happened?
-      description: What you expected, what happened instead, and the exact error message (e.g. "Play ended with exit code ... (0x...)"). Screenshots or short videos help.
-    validations:
-      required: true
-
-  - type: textarea
-    id: steps
-    attributes:
-      label: How to make it happen again
-      placeholder: |
-        1. Load a save in chapter 2
-        2. Drive to the bar
-        3. Crash after ~10 minutes
+      description: Describe what you expected, what happened instead, FPS/frametime numbers if relevant, and any error message.
     validations:
       required: true
 
   - type: textarea
     id: logs
     attributes:
-      label: Logs (required)
+      label: Redacted logs
       description: |
-        **Before attaching logs, review a copy and redact usernames, personal paths and other identifying details.**
-        Keep the error messages and timestamps. Do not attach saves, game files, caches or unredacted crash dumps.
-
-        **Drag and drop the files into this box** (zip them if GitHub refuses a file):
-        - Windows: `launcher.log` from **Console → Open Logs Folder**
-        - Linux: choose **Log → Save log** in the Linux launcher. For the full terminal output, append `> vodka.log 2>&1` to the `linux/run.sh` command.
-        - For crashes, attach `7952987A/crashes.log` from your data folder. See Game & Paths on Windows. On Linux the default is `~/.local/share/vodka/data`.
-      placeholder: Drop launcher.log and crashes.log here
+        Drag and drop redacted `last-run.log` and `meshemu\meshemu.log` (zip if needed). Do not upload game files, saves, or personal paths.
+      placeholder: Drop redacted last-run.log and meshemu.log here
     validations:
-      required: true
-
-  - type: checkboxes
-    id: checks
-    attributes:
-      label: Checks
-      options:
-        - label: I'm on the latest VODKA version.
-          required: true
-        - label: On Windows, I reviewed PC Setup.
-          required: false
+      required: false

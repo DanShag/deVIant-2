@@ -1,18 +1,18 @@
-name: Feature request
-description: An idea or improvement for VODKA.
+name: Feature request or GPU optimization idea
+description: Suggest an improvement, visual enhancement, or hardware-support idea for deVIant-2.
 labels: ["enhancement"]
 body:
   - type: textarea
     id: idea
     attributes:
       label: What would you like?
-      description: What it should do, and why it would help you.
+      description: Explain what it should do, which hardware benefits, and how it preserves visual quality.
     validations:
       required: true
   - type: textarea
     id: links
     attributes:
-      label: Links
-      description: Another build, mod or LarpCity PR that already does it, if any.
+      label: References / links
+      description: Related upstream commit, fork, or technical reference (optional).
     validations:
       required: false

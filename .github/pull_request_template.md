@@ -1,30 +1,16 @@
 ## What changed
 
-Describe the problem and the change. Link the issue or report and any maintainer approval. Explain how the change fits the agreed scope.
+Describe the bug, regression, or improvement and why this change is needed. Link any related issue and credit upstream/donor commits if ported.
 
-## How to verify
+## Verification
 
-Give the steps to reproduce the problem, what changed after the fix, and which checks you ran. Mention anything you couldn't test.
+- **Build & tests:** Exact `cargo build` / `cargo test` commands and results.
+- **Hardware run (if applicable):** GPU + VRAM, driver version, scene, settings (`FSR` scale, `MVFG`), before/after clean frame time (`LARP_CARD_TIMES=0`), and visual check (roads, foliage, headlights/glass, shadows).
+- **Untested / limitations:** State anything that was not verified on real hardware.
 
-For rendering or performance changes, include the scene, GPU, settings and before/after evidence. Note any shader or pipeline cache impact.
+## Checklist
 
-## AI Disclosure
-
-<!--
-End every PR, including drafts, with one of these disclosures outside this comment.
-Disclose assistance regardless of whether the change itself concerns AI.
-
-No AI assistance used.
-
-Or use one line per model and harness. Agents, credit the models that implemented
-the change, including code-writing subagents. Writing the PR alone earns no
-implementation credit. Use the model your harness reports. If it gives no name,
-write "Unknown model via Codex" with the actual harness. Never guess.
-
-- Implementation: GPT-6.3 Astra via Codex
-- Review: Claude Opus 5.5 via OpenCode
-
-For AI review of human work, use "- Implementation: Human" and a Review line.
-Omit Review if unused. Only add "- Human verification: ..." for checks a human
-actually performed. Keep automated test results under How to verify.
--->
+- [ ] No game assets, saves, shader caches, proprietary SDK DLLs, or personal paths/logs included.
+- [ ] Preserves visual quality (no regressions or hidden quality downgrades).
+- [ ] New runtime-only `LARP_*` switches registered in `manifest.rs` (`RUNTIME_ONLY`).
+- [ ] License headers and upstream/donor attributions preserved (GPL-3.0-or-later).
