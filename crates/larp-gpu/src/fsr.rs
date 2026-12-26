@@ -181,6 +181,7 @@ impl Drop for Runtime {
         if result != ffx::OK {
             tracing::warn!(result, "FSR: a context could not be destroyed");
         }
+        crate::sanitize::clear();
         DESTROYED.fetch_add(1, Relaxed);
     }
 }
@@ -496,6 +497,25 @@ pub(crate) fn dispatch(ctx: &Context, ctx_flags: u32, desc: *const u8, title_lis
                             Some(h) => ffx::resource(h, stated[i]),
                             None => ffx::Resource::NONE,
                         };
+                    }
+                    let mv_render = if ctx_flags & DISPLAY_RESOLUTION_MV != 0 && title.upscale != [0, 0] {
+                        title.upscale
+                    } else {
+                        title.render
+                    };
+                    let (clean_color, clean_vectors) = crate::sanitize::record_pair(
+                        list,
+                        state,
+                        host[0],
+                        title.render,
+                        host[2],
+                        mv_render,
+                    );
+                    if let Some(ref clean) = clean_color {
+                        d.resources[0] = ffx::resource(clean, ffx::STATE_COMPUTE_READ);
+                    }
+                    if let Some(ref clean) = clean_vectors {
+                        d.resources[2] = ffx::resource(clean, ffx::STATE_COMPUTE_READ);
                     }
                     let output = d.resources[OUTPUT].resource;
                     let hdr = ctx_flags & HIGH_DYNAMIC_RANGE != 0;
