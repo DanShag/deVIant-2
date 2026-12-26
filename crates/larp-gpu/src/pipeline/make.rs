@@ -2254,7 +2254,7 @@ fn end_startup() {
 const DEFAULT_TIER3_IDLE_CAP: usize = 2048;
 
 fn parse_tier3_idle_enabled(raw: Option<&str>) -> bool {
-    !raw.is_some_and(|v| matches!(v.trim().to_ascii_lowercase().as_str(), "0" | "off" | "false" | "no"))
+    raw.is_some_and(|v| matches!(v.trim().to_ascii_lowercase().as_str(), "1" | "on" | "true" | "yes"))
 }
 
 fn parse_tier3_idle_cap(raw: Option<&str>) -> usize {
@@ -6490,9 +6490,11 @@ mod tests {
             preload_floor_for(PreloadNoDepthMode::Auto, TIER_IDLE_PREWARM),
             Some(PRELOAD_UNSEEN_FLOOR_BYTES)
         );
-        assert!(parse_tier3_idle_enabled(None));
+        assert!(!parse_tier3_idle_enabled(None));
         assert!(!parse_tier3_idle_enabled(Some("0")));
         assert!(!parse_tier3_idle_enabled(Some("off")));
+        assert!(parse_tier3_idle_enabled(Some("1")));
+        assert!(parse_tier3_idle_enabled(Some("true")));
         assert_eq!(parse_tier3_idle_cap(None), DEFAULT_TIER3_IDLE_CAP);
         assert_eq!(parse_tier3_idle_cap(Some("512")), 512);
     }

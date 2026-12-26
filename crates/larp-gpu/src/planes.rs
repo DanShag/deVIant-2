@@ -78,7 +78,7 @@ float4 correct_scene(Corner c) : SV_Target {
         if (changed)
             col.rgb = hdr ? nits_to_pq(rgb) : linear_to_srgb(rgb);
     }
-    return col;
+    return float4(col.rgb, 1.0);
 }
 float4 texel(Corner c) : SV_Target {
     float4 col = plane.Sample(stretch, c.uv);

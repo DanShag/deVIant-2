@@ -469,15 +469,30 @@ impl Drop for Back {
     }
 }
 
-/// A standing slab piece owned by a `Shadow` copy.
+/// A standing slab piece owned by a `Shadow` copy. Returns its piece to the
+/// slab pool automatically on drop so early-return error paths can never leak
+/// a piece or pin its standing 4 MiB heap.
 pub(crate) struct Slab {
     piece: Option<Piece>,
     class: usize,
 }
 
+impl Drop for Slab {
+    fn drop(&mut self) {
+        let Some(piece) = self.piece.take() else { return };
+        let Some(s) = SLABS.get().and_then(Option::as_ref) else { return };
+        s.classes[self.class]
+            .lock()
+            .unwrap_or_else(|e| e.into_inner())
+            .parked
+            .push(piece);
+        nudge(s);
+    }
+}
+
 impl Slab {
     pub(crate) fn resource(&self) -> &ID3D12Resource {
-        &self.piece.as_ref().expect("slab holds piece until give_back").resource
+        &self.piece.as_ref().expect("slab holds piece until drop").resource
     }
 
     pub(crate) fn data(&self) -> *mut u8 {
@@ -521,15 +536,8 @@ pub(crate) fn take(size: u64) -> Option<Slab> {
     })
 }
 
-pub(crate) fn give_back(mut slab: Slab) {
-    let Some(piece) = slab.piece.take() else { return };
-    let Some(s) = slabs() else { return };
-    s.classes[slab.class]
-        .lock()
-        .unwrap_or_else(|e| e.into_inner())
-        .parked
-        .push(piece);
-    nudge(s);
+pub(crate) fn give_back(slab: Slab) {
+    drop(slab);
 }
 
 type MakeKey = (u64, u64, usize, bool);
@@ -665,5 +673,12 @@ mod tests {
         recv.recv_timeout(Duration::from_secs(5)).unwrap();
         drop(guard);
         assert!(handle.join().unwrap(), "second thread should observe Turn::Waited");
+    }
+
+    #[test]
+    fn empty_slab_drops_cleanly_without_initializing_worker() {
+        let slab = Slab { piece: None, class: 0 };
+        assert!(slab.data().is_null());
+        give_back(slab);
     }
 }

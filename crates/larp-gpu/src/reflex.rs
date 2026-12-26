@@ -1236,7 +1236,12 @@ fn give_lift() {
         return;
     }
     let mode = GIVEN.load(Relaxed);
-    let boost = lift || mode == Mode::Boost as u8;
+    if mode == Mode::Boost as u8 {
+        // Effective boost is already true under `LARP_REFLEX=boost`; skip a
+        // redundant `NvAPI_D3D_SetSleepMode` call on menu/world transitions.
+        return;
+    }
+    let boost = lift;
     let limit = GIVEN_LIMIT.load(Relaxed);
     let streamline = crate::streamline::active();
     let given = if streamline && mode != Mode::Off as u8 {

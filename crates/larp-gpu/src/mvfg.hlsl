@@ -565,7 +565,7 @@ bool near_edge_rz(bool inA_, int2 q, float rz_cut)
         if (du < 0.25 * dw && du < 24.0 && dw > 48.0)
             o = a0 * (1.0 - t) + b0 * t;
     }
-    outImg[p] = out_of(o.rgb, b0.a);
+    outImg[p] = float4(out_of(o.rgb, 255.0).rgb, 1.0);
 }
 #elif PASS == 7 // ---------------- interface: the title's interface over a generated frame ----------------
 // (crate::mvfg::interface) frameA the title's picture, frameB the same without its interface (crate::hudless): the
@@ -584,6 +584,6 @@ bool near_edge_rz(bool inA_, int2 q, float rz_cut)
         w /= max(1.0, max(max(shown.r, max(shown.g, shown.b)), max(bare.r, max(bare.g, bare.b))));
     w = saturate(w * 64.0);
     if (w > 0.0)
-        outImg[p] = lerp(outImg[p], shown, w);
+        outImg[p] = float4(lerp(outImg[p].rgb, shown.rgb, w), 1.0);
 }
 #endif

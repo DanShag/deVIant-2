@@ -504,6 +504,35 @@ const RUNTIME_ONLY: &[&str] = &[
     "LARP_RESERVE_F7",
     "LARP_RESERVE_F8",
     "LARP_RESERVE_F9",
+    // Gameplay / HLE density & camera overrides (never affect pipeline descriptions).
+    "LARP_TRAFFIC_DENSITY",
+    "LARP_CROWD_DENSITY",
+    "LARP_FIRST_PERSON",
+    // Phase 2 & 3C runtime stability, memory, upload, pacing & queue switches
+    // (read at runtime only; never change translated shaders or PSO descriptions).
+    "LARP_POOLHEAP_SYNC_DRAIN",
+    "LARP_CHILD_GUARD",
+    "LARP_FSR_SANITIZE",
+    "LARP_FSR_SANITIZE_FILL",
+    "LARP_DLSS_SANITIZE",
+    "LARP_DLSS_SANITIZE_FILL",
+    "LARP_COMMIT_GIVE_BACK",
+    "LARP_VRAM_TRIM",
+    "LARP_MIPS_FRAME_BUDGET_MB",
+    "LARP_MIPS_FAST_EMPTY_DRAIN",
+    "LARP_COPY_SLABS",
+    "LARP_COPY_SLABS_MB",
+    "LARP_ONE_MAKER",
+    "LARP_CARD_AWAKE",
+    "LARP_DEPTH_MEMORY_AHEAD",
+    "LARP_BUDGET_ZERO_AT_CLOSE",
+    "LARP_TICK_HOLD",
+    "LARP_TICK_HOLD_USEFUL",
+    "LARP_PRESENT_QUEUE",
+    "LARP_BUFFER_AHEAD",
+    "LARP_CARD_POOL",
+    "LARP_HEAPFEED_COALESCE",
+    "LARP_HEAPFEED_SMALL_MAX",
 ];
 /// Nor do those with these prefixes.
 const RUNTIME_ONLY_PREFIXES: [&str; 3] = ["LARP_PRELOAD_", "LARP_LOG_", "LARP_FRAME_WARP"];
