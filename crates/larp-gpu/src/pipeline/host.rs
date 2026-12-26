@@ -1084,6 +1084,10 @@ pub(crate) struct BuiltPipeline {
     pub(crate) compute: bool,
     /// A mesh pipeline (graphics without vertex input).
     pub(crate) mesh: bool,
+    /// When `LARP_NATIVE_CORNER_VS` lowered the mesh stage directly into a `vs_6_6`
+    /// Corner VS and built a plain native `VS + PS` Graphics PSO (bypassing `meshemu`),
+    /// the vertex count per meshlet group (`max_primitives * 3`), else `0`.
+    pub(crate) native_corner_vertices: u32,
     pub(crate) pso: ID3D12PipelineState,
     pub(crate) root: ID3D12RootSignature,
     /// Pre-cast `IUnknown` handles so `State::bind` skips COM `QueryInterface` per switch (`larpcity/larp#4234`).
@@ -1673,7 +1677,7 @@ impl HostPipeline {
             _ => None,
         };
         // Each stage, and whether it runs its program's quad mask variant.
-        let stages = if let Some(cs) = compute {
+        let mut stages = if let Some(cs) = compute {
             vec![(cs, D3D12_SHADER_VISIBILITY_ALL, false)]
         } else {
             let first = match (mesh, find("vertex")) {
@@ -1704,6 +1708,17 @@ impl HostPipeline {
                 s.translated()
             }
         }
+        // When `LARP_NATIVE_CORNER_VS` lowered a non-replaced mesh stage directly into a
+        // `vs_6_6` Corner VS, bind stage 0 with VERTEX visibility and build a native
+        // Graphics `VS + PS` PSO (full 64-DW root budget, bypassing `meshemu` proxy).
+        let native_corner_vertices = mesh
+            .and_then(|ms| translation(ms, false, fallback, lean.of(0)))
+            .filter(|t| !t.replaced)
+            .map_or(0, |t| t.host.corner_vertices);
+        if native_corner_vertices != 0 {
+            stages[0].1 = D3D12_SHADER_VISIBILITY_VERTEX;
+        }
+        let hw_mesh = mesh.is_some() && native_corner_vertices == 0;
         let mut can_fallback = false;
         for (i, &(s, _, masked)) in stages.iter().enumerate() {
             let selected = translation(s, masked, fallback, lean.of(i))?;
@@ -2229,9 +2244,9 @@ impl HostPipeline {
             });
         let has_inputs =
             compute.is_none() && mesh.is_none() && !zero_gs_rect && g.is_some_and(|g| !g.inputs.is_empty());
-        let flags = root_flags(compute.is_some(), mesh.is_some(), has_pixel, has_inputs, host.mesh_shaders());
+        let flags = root_flags(compute.is_some(), hw_mesh, has_pixel, has_inputs, host.mesh_shaders());
         let root_dwords = root_param_dwords(&params);
-        let root_cap = if mesh.is_some() && crate::meshemu::patch() {
+        let root_cap = if hw_mesh && crate::meshemu::patch() {
             larp_shader::emit::MESHEMU_ROOT_DWORDS
         } else {
             larp_shader::emit::ROOT_SIGNATURE_DWORDS
@@ -2370,6 +2385,7 @@ impl HostPipeline {
                 bind_trace: BindTrace::new(name),
                 compute: true,
                 mesh: false,
+                native_corner_vertices: 0,
                 pso,
                 root,
                 pso_unk,
@@ -2414,7 +2430,7 @@ impl HostPipeline {
         } else {
             Cow::Borrowed(g.describe())
         };
-        if mesh.is_some() {
+        if hw_mesh {
             // "triangles": the stream names its topology (`mesh_pipeline`).
             let name = super::blobs::name(
                 "mesh triangles",
@@ -2437,6 +2453,7 @@ impl HostPipeline {
                 bind_trace: BindTrace::new(name),
                 compute: false,
                 mesh: true,
+                native_corner_vertices: 0,
                 pso,
                 root,
                 pso_unk,
@@ -2462,7 +2479,7 @@ impl HostPipeline {
         // expands each rectangle directly into two CCW triangles (`3 -> 6`
         // vertices), eliminating NVIDIA Ampere's GS VPC/serializer overhead.
         let mut rect_gs = None;
-        if g.topology.0 == RECTANGLES && !zero_gs_rect {
+        if g.topology.0 == RECTANGLES && !zero_gs_rect && native_corner_vertices == 0 {
             let vs = dxils[0].as_deref()?;
             match larp_shader::emit::rect_list_gs(vs, dxils.get(1).and_then(|o| o.as_deref())) {
                 Ok(gs) => rect_gs = Some(gs),
@@ -2486,7 +2503,7 @@ impl HostPipeline {
             SampleMask: sample_mask,
             RasterizerState: g.rasterizer,
             DepthStencilState: g.depth,
-            InputLayout: if zero_gs_rect {
+            InputLayout: if zero_gs_rect || native_corner_vertices != 0 {
                 D3D12_INPUT_LAYOUT_DESC::default()
             } else {
                 D3D12_INPUT_LAYOUT_DESC {
@@ -2497,9 +2514,13 @@ impl HostPipeline {
             IBStripCutValue: g.strip_cut,
             // The console's rectangle and quad types draw as triangles on
             // the host (see `draw`).
-            PrimitiveTopologyType: match g.topology.0 {
-                RECTANGLES | QUADS => D3D12_PRIMITIVE_TOPOLOGY_TYPE_TRIANGLE,
-                _ => g.topology,
+            PrimitiveTopologyType: if native_corner_vertices != 0 {
+                D3D12_PRIMITIVE_TOPOLOGY_TYPE_TRIANGLE
+            } else {
+                match g.topology.0 {
+                    RECTANGLES | QUADS => D3D12_PRIMITIVE_TOPOLOGY_TYPE_TRIANGLE,
+                    _ => g.topology,
+                }
             },
             NumRenderTargets: g.targets.NumRenderTargets,
             RTVFormats: g.targets.RTFormats,
@@ -2507,13 +2528,19 @@ impl HostPipeline {
             SampleDesc: g.samples,
             ..Default::default()
         };
-        // A pipeline with the geometry stage or zero-GS rectangle expansion
-        // has a name of its own on disk; the others keep theirs.
+        // A pipeline with the geometry stage, zero-GS rectangle expansion, or
+        // native corner VS has a name of its own on disk; the others keep theirs.
         let name = |gs: Option<&Vec<u8>>| match gs {
             Some(gs) => super::blobs::name(
                 "graphics rectangles",
                 &root_blob,
                 &[code_bytes(&code(0)), code_bytes(&code(1)), &gs[..]],
+                &state,
+            ),
+            None if native_corner_vertices != 0 => super::blobs::name(
+                "graphics native-corner",
+                &root_blob,
+                &[code_bytes(&code(0)), code_bytes(&code(1))],
                 &state,
             ),
             None if zero_gs_rect => super::blobs::name(
@@ -2578,23 +2605,43 @@ impl HostPipeline {
             cull = g.rasterizer.CullMode.0,
             "host pipeline: graphics state"
         );
-        let (inputs, input_ranges) = input_layout(if zero_gs_rect { Vec::new() } else { g.elements() });
+        let (inputs, input_ranges) = input_layout(if zero_gs_rect || native_corner_vertices != 0 {
+            Vec::new()
+        } else {
+            g.elements()
+        });
         let pso_unk = pso.cast::<windows::core::IUnknown>().ok();
         let root_unk = root.cast::<windows::core::IUnknown>().ok();
+        if native_corner_vertices != 0 {
+            static COUNT: std::sync::atomic::AtomicU64 = std::sync::atomic::AtomicU64::new(0);
+            let n = COUNT.fetch_add(1, std::sync::atomic::Ordering::Relaxed) + 1;
+            if n <= 8 || n.is_power_of_two() {
+                tracing::info!(
+                    built = n,
+                    vertices = native_corner_vertices,
+                    root_dwords,
+                    ?shaders,
+                    "native corner VS pipeline built (bypassing meshemu proxy)"
+                );
+            }
+        }
         Some(HostPipeline {
             bind_trace: BindTrace::new(blob),
             compute: false,
-            mesh: false,
+            mesh: mesh.is_some(),
+            native_corner_vertices,
             pso,
             root,
             pso_unk,
             root_unk,
             stages: bound,
             name: format!("{shaders:?}").into(),
-            slots: if zero_gs_rect { 0 } else { g.slots() },
+            slots: if zero_gs_rect || native_corner_vertices != 0 { 0 } else { g.slots() },
             inputs,
             input_ranges,
-            rects: if zero_gs_rect {
+            rects: if native_corner_vertices != 0 {
+                RectMode::None
+            } else if zero_gs_rect {
                 RectMode::ExpandTriangles
             } else if rect_gs.is_some() {
                 RectMode::GeometryShader
@@ -3121,6 +3168,7 @@ pub(super) mod tests {
                 promoted_table_uavs: vec![],
                 raw_uav_shift_base: 0,
                 packed_shifts: false,
+                corner_vertices: 0,
             },
             used: vec![],
             stores,

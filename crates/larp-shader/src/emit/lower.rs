@@ -531,6 +531,9 @@ pub(crate) struct Lowered {
     pub raw_uav_shift_base: u8,
     /// See [`super::HostShader::packed_shifts`].
     pub packed_shifts: bool,
+    /// When `LARP_NATIVE_CORNER_VS` lowered a mesh shader directly into a `vs_6_6`
+    /// Corner VS, the vertices per meshlet group (`max_primitives * 3`), else `0`.
+    pub corner_vertices: u32,
     /// See [`super::HostShader::lds_meetings`].
     pub lds_meetings: [u32; 2],
     pub user_data: Vec<UserData>,
@@ -5272,8 +5275,10 @@ impl<'a> Lower<'a> {
                 }
                 self.s.outputs.retain(|e| e.cols != 0);
             }
-            self.s.finish()
+            let (dxil, corner_vertices) = self.s.finish_with_corner();
+            (dxil, corner_vertices)
         };
+        let (dxil, corner_vertices) = dxil;
         Ok(Lowered {
             loop_barriers,
             split_lds_atomics,
@@ -5295,6 +5300,7 @@ impl<'a> Lower<'a> {
             promoted_table_uavs,
             raw_uav_shift_base: self.raw_uav_shift_base,
             packed_shifts,
+            corner_vertices,
             dxil,
             user_data,
             samplers: self.samplers,

@@ -1134,6 +1134,13 @@ fn blob_env(vars: impl Iterator<Item = (OsString, OsString)>) -> Vec<(Vec<u8>, V
                 .iter().any(|name| key.eq_ignore_ascii_case(OsStr::new(name)))
             {
                 value == "1"
+            } else if key.eq_ignore_ascii_case(OsStr::new("LARP_NATIVE_CORNER_VS")) {
+                let v = value.to_string_lossy();
+                let s = v.trim();
+                !(s.is_empty()
+                    || s == "0"
+                    || s.eq_ignore_ascii_case("off")
+                    || s.eq_ignore_ascii_case("false"))
             } else {
                 affects_blobs(key)
             }
@@ -1824,6 +1831,11 @@ mod tests {
             assert!(env("0").is_empty() && env("off").is_empty());
             assert_eq!(env("1").len(), 1);
         }
+        let native_env = |v: &str| blob_env([(OsString::from("LARP_NATIVE_CORNER_VS"), OsString::from(v))].into_iter());
+        assert!(native_env("").is_empty() && native_env("0").is_empty() && native_env("off").is_empty() && native_env("false").is_empty());
+        assert_eq!(native_env("1").len(), 1);
+        assert_eq!(native_env("fd08d25a8c755b78").len(), 1);
+        assert!(!RUNTIME_ONLY.contains(&"LARP_NATIVE_CORNER_VS"));
         let env = |v: &str| blob_env([(OsString::from("LARP_INLINE_COMPUTE_BIND"), OsString::from(v))].into_iter());
         assert!(env("0").is_empty());
         assert!(env("off").is_empty());

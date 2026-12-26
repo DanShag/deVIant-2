@@ -7757,6 +7757,9 @@ impl State {
             why("prepare failed");
             return Some(false);
         }
+        if p.native_corner_vertices != 0 {
+            self.ensure_triangle_list(list);
+        }
         list.note_gpu_work();
         #[cfg(not(feature = "diagnostics"))]
         list.note_program(|| self.program_text("indirect corner"));
@@ -7887,6 +7890,18 @@ impl State {
             list.list
                 .IASetPrimitiveTopology(D3D_PRIMITIVE_TOPOLOGY(host as i32))
         };
+    }
+
+    /// Ensures `D3D_PRIMITIVE_TOPOLOGY_TRIANGLELIST` (4) is bound on `list` for
+    /// native Corner VS draws (`LARP_NATIVE_CORNER_VS`), updating `host_topology`
+    /// so subsequent non-triangle draws restore their own topology cleanly.
+    fn ensure_triangle_list(&mut self, list: &HostList) {
+        if self.host_topology == Some(4) {
+            return;
+        }
+        self.host_topology = Some(4);
+        // SAFETY: an open list.
+        unsafe { list.list.IASetPrimitiveTopology(D3D_PRIMITIVE_TOPOLOGY(4)) };
     }
 
     pub(crate) fn set_pipeline(&mut self, pipeline: This) {
@@ -12007,8 +12022,16 @@ impl State {
             #[cfg(feature = "diagnostics")]
             let recorded = self.record_before(list, false, || format!("mesh {x}"));
             list.note_gpu_work();
-            // SAFETY: an open list with everything set. List7 inherits DispatchMesh.
-            unsafe { list.list7.DispatchMesh(x, 1, 1) };
+            let native_verts = crate::pipeline::peek_host_pipeline(self.pipeline as This)
+                .map_or(0, |p| p.native_corner_vertices);
+            if native_verts != 0 {
+                self.ensure_triangle_list(list);
+                // SAFETY: an open list with native corner VS+PS PSO and triangle-list topology set.
+                unsafe { list.list.DrawInstanced(native_verts, x, 0, 0) };
+            } else {
+                // SAFETY: an open list with everything set. List7 inherits DispatchMesh.
+                unsafe { list.list7.DispatchMesh(x, 1, 1) };
+            }
             #[cfg(feature = "diagnostics")]
             crate::passrec::after(list, recorded);
             #[cfg(feature = "diagnostics")]
@@ -16662,7 +16685,11 @@ impl State {
         // the mesh pipeline is bound, where the patch puts its corner
         // pipeline: one step on the card, not three (ported from AMRIATO).
         if kind == MESH && max == 1 && count.is_none() {
-            let vertices = crate::meshemu::corner(&p.pso);
+            let vertices = if p.native_corner_vertices != 0 {
+                p.native_corner_vertices
+            } else {
+                crate::meshemu::corner(&p.pso)
+            };
             if vertices != 0
                 && let Some(ran) = self.corner_execute(
                     list,
@@ -16678,6 +16705,16 @@ impl State {
             {
                 return ran;
             }
+        }
+        if kind == MESH && p.native_corner_vertices != 0 {
+            once!(
+                pipeline = %p.name,
+                max,
+                has_count = count.is_some(),
+                "native corner VS: indirect mesh call could not use corner_execute, dropped"
+            );
+            setup_failed("native corner VS unsupported indirect mesh shape");
+            return false;
         }
         // A dispatch by a program that takes the number of its first group,
         // which may have more groups than the host runs in one dimension:

@@ -1025,7 +1025,15 @@ impl Shader {
     }
 
     /// The finished container.
-    pub fn finish(mut self) -> Vec<u8> {
+    pub fn finish(self) -> Vec<u8> {
+        self.finish_with_corner().0
+    }
+
+    /// The finished container and, when lowered from a mesh shader directly into a
+    /// 1-step Corner Vertex Shader (`LARP_NATIVE_CORNER_VS`), the vertices per
+    /// meshlet group (`max_primitives * 3`, else `0`).
+    pub fn finish_with_corner(mut self) -> (Vec<u8>, u32) {
+        let mut corner_vertices = 0u32;
         let ud_size = (self.user_data * 4).next_multiple_of(16);
         self.fix_user_data_size(ud_size);
         // The clean-up, before anything is declared about the code: a
@@ -1063,6 +1071,33 @@ impl Shader {
         if passes != 0 {
             self.m.place_shared = self.should_place_shared();
             self.m.optimise(passes);
+            if let Some(mesh) = self.mesh
+                && super::bitcode::corner_vs::requested_for(super::by_hash::current_hash())
+            {
+                let threads = self.threads.unwrap_or([128, 1, 1]);
+                if self
+                    .m
+                    .try_lower_mesh_to_corner_vs(
+                        threads,
+                        mesh.topology,
+                        mesh.max_primitives,
+                        &mut self.inputs,
+                        &self.outputs,
+                        &self.prims,
+                    )
+                    .is_ok()
+                {
+                    self.mesh = None;
+                    self.threads = None;
+                    self.wave_size = None;
+                    self.prims.clear();
+                    self.lds_dwords = 0;
+                    self.m.place_shared = false;
+                    self.m.optimise(passes);
+                    self.m.prune_unused_funcs();
+                    corner_vertices = mesh.max_primitives * 3;
+                }
+            }
             if (self.threads.is_some() || self.pixel)
                 && self.mesh.is_none()
                 && self.geometry.is_none()
@@ -1624,7 +1659,7 @@ impl Shader {
             parts.push((b"PSG1", &psg1));
         }
         parts.extend([(b"PSV0", &psv0[..]), (b"HASH", &hash), (b"DXIL", &dxil)]);
-        container::build(&parts)
+        (container::build(&parts), corner_vertices)
     }
 
     /// The user-data buffer's annotation carries its size, known only now.

@@ -519,6 +519,10 @@ pub struct HostShader {
     /// True when non-heap [`SLOT_TABLES`] words pack `(shift >> 2)` in bits
     /// `28..29` (`SHIFT_PACK_SHIFT`).
     pub packed_shifts: bool,
+    /// When `LARP_NATIVE_CORNER_VS` lowered a console mesh shader directly into
+    /// a `vs_6_6` Corner VS, the vertices per meshlet group (`max_primitives * 3`),
+    /// else `0`.
+    pub corner_vertices: u32,
 }
 
 /// The entry of [`HostShader::slot_views`] that stands for every entry of
@@ -798,6 +802,7 @@ pub fn quad_mask_ps(first: &[u8]) -> Result<HostShader, ShaderError> {
         promoted_table_uavs: Vec::new(),
         raw_uav_shift_base: 0,
         packed_shifts: false,
+        corner_vertices: 0,
         lds_meetings: [0; 2],
     })
 }
@@ -2080,6 +2085,7 @@ fn emit_program(
         promoted_table_uavs: l.promoted_table_uavs,
         raw_uav_shift_base: l.raw_uav_shift_base,
         packed_shifts: l.packed_shifts,
+        corner_vertices: l.corner_vertices,
     };
     Ok((
         Form {
@@ -2465,6 +2471,7 @@ mod paired_retry_tests {
             promoted_table_uavs: Vec::new(),
             raw_uav_shift_base: 0,
             packed_shifts: false,
+            corner_vertices: 0,
         }
     }
 

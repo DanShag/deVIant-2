@@ -2221,6 +2221,7 @@ pub fn without_translation(hash: &str, stage: &str, native: &NativeProgram) -> O
         promoted_table_uavs: Vec::new(),
         raw_uav_shift_base: 0,
         packed_shifts: false,
+        corner_vertices: 0,
     };
     for p in &native.layout {
         match p.root {
@@ -2912,6 +2913,7 @@ mod tests {
             promoted_table_uavs: vec![(0, 1, 16, 2), (2, 1, 18, 2)],
             raw_uav_shift_base: 0,
             packed_shifts: false,
+            corner_vertices: 0,
         };
         let binding = |kind, space| super::Binding { kind, space, lower: 0, upper: 0, resource_kind: Some(2) };
         let typed_uav = binding(6, PROMOTED_TABLE_SRV_SPACE);

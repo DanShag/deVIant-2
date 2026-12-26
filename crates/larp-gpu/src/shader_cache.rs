@@ -1231,6 +1231,9 @@ fn encode_body(s: &HostShader) -> Vec<u8> {
     }
     word(&mut out, u32::from(s.packed_shifts));
     word(&mut out, u32::from(s.raw_uav_shift_base));
+    if s.corner_vertices != 0 {
+        word(&mut out, s.corner_vertices);
+    }
     out
 }
 
@@ -1381,6 +1384,7 @@ fn decode(key: &CacheKey, bytes: &[u8]) -> Option<HostShader> {
     }
     let packed_shifts = r.word()? != 0;
     let raw_uav_shift_base = u8::try_from(r.word()?).ok()?;
+    let corner_vertices = if r.0.len() == 4 { r.word()? } else { 0 };
     r.0.is_empty().then_some(HostShader {
         stage,
         dxil,
@@ -1404,6 +1408,7 @@ fn decode(key: &CacheKey, bytes: &[u8]) -> Option<HostShader> {
         promoted_table_uavs,
         raw_uav_shift_base,
         packed_shifts,
+        corner_vertices,
     })
 }
 
@@ -1524,7 +1529,21 @@ mod tests {
             promoted_table_uavs: Vec::new(),
             raw_uav_shift_base: 0,
             packed_shifts: false,
+            corner_vertices: 0,
         }
+    }
+
+    #[test]
+    fn corner_vertices_round_trips_and_changes_abi_digest() {
+        let key = Fixture::key();
+        let base = shader();
+        let mut corner = shader();
+        corner.corner_vertices = 384;
+        let enc_base = encode(&key, &base);
+        let enc_corner = encode(&key, &corner);
+        assert_eq!(decode(&key, &enc_base).as_ref(), Some(&base));
+        assert_eq!(decode(&key, &enc_corner).as_ref(), Some(&corner));
+        assert_ne!(abi_digest(&base), abi_digest(&corner));
     }
 
     #[test]

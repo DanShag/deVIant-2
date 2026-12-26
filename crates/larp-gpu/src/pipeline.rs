@@ -3242,6 +3242,7 @@ mod shed_tests {
             promoted_table_uavs: Vec::new(),
             raw_uav_shift_base: 0,
             packed_shifts: false,
+            corner_vertices: 0,
         }
     }
     fn translated(dxil: Vec<u8>, replaced: bool) -> Translated {
