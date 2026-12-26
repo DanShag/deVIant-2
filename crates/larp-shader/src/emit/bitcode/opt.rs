@@ -1874,6 +1874,14 @@ impl Module {
         }
     }
 
+    fn has_loops(&self) -> bool {
+        if self.blocks.is_empty() {
+            return false;
+        }
+        let tree = self.dominator_tree();
+        self.loop_depths(&tree).iter().any(|&d| d > 0)
+    }
+
     fn opt_config_for(&self, passes: u32, profile: crate::emit::by_hash::OptProfile) -> OptConfig {
         use crate::emit::by_hash::OptProfile;
         let resolved = match profile {
@@ -1888,7 +1896,21 @@ impl Module {
                     if peak >= VERY_HIGH_PRESSURE_LIVE
                         || (peak >= HIGH_PRESSURE_LIVE && inv >= HIGH_PRESSURE_INV_HANDLES)
                     {
-                        OptProfile::Balanced
+                        if self.gfx_reg() {
+                            if !self.has_loops() {
+                                // Loop-free high-pressure pixel shaders: maximize register-pressure
+                                // reduction and widen shifted loads with no in-loop handle risk.
+                                OptProfile::AggressiveSinkRematWide
+                            } else {
+                                // Loop-bearing high-pressure pixel shaders: keep CappedLoop4_2 +
+                                // CappedHeader12 so heap handles stay hoisted out of loops.
+                                OptProfile::BalancedRematWide
+                            }
+                        } else {
+                            // Keep mesh DXIL byte-stable (meshemu-cache .cv11) and keep compute on
+                            // Balanced (Pascal GP104 regressed +0.14 ms on compute under RematWide).
+                            OptProfile::Balanced
+                        }
                     } else if peak < LOW_PRESSURE_WIDE_MAX {
                         OptProfile::WideLoads
                     } else {
@@ -19597,6 +19619,63 @@ mod pr3145_tests {
             .collect();
         assert_eq!(rlfs.len(), 1, "uniform waveReadLaneFirst should fold, divergent must stay");
         assert_eq!(rlfs[0], rlf_div);
+    }
+
+    #[test]
+    fn auto_high_pressure_selects_loop_aware_pixel_profile() {
+        use crate::emit::by_hash::OptProfile;
+        // Build a synthetic high-pressure module (>= 84 live scalars) with or without a loop.
+        let make = |pixel: bool, looped: bool| {
+            let mut s = crate::emit::shader::Shader::new(pixel);
+            s.m.set_gfx_reg(pixel);
+            let b0 = s.entry;
+            let k0 = s.m.i32(0);
+            let mut vals = Vec::new();
+            for i in 0..90 {
+                let k = s.m.i32(i);
+                let v = s.op(b0, "threadIdInGroup.i32", Attr::ReadNone, s.t.i32, 95, &[k]);
+                vals.push(v);
+            }
+            let target = if looped {
+                let hdr = s.m.new_block();
+                let exit = s.m.new_block();
+                s.m.terminate(b0, Term::Br(hdr));
+                let cond = s.m.cmp(hdr, pred::NE, vals[0], k0);
+                s.m.terminate(hdr, Term::CondBr(cond, hdr, exit));
+                exit
+            } else {
+                b0
+            };
+            let mut acc = vals[0];
+            for &v in &vals[1..] {
+                acc = s.m.bin(target, Bin::Add, acc, v);
+            }
+            let ptr = s.m.global("out", s.t.i32, 3);
+            s.m.store(target, ptr, acc);
+            s.m.terminate(target, Term::Ret);
+            s.m
+        };
+
+        let ps_flat = make(true, false);
+        assert_eq!(
+            ps_flat.opt_config_for(DEAD, OptProfile::Auto),
+            ps_flat.opt_config_of(OptProfile::AggressiveSinkRematWide),
+            "loop-free high-pressure pixel shader should pick AggressiveSinkRematWide"
+        );
+
+        let ps_loop = make(true, true);
+        assert_eq!(
+            ps_loop.opt_config_for(DEAD, OptProfile::Auto),
+            ps_loop.opt_config_of(OptProfile::BalancedRematWide),
+            "loop-bearing high-pressure pixel shader should pick BalancedRematWide"
+        );
+
+        let cs_flat = make(false, false);
+        assert_eq!(
+            cs_flat.opt_config_for(DEAD, OptProfile::Auto),
+            cs_flat.opt_config_of(OptProfile::Balanced),
+            "non-pixel high-pressure shader (compute/mesh) should stay on Balanced"
+        );
     }
 
     #[test]
