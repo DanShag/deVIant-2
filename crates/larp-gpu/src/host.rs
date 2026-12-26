@@ -22042,7 +22042,43 @@ pub(crate) fn swap_format(format: DXGI_FORMAT) -> Option<DXGI_FORMAT> {
 const ASKED_BY_DEFAULT: u32 = 3;
 
 fn parse_swapchain_buffers(raw: Option<&str>) -> u32 {
-    raw.and_then(|v| v.trim().parse::<u32>().ok()).map_or(ASKED_BY_DEFAULT, |n| n.clamp(2, 4))
+    raw.and_then(|v| v.trim().parse::<u32>().ok()).map_or(ASKED_BY_DEFAULT, |n| n.clamp(2, 6))
+}
+
+/// Optional DXGI waitable-object max frame latency (`LARP_SWAPCHAIN_MAX_LATENCY`).
+/// `0`/`off` disables the waitable object; `1..=6` clamps to `buffers`. When unset
+/// on plain MVFG swap chains with `buffers >= 4`, defaults to `buffers.min(5)` so
+/// 2x MVFG's `Present(Kept)` does not stall against DXGI's hardcoded 3-present cap.
+fn parse_swapchain_max_latency(raw: Option<&str>, buffers: u32, mvfg_plain: bool) -> Option<u32> {
+    if let Some(val) = raw {
+        let s = val.trim().to_ascii_lowercase();
+        if matches!(s.as_str(), "0" | "off" | "false" | "no") {
+            return None;
+        }
+        if let Ok(n) = s.parse::<u32>() {
+            return (n > 0).then(|| n.clamp(1, buffers.max(1)));
+        }
+    }
+    if mvfg_plain && buffers >= 4 {
+        Some(buffers.min(5))
+    } else {
+        None
+    }
+}
+
+fn waitable_max_latency() -> Option<u32> {
+    static LATENCY: OnceLock<Option<u32>> = OnceLock::new();
+    if crate::xefg::on() || crate::streamline::active() {
+        return None;
+    }
+    *LATENCY.get_or_init(|| {
+        let mvfg_plain = crate::dlssfg::mvfg_selected_at_start();
+        parse_swapchain_max_latency(
+            std::env::var("LARP_SWAPCHAIN_MAX_LATENCY").ok().as_deref(),
+            buffers(),
+            mvfg_plain,
+        )
+    })
 }
 
 fn buffers() -> u32 {
@@ -22080,7 +22116,15 @@ static TEARING: std::sync::atomic::AtomicBool = std::sync::atomic::AtomicBool::n
 /// The swap chain's flags, at its making and at every resize (which must
 /// name them again).
 fn swap_chain_flags() -> DXGI_SWAP_CHAIN_FLAG {
-    if TEARING.load(Ordering::Relaxed) { DXGI_SWAP_CHAIN_FLAG_ALLOW_TEARING } else { DXGI_SWAP_CHAIN_FLAG(0) }
+    let mut flags = if TEARING.load(Ordering::Relaxed) {
+        DXGI_SWAP_CHAIN_FLAG_ALLOW_TEARING
+    } else {
+        DXGI_SWAP_CHAIN_FLAG(0)
+    };
+    if waitable_max_latency().is_some() {
+        flags |= DXGI_SWAP_CHAIN_FLAG_FRAME_LATENCY_WAITABLE_OBJECT;
+    }
+    flags
 }
 
 /// The flags of a present at interval 0 ([`TEARING`]).
@@ -22198,7 +22242,21 @@ fn present_native_buffer_count_defaults_to_three_and_clamps() {
     assert_eq!(parse_swapchain_buffers(Some("invalid")), 3);
     assert_eq!(parse_swapchain_buffers(Some("1")), 2);
     assert_eq!(parse_swapchain_buffers(Some(" 3 ")), 3);
-    assert_eq!(parse_swapchain_buffers(Some("8")), 4);
+    assert_eq!(parse_swapchain_buffers(Some("6")), 6);
+    assert_eq!(parse_swapchain_buffers(Some("8")), 6);
+}
+
+#[test]
+fn waitable_swapchain_latency_defaults_for_mvfg_and_respects_overrides() {
+    assert_eq!(parse_swapchain_max_latency(None, 3, false), None);
+    assert_eq!(parse_swapchain_max_latency(None, 4, false), None);
+    assert_eq!(parse_swapchain_max_latency(None, 3, true), None);
+    assert_eq!(parse_swapchain_max_latency(None, 4, true), Some(4));
+    assert_eq!(parse_swapchain_max_latency(None, 6, true), Some(5));
+    assert_eq!(parse_swapchain_max_latency(Some("0"), 6, true), None);
+    assert_eq!(parse_swapchain_max_latency(Some("off"), 6, true), None);
+    assert_eq!(parse_swapchain_max_latency(Some("5"), 4, false), Some(4));
+    assert_eq!(parse_swapchain_max_latency(Some("4"), 6, true), Some(4));
 }
 
 #[test]
@@ -23491,9 +23549,25 @@ impl Host {
             {
                 intel
             } else {
-                factory
+                let sc = factory
                     .CreateSwapChainForHwnd(&self.queues[crate::queues::GRAPHICS], hwnd, &desc, None, None)?
-                    .cast::<IDXGISwapChain3>()?
+                    .cast::<IDXGISwapChain3>()?;
+                if let Some(max_latency) = waitable_max_latency() {
+                    match sc.SetMaximumFrameLatency(max_latency) {
+                        Ok(()) => tracing::info!(
+                            buffers = desc.BufferCount,
+                            max_frame_latency = max_latency,
+                            "swap chain: configured waitable frame latency"
+                        ),
+                        Err(error) => tracing::warn!(
+                            %error,
+                            buffers = desc.BufferCount,
+                            max_frame_latency = max_latency,
+                            "swap chain: SetMaximumFrameLatency failed"
+                        ),
+                    }
+                }
+                sc
             };
             crate::hdr::apply_swap_chain(&swap_chain, format);
             // DXGI's own Alt+Enter puts the swap chain into its full-screen

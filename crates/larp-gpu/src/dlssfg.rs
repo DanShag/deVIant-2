@@ -1577,8 +1577,9 @@ struct Made {
 }
 
 /// Maximum per-frame turn limit when rate-based (`LARP_FG_TURN_RESET_RATE`) is active,
-/// so instant cutscene camera cuts still reset MVFG history.
-const TURN_RESET_RATE_CAP_DEG: f32 = 25.0;
+/// so instant cutscene camera cuts still reset MVFG history while rapid mouse flicks
+/// at 14-20 FPS do not collapse MVFG cadence.
+const TURN_RESET_RATE_CAP_DEG: f32 = 45.0;
 
 fn turn_threshold_degrees(per_frame_deg: f32, deg_per_sec: f32, step: Duration) -> f32 {
     if deg_per_sec > 0.0 {
