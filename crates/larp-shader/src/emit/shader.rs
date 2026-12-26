@@ -1082,7 +1082,7 @@ impl Shader {
                         mesh.topology,
                         mesh.max_primitives,
                         &mut self.inputs,
-                        &self.outputs,
+                        &mut self.outputs,
                         &self.prims,
                     )
                     .is_ok()
@@ -1093,7 +1093,11 @@ impl Shader {
                     self.prims.clear();
                     self.lds_dwords = 0;
                     self.m.place_shared = false;
+                    self.m.corner_vs = true;
                     self.m.optimise(passes);
+                    if self.m.prune_dead_phi_arms() {
+                        self.m.optimise(passes);
+                    }
                     self.m.prune_unused_funcs();
                     corner_vertices = mesh.max_primitives * 3;
                 }

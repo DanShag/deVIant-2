@@ -1896,14 +1896,15 @@ impl Module {
                     if peak >= VERY_HIGH_PRESSURE_LIVE
                         || (peak >= HIGH_PRESSURE_LIVE && inv >= HIGH_PRESSURE_INV_HANDLES)
                     {
-                        if self.gfx_reg() {
+                        if self.gfx_reg() || self.corner_vs {
                             if !self.has_loops() {
-                                // Loop-free high-pressure pixel shaders: maximize register-pressure
-                                // reduction and widen shifted loads with no in-loop handle risk.
+                                // Loop-free high-pressure pixel / native corner VS shaders:
+                                // maximize register-pressure reduction and widen shifted loads
+                                // with no in-loop handle risk.
                                 OptProfile::AggressiveSinkRematWide
                             } else {
-                                // Loop-bearing high-pressure pixel shaders: keep CappedLoop4_2 +
-                                // CappedHeader12 so heap handles stay hoisted out of loops.
+                                // Loop-bearing high-pressure pixel / corner VS shaders: keep
+                                // CappedLoop4_2 + CappedHeader12 so heap handles stay hoisted.
                                 OptProfile::BalancedRematWide
                             }
                         } else {

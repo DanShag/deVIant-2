@@ -343,6 +343,10 @@ pub(crate) struct Module {
     /// A pixel program ([`Self::set_pixel_stage`]): what the passes of
     /// `LARP_GFX_REG_OPT` are for.
     pixel_stage: bool,
+    /// A mesh shader lowered directly to a 1-step Corner Vertex Shader
+    /// (`LARP_NATIVE_CORNER_VS`), eligible for loop-aware register-pressure
+    /// and wide-load optimization without disturbing meshemu `.cv11` or compute.
+    pub(crate) corner_vs: bool,
     /// A compute program for a Radeon card, whose repeated values are placed
     /// once (`opt::values`; `LARP_PLACE_VALUES`).
     pub(crate) place_shared: bool,
