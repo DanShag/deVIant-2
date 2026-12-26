@@ -448,6 +448,31 @@ pub(crate) fn reserved_generated_each() -> u32 {
     RESERVED_EACH.load(Relaxed)
 }
 
+/// True when the active or configured frame generator is the layer's own
+/// lightweight MVFG compute pipeline whose buffers live inside tracked
+/// `hostmem` pools (`Pool::FrameGen`), with no hidden external SDK VRAM.
+pub(crate) fn mvfg_only() -> bool {
+    if crate::xefg::on() {
+        return false;
+    }
+    match running() {
+        Some(Generator::Mvfg) => true,
+        Some(Generator::Dlss | Generator::Fsr) => false,
+        None => chosen() == Generator::Mvfg && asked() > 0,
+    }
+}
+
+/// Generated-frames count for external SDK generators (DLSS-G / FSR-FG) that
+/// hold uncounted internal runtime VRAM outside `hostmem` pools.
+pub(crate) fn external_sdk_generated_each() -> u32 {
+    if mvfg_only() { 0 } else { generated_each() }
+}
+
+/// Reserved generated-frames count for external SDK generators (DLSS-G / FSR-FG).
+pub(crate) fn external_sdk_reserved_generated_each() -> u32 {
+    if mvfg_only() { 0 } else { reserved_generated_each() }
+}
+
 /// The generator that generates now.
 pub fn running() -> Option<Generator> {
     Generator::BOTH.into_iter().find(|g| g.index() as u32 + 1 == RUNNING.load(Relaxed))

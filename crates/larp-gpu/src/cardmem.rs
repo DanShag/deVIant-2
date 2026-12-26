@@ -121,12 +121,26 @@ pub(crate) struct Figures {
     pub(crate) used: u64,
 }
 
+/// Burst headroom for lightweight layer-owned MVFG whose resources are already
+/// tracked inside `Pool::FrameGen` and `local_mb` (~27 MiB compute scratch).
+const MVFG_HEADROOM: u64 = 64 << 20;
+
 // Leave room for a map load and the first generated frames on resume.
 // The copy admission reserve separately accounts for resident SDK resources.
 fn fg_headroom(generated: u32) -> u64 {
     match generated {
         0 => 0,
         n => (384 + 64 * u64::from(n - 1)) << 20,
+    }
+}
+
+fn fg_headroom_for(external_generated: u32, mvfg_active: bool) -> u64 {
+    if external_generated > 0 {
+        fg_headroom(external_generated)
+    } else if mvfg_active {
+        MVFG_HEADROOM
+    } else {
+        0
     }
 }
 
@@ -147,7 +161,9 @@ fn configured_fg_headroom() -> u64 {
     if let Some(generated) = TEST_GENERATED_EACH.get() {
         return fg_headroom(generated);
     }
-    fg_headroom(crate::dlssfg::generated_each().max(crate::xefg::reserved_generated_each()))
+    let ext = crate::dlssfg::external_sdk_generated_each().max(crate::xefg::reserved_generated_each());
+    let mvfg = crate::dlssfg::mvfg_only() && crate::dlssfg::generated_each() > 0;
+    fg_headroom_for(ext, mvfg)
 }
 
 impl Figures {
@@ -885,9 +901,16 @@ impl Look {
             copy_placement_cap(f.budget, upscaler_on(), 0, *RESERVE)
         } else {
             let rr = crate::dlss::rr_resident();
-            let fg = crate::dlssfg::reserved_generated_each().max(crate::xefg::reserved_generated_each());
-            let features = feature_reserve_bytes(rr, crate::dlss::nr::reserve_active(), fg, crate::framewarp::reserve_active());
-            copy_placement_cap(f.budget, upscaler_on() || crate::xefg::presents(), features, None)
+            let nr = crate::dlss::nr::reserve_active();
+            let fw = crate::framewarp::reserve_active();
+            let fg = crate::dlssfg::external_sdk_reserved_generated_each().max(crate::xefg::reserved_generated_each());
+            let features = feature_reserve_bytes(rr, nr, fg, fw);
+            let ext_up = upscaler_on() || crate::xefg::presents();
+            if features == 0 && !ext_up && crate::dlssfg::mvfg_only() {
+                mvfg_copy_cap(f.budget, f.target())
+            } else {
+                copy_placement_cap(f.budget, ext_up, features, None)
+            }
         }
     }
 }
@@ -927,6 +950,15 @@ fn feature_reserve_bytes(rr: bool, nr: bool, fg_generated_each: u32, frame_warp:
         reserve += FRAME_WARP_ROOM;
     }
     reserve
+}
+
+/// Copy placement cap when only layer-owned MVFG is active (no hidden
+/// NGX/Streamline/FidelityFX/XeFG runtime allocations): keep 256 MiB below
+/// `target` for streamed textures so active Copies/Bind buffers stay in local
+/// VRAM on 8 GB cards instead of spilling over PCIe once `local_mb` exceeds
+/// 69-80% of the budget.
+fn mvfg_copy_cap(budget: u64, target: u64) -> u64 {
+    target.saturating_sub(256 << 20).max(placement_cap(budget, false))
 }
 
 /// Keep the placement reserve separate from texture pressure and compaction.
@@ -975,10 +1007,10 @@ fn placement_cap(budget: u64, upscaler: bool) -> u64 {
     if upscaler && budget < SHARE_UNDER { cap.saturating_sub(UPSCALER_ROOM) } else { cap }
 }
 
-/// Whether Ray Reconstruction or frame generation is on, so takes card
-/// memory of its own ([`placement_cap`]).
+/// Whether Ray Reconstruction or external SDK frame generation is on, so takes
+/// uncounted card memory of its own ([`placement_cap`]).
 fn upscaler_on() -> bool {
-    crate::rr::ready() || crate::dlssfg::generated_each() > 0
+    crate::rr::ready() || crate::dlssfg::external_sdk_generated_each() > 0
 }
 
 /// Start checking for stranded texture memory once sampled use passes the
@@ -1868,6 +1900,25 @@ mod tests {
         assert_eq!(p.bounces, MOST_BOUNCES);
         assert_eq!(run(&mut p, refusing, RAISE_FRAMES), [4]);
         assert_eq!(p.bounces, MOST_BOUNCES - 1);
+    }
+
+    #[test]
+    fn mvfg_only_uses_compact_headroom_and_high_copy_cap() {
+        assert_eq!(fg_headroom_for(0, false), 0);
+        assert_eq!(fg_headroom_for(0, true), MVFG_HEADROOM);
+        assert_eq!(fg_headroom_for(1, false), fg_headroom(1));
+        assert_eq!(fg_headroom_for(1, true), fg_headroom(1));
+
+        // 8 GB card (7,154 MiB): MVFG target leaves ~320 MiB more headroom than external SDK FG,
+        // and copy cap keeps Copies/Bind in VRAM past 6.5 GiB while reserving 256 MiB below target.
+        let budget = 7_154 << 20;
+        let mvfg_target = target_for(budget, fg_headroom_for(0, true));
+        let ext_target = target_for(budget, fg_headroom_for(1, false));
+        assert_eq!((mvfg_target - ext_target) >> 20, 320);
+        let cap = mvfg_copy_cap(budget, mvfg_target);
+        assert_eq!(cap >> 20, (mvfg_target >> 20) - 256);
+        assert!(cap > (6_550 << 20), "cap={} MiB must accommodate 6.5 GiB local_mb without PCIe spill", cap >> 20);
+        assert!(cap + (500 << 20) <= budget, "cap={} MiB must leave >500 MiB below budget", cap >> 20);
     }
 
     #[test]
