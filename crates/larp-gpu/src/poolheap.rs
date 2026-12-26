@@ -265,6 +265,10 @@ const LOOSE_LEAST: u64 = 128 << 20;
 #[derive(Default)]
 struct ResetViews {
     after: u64,
+    /// Fence-tagged retirement target submission (`None` until `frame >= after`
+    /// observes in-flight GPU submissions). Once `finished >= target`, stale
+    /// descriptor slots can be cleared without a synchronous `Host::settle()`.
+    wait_submission: Option<u64>,
     keys: HashSet<u64>,
     // Throttle the drain itself, including retries preempted by a reset
     // and attempts that find new work during the queue wait.
@@ -304,6 +308,7 @@ impl ResetViews {
                 self.without_clear = 0;
             }
             self.loose_bytes = 0;
+            self.wait_submission = None;
             self.schedule(frame);
         }
     }
@@ -311,6 +316,7 @@ impl ResetViews {
     fn schedule(&mut self, frame: u64) {
         if self.without_clear >= 8 {
             self.after = 0;
+            self.wait_submission = None;
             return;
         }
         let earliest = self.last_drain.map_or(0, |last| last.saturating_add(self.interval));
@@ -323,8 +329,36 @@ impl ResetViews {
         }
         let retry = !keys.is_empty();
         self.keys.extend(keys);
+        self.wait_submission = None;
         if retry || (self.after == 0 && !self.keys.is_empty()) {
             self.schedule(frame);
+        }
+    }
+
+    /// Non-blocking fence-tagged retirement: once the 3-frame recording grace
+    /// (`frame >= after`) has elapsed, stamps the current `started` submission
+    /// if GPU work is in flight and yields the batch as soon as `finished`
+    /// reaches that fence, avoiding a synchronous 100+ ms `Host::settle()`.
+    fn poll_fence(&mut self, frame: u64, (started, finished): (u64, u64)) -> Option<HashSet<u64>> {
+        if self.after == 0 || self.keys.is_empty() || frame < self.after {
+            return None;
+        }
+        match self.wait_submission {
+            None => {
+                if finished >= started {
+                    self.drained(frame, (finished, finished))
+                } else {
+                    self.wait_submission = Some(started);
+                    None
+                }
+            }
+            Some(target) => {
+                if finished < target {
+                    return None;
+                }
+                self.wait_submission = None;
+                self.drained(frame, (finished, finished))
+            }
         }
     }
 
@@ -370,6 +404,34 @@ pub(crate) fn waiting_counts() -> Option<[usize; 4]> {
 
 /// Fast negative check at each submission. Only written under STATE.
 static RESET_AFTER: AtomicU64 = AtomicU64::new(0);
+/// Fast negative check for fence-tagged retirement (`0`: not waiting on a
+/// submission fence). Always stored before [`RESET_AFTER`] under `STATE`.
+static RESET_WAIT_SUBMISSION: AtomicU64 = AtomicU64::new(0);
+
+#[inline]
+fn sync_reset_atomics(reset: &ResetViews) {
+    RESET_WAIT_SUBMISSION.store(reset.wait_submission.unwrap_or(0), Release);
+    RESET_AFTER.store(reset.after, Release);
+}
+
+fn parse_sync_drain(raw: Option<&str>) -> bool {
+    raw.is_some_and(|v| matches!(v.trim().to_ascii_lowercase().as_str(), "1" | "on" | "true" | "yes"))
+}
+
+/// `LARP_POOLHEAP_SYNC_DRAIN`: opt-in fallback to legacy synchronous
+/// `Host::settle()` before clearing reset views (default off: non-blocking
+/// fence-tagged retirement).
+pub(crate) fn sync_drain() -> bool {
+    static SYNC: std::sync::OnceLock<bool> = std::sync::OnceLock::new();
+    *SYNC.get_or_init(|| {
+        let on = parse_sync_drain(std::env::var("LARP_POOLHEAP_SYNC_DRAIN").ok().as_deref());
+        tracing::info!(
+            sync_drain = on,
+            "alias pool: stale view clearing uses fence-tagged retirement (LARP_POOLHEAP_SYNC_DRAIN=1 restores sync drain)"
+        );
+        on
+    })
+}
 
 // The submission thread calls reset_due immediately before settling the
 // queues and reset_views on return. Do not hold a timer lock across the wait.
@@ -385,6 +447,30 @@ pub(crate) fn reset_due() -> bool {
     }
     DRAIN_START.set(Some(std::time::Instant::now()));
     true
+}
+
+/// Non-blocking fence-tagged alternative to [`reset_due`] + `Host::settle()` +
+/// [`reset_views`]. Called on the submission thread before advancing `STARTED`.
+pub(crate) fn poll_reset_views() -> Option<HashSet<u64>> {
+    let after = RESET_AFTER.load(Acquire);
+    let frame = crate::frame::current();
+    if after == 0 || frame < after {
+        return None;
+    }
+    let wait = RESET_WAIT_SUBMISSION.load(Acquire);
+    let submissions = crate::host::submissions();
+    if wait != 0 && submissions.1 < wait {
+        return None;
+    }
+    let mut g = state();
+    let reset = &mut g.as_mut()?.reset;
+    let keys = reset.poll_fence(frame, submissions);
+    sync_reset_atomics(reset);
+    drop(g);
+    if keys.is_some() {
+        DRAIN_TIME.set(Some(std::time::Duration::ZERO));
+    }
+    keys
 }
 
 pub(crate) fn log_reset(slots: u32, retry_slots: u32, walk: std::time::Duration) {
@@ -403,7 +489,7 @@ pub(crate) fn reset_views() -> Option<HashSet<u64>> {
     let mut g = state();
     let reset = &mut g.as_mut()?.reset;
     let keys = reset.drained(crate::frame::current(), crate::host::submissions());
-    RESET_AFTER.store(reset.after, Release);
+    sync_reset_atomics(reset);
     drop(g);
     if keys.is_none() {
         log_reset(0, 0, std::time::Duration::ZERO);
@@ -425,7 +511,7 @@ pub(crate) fn retry_views(keys: HashSet<u64>, cleared: u32) {
     let mut g = state();
     let s = g.get_or_insert_with(State::default);
     s.reset.retry(keys, crate::frame::current(), cleared);
-    RESET_AFTER.store(s.reset.after, Release);
+    sync_reset_atomics(&s.reset);
 }
 
 /// Also run without another placement request. A bare free is invisible to
@@ -439,7 +525,7 @@ pub(crate) fn trim_layouts() {
     }
     let (placement, ranges) = crate::regions::pool_snapshot();
     s.prune(placement, &ranges, crate::frame::current(), let_go(), &mut retired);
-    RESET_AFTER.store(s.reset.after, Release);
+    sync_reset_atomics(&s.reset);
     drop(g);
     drop(retired);
 }
@@ -505,7 +591,7 @@ pub(crate) fn gone(object: usize, address: Option<usize>, target: Option<u64>) {
         Some(id) => s.release_views(id, keys, frame),
         None => s.reset.enqueue_loose(keys, target.unwrap_or(0), frame),
     }
-    RESET_AFTER.store(s.reset.after, Release);
+    sync_reset_atomics(&s.reset);
 }
 
 /// Where the host copy of the texture at `address`, of host description
@@ -638,7 +724,7 @@ fn place(address: usize, desc: &D3D12_RESOURCE_DESC) -> Option<Where> {
             return None;
         }
         s.prune(placement, &live, crate::frame::current(), let_go(), &mut retired);
-        RESET_AFTER.store(s.reset.after, Release);
+        sync_reset_atomics(&s.reset);
         if !retired.is_empty() {
             // Release the old heaps before budgeting a new layout. Recheck
             // the reservation and owner after dropping and retaking STATE.
@@ -2223,6 +2309,44 @@ mod reset_tests {
         assert!(reset.drained(24, (6, 6)).is_some());
         reset.enqueue_loose([4], LOOSE_LEAST, 24);
         assert_eq!(reset.after, 48);
+    }
+
+    #[test]
+    fn fence_tagged_reset_retires_without_sync_drain_and_rearms_on_new_keys() {
+        assert!(!parse_sync_drain(None));
+        assert!(!parse_sync_drain(Some("0")));
+        assert!(parse_sync_drain(Some("1")));
+        assert!(parse_sync_drain(Some("true")));
+
+        let mut reset = ResetViews::default();
+        reset.enqueue([10, 20], 100);
+        // Before 3-frame recording grace: nothing stamped or retired.
+        assert!(reset.poll_fence(102, (50, 48)).is_none());
+        assert_eq!(reset.wait_submission, None);
+        // Grace elapsed while GPU is busy: stamps `started = 50` and returns None (no settle).
+        assert!(reset.poll_fence(103, (50, 48)).is_none());
+        assert_eq!(reset.wait_submission, Some(50));
+        // Later submissions start, GPU still behind target 50: still waiting.
+        assert!(reset.poll_fence(104, (55, 49)).is_none());
+        assert_eq!(reset.wait_submission, Some(50));
+        // GPU reaches target 50 while 56..58 are in flight: retires immediately without draining 56..58!
+        assert_eq!(reset.poll_fence(105, (58, 50)), Some(HashSet::from([10, 20])));
+        assert_eq!(reset.wait_submission, None);
+        assert_eq!(reset.after, 0);
+
+        // Idle GPU at grace expiry retires immediately without stamping.
+        reset.enqueue([30], 200);
+        assert_eq!(reset.poll_fence(203, (80, 80)), Some(HashSet::from([30])));
+        assert_eq!(reset.wait_submission, None);
+
+        // New keys arriving while waiting on a fence clear the stamp and wait their own grace.
+        reset.enqueue([40], 300);
+        assert!(reset.poll_fence(303, (90, 88)).is_none());
+        assert_eq!(reset.wait_submission, Some(90));
+        reset.enqueue([41], 304);
+        assert_eq!(reset.wait_submission, None);
+        assert!(reset.poll_fence(306, (95, 95)).is_none());
+        assert_eq!(reset.poll_fence(307, (95, 95)), Some(HashSet::from([40, 41])));
     }
 
     #[test]

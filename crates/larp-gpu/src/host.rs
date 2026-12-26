@@ -17366,16 +17366,19 @@ impl Host {
         }
         crate::submitzones::to(crate::submitzones::Place::Sweep);
         tick();
-        if crate::poolheap::reset_due() {
-            // A frame count alone says nothing about GPU completion. Drain
-            // both queues once per reset, under the submission lock, before
-            // touching descriptors or starting this submission. No pool,
-            // view or slot lock is held while waiting for the relay.
-            self.settle(&mut submitted, WHY_SYNC);
-            if let Some(keys) = crate::poolheap::reset_views() {
-                let slots = crate::descriptor::unmake_reset_views(&keys);
-                tracing::debug!(slots, "alias pool: cleared stale object views after a frame reset");
+        if crate::poolheap::sync_drain() {
+            if crate::poolheap::reset_due() {
+                // Legacy opt-in fallback (`LARP_POOLHEAP_SYNC_DRAIN=1`): drain
+                // both queues synchronously before clearing stale descriptors.
+                self.settle(&mut submitted, WHY_SYNC);
+                if let Some(keys) = crate::poolheap::reset_views() {
+                    let slots = crate::descriptor::unmake_reset_views(&keys);
+                    tracing::debug!(slots, "alias pool: cleared stale object views after a frame reset");
+                }
             }
+        } else if let Some(keys) = crate::poolheap::poll_reset_views() {
+            let slots = crate::descriptor::unmake_reset_views(&keys);
+            tracing::debug!(slots, "alias pool: cleared stale object views after fence-tagged retirement");
         }
         let behind = late && flying();
         // Before this submission counts as started: what the sweep lets go

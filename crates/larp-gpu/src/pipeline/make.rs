@@ -52,6 +52,9 @@ const TIER_NO_DEPTH_SHADOW: u8 = 2;
 const TIER_NO_DEPTH_OTHER: u8 = 3;
 /// Optional predictions are never counted as prior draws.
 const TIER_PREDICTED: u8 = 4;
+/// Post-startup idle background prewarm promoted from [`TIER_NO_DEPTH_OTHER`]
+/// (`LARP_PRELOAD_TIER3_IDLE`) so `Auto` startup cost stays unchanged.
+const TIER_IDLE_PREWARM: u8 = 5;
 
 /// `LARP_PRELOAD_NO_DEPTH` policy for keeping non-async graphics pipelines
 /// resident in RAM during startup to eliminate mid-gameplay draw stalls.
@@ -128,15 +131,18 @@ fn preload_floor_for(mode: PreloadNoDepthMode, tier: u8) -> Option<u64> {
         (PreloadNoDepthMode::Drawn, TIER_DRAWN) => Some(PRELOAD_DRAWN_FLOOR_BYTES),
         (PreloadNoDepthMode::Drawn, _) => None,
         (PreloadNoDepthMode::Auto, TIER_DRAWN) => Some(PRELOAD_DRAWN_FLOOR_BYTES),
-        (PreloadNoDepthMode::Auto, TIER_NO_DEPTH_SHADOW | TIER_PREDICTED) => Some(PRELOAD_UNSEEN_FLOOR_BYTES),
-        (PreloadNoDepthMode::Auto, _) => None,
-        (PreloadNoDepthMode::All, TIER_DRAWN) => Some(PRELOAD_DRAWN_FLOOR_BYTES),
-        (PreloadNoDepthMode::All, TIER_NO_DEPTH_SHADOW | TIER_NO_DEPTH_OTHER) => {
+        (PreloadNoDepthMode::Auto, TIER_NO_DEPTH_SHADOW | TIER_PREDICTED | TIER_IDLE_PREWARM) => {
             Some(PRELOAD_UNSEEN_FLOOR_BYTES)
         }
-        (PreloadNoDepthMode::Force, TIER_DRAWN | TIER_NO_DEPTH_SHADOW | TIER_NO_DEPTH_OTHER) => {
-            Some(PRELOAD_ALL_FLOOR_BYTES)
+        (PreloadNoDepthMode::Auto, _) => None,
+        (PreloadNoDepthMode::All, TIER_DRAWN) => Some(PRELOAD_DRAWN_FLOOR_BYTES),
+        (PreloadNoDepthMode::All, TIER_NO_DEPTH_SHADOW | TIER_NO_DEPTH_OTHER | TIER_IDLE_PREWARM) => {
+            Some(PRELOAD_UNSEEN_FLOOR_BYTES)
         }
+        (
+            PreloadNoDepthMode::Force,
+            TIER_DRAWN | TIER_NO_DEPTH_SHADOW | TIER_NO_DEPTH_OTHER | TIER_IDLE_PREWARM,
+        ) => Some(PRELOAD_ALL_FLOOR_BYTES),
         _ => None,
     }
 }
@@ -2242,6 +2248,124 @@ fn end_startup() {
         (observer.drained)();
     }
     prebind::finish();
+    spawn_tier3_idle_prewarm();
+}
+
+const DEFAULT_TIER3_IDLE_CAP: usize = 2048;
+
+fn parse_tier3_idle_enabled(raw: Option<&str>) -> bool {
+    !raw.is_some_and(|v| matches!(v.trim().to_ascii_lowercase().as_str(), "0" | "off" | "false" | "no"))
+}
+
+fn parse_tier3_idle_cap(raw: Option<&str>) -> usize {
+    raw.and_then(|v| v.trim().parse::<usize>().ok())
+        .map(|n| n.clamp(64, 16384))
+        .unwrap_or(DEFAULT_TIER3_IDLE_CAP)
+}
+
+/// Low-priority background feeder that gently warms [`TIER_NO_DEPTH_OTHER`]
+/// lighting/post-FX/UI/decal PSOs from already-cached disk blobs after the
+/// world has loaded, avoiding mid-world 60+ ms `tier=3` stalls without
+/// extending startup time or breaching the 4 GiB RAM floor.
+fn spawn_tier3_idle_prewarm() {
+    static STARTED: AtomicBool = AtomicBool::new(false);
+    if preload_no_depth_mode() != PreloadNoDepthMode::Auto || lazy_pipelines() {
+        return;
+    }
+    let enabled = parse_tier3_idle_enabled(std::env::var("LARP_PRELOAD_TIER3_IDLE").ok().as_deref());
+    if !enabled || STARTED.swap(true, Ordering::AcqRel) {
+        return;
+    }
+    let cap = parse_tier3_idle_cap(std::env::var("LARP_PRELOAD_TIER3_IDLE_CAP").ok().as_deref());
+    let _ = std::thread::Builder::new().name("larp-tier3-idle".into()).spawn(move || {
+        use windows_sys::Win32::System::Threading::{GetCurrentThread, SetThreadPriority, THREAD_PRIORITY_IDLE};
+        // SAFETY: lowering our own background prewarm thread priority.
+        unsafe { SetThreadPriority(GetCurrentThread(), THREAD_PRIORITY_IDLE) };
+        while crate::draw::world_drawn_for().is_none() {
+            std::thread::sleep(Duration::from_millis(500));
+        }
+        // Let the first world frames settle cleanly before touching PSO blobs.
+        std::thread::sleep(Duration::from_secs(5));
+        let (candidates, sibling_count) = {
+            let shared = SHARED.lock().unwrap_or_else(|e| e.into_inner());
+            let Some(map) = shared.as_ref() else { return };
+            let mut drawn_shaders: HashSet<String> = HashSet::new();
+            for p in map.values() {
+                if p.preload_tier() == TIER_DRAWN {
+                    for s in &p.shaders {
+                        drawn_shaders.insert(s.hash.clone());
+                    }
+                }
+            }
+            let mut priority = Vec::new();
+            let mut rest = Vec::new();
+            for p in map.values() {
+                if p.preload_tier() == TIER_NO_DEPTH_OTHER
+                    && p.base.is_none()
+                    && !p.computes()
+                    && p.made.get().is_none()
+                    && super::skipped_shader(&p.shaders).is_none()
+                {
+                    if p.shaders.iter().any(|s| drawn_shaders.contains(&s.hash)) {
+                        priority.push(p.clone());
+                    } else {
+                        rest.push(p.clone());
+                    }
+                }
+            }
+            let siblings = priority.len();
+            priority.extend(rest);
+            priority.truncate(cap);
+            (priority, siblings)
+        };
+        let total = candidates.len();
+        if total == 0 {
+            return;
+        }
+        tracing::info!(
+            candidates = total,
+            drawn_siblings = sibling_count.min(total),
+            cap,
+            "pipelines: starting idle tier=3 background prewarm (LARP_PRELOAD_TIER3_IDLE)"
+        );
+        let mut queued = 0usize;
+        let mut stopped_pressure = false;
+        for p in candidates {
+            if p.made.get().is_some() || p.preload_tier() != TIER_NO_DEPTH_OTHER {
+                continue;
+            }
+            // Yield whenever pipeline workers are busy or a draw requested a PSO.
+            while WAITING.load(Ordering::Relaxed) > 0 || BUSY.load(Ordering::Relaxed) > 0 {
+                std::thread::sleep(Duration::from_millis(25));
+            }
+            if !headroom_allows_preload(avail_memory_headroom(), PRELOAD_UNSEEN_FLOOR_BYTES)
+                || crate::cardmem::figures().is_some_and(|f| f.budget != 0 && f.used >= f.target())
+            {
+                stopped_pressure = true;
+                break;
+            }
+            if p.preload_tier
+                .compare_exchange(
+                    TIER_NO_DEPTH_OTHER,
+                    TIER_IDLE_PREWARM,
+                    Ordering::AcqRel,
+                    Ordering::Relaxed,
+                )
+                .is_ok()
+            {
+                p.warmed.store(false, Ordering::Relaxed);
+                start(&p, QUEUED);
+                queued += 1;
+                std::thread::sleep(Duration::from_millis(20));
+            }
+        }
+        tracing::info!(
+            queued,
+            candidates = total,
+            stopped_pressure,
+            "pipelines: idle tier=3 background prewarm finished"
+        );
+    });
 }
 
 const HOLD_EMPTY: Duration = Duration::from_secs(3);
@@ -3129,7 +3253,7 @@ impl Queue {
             match p.preload_tier() {
                 TIER_DRAWN => self.preload_drawn.push_back(p.clone()),
                 TIER_NO_DEPTH_SHADOW => self.preload_shadows.push_back(p.clone()),
-                TIER_NO_DEPTH_OTHER | TIER_PREDICTED => self.preload_other.push_back(p.clone()),
+                TIER_NO_DEPTH_OTHER | TIER_PREDICTED | TIER_IDLE_PREWARM => self.preload_other.push_back(p.clone()),
                 _ => self.queued.push_back(p.clone()),
             }
         }
@@ -6360,5 +6484,16 @@ mod tests {
         assert!(!headroom_allows_preload(Some((3 * GIB, 8 * GIB)), PRELOAD_UNSEEN_FLOOR_BYTES));
         assert!(!headroom_allows_preload(Some((8 * GIB, 3 * GIB)), PRELOAD_UNSEEN_FLOOR_BYTES));
         assert!(headroom_allows_preload(None, PRELOAD_UNSEEN_FLOOR_BYTES));
+
+        // Post-startup idle tier=3 promotion uses TIER_IDLE_PREWARM without changing Auto startup tier=3.
+        assert_eq!(
+            preload_floor_for(PreloadNoDepthMode::Auto, TIER_IDLE_PREWARM),
+            Some(PRELOAD_UNSEEN_FLOOR_BYTES)
+        );
+        assert!(parse_tier3_idle_enabled(None));
+        assert!(!parse_tier3_idle_enabled(Some("0")));
+        assert!(!parse_tier3_idle_enabled(Some("off")));
+        assert_eq!(parse_tier3_idle_cap(None), DEFAULT_TIER3_IDLE_CAP);
+        assert_eq!(parse_tier3_idle_cap(Some("512")), 512);
     }
 }
