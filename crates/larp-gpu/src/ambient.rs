@@ -859,10 +859,59 @@ Texture2D<float> depth : register(t0);
 // frames, near the pace of the title's own auto exposure.
 #define SCENE_AT (SHARES + 25 * CELLS)
 #define SCENE_FOLLOW 0.02
+// Unclamped slow mean (rgb) + last frame's own mean luma (w), followed by
+// each cell's unclamped light (for `evenly()`, adapted from recompdev/tequila
+// 2dc2158 `estimate.hlsl`, GPL-3.0-or-later).
+#define WHOLE (SCENE_AT + 1)
+static const float LAMP_MOST = 6.0;
 RWStructuredBuffer<float4> cells : register(u1);
 // Three a point: red, green and blue, each a mean and a direction.
 RWStructuredBuffer<float4> points : register(u2);
 static const float3 LUMA = float3(0.2126, 0.7152, 0.0722);
+
+// Energy clamped off bright lamps by `LAMP_MOST`, given back evenly across the
+// frame without localized pop-in flashes (adapted from `estimate.hlsl`),
+// bounded to 35% of the room mean so bright night neon/lamps never wash out
+// dark shadows or sky silhouettes.
+float3 evenly() {
+    float4 w = cells[WHOLE];
+    float4 m = cells[CELLS];
+    if (w.a <= 0.0 || m.a <= 0.0) return 0.0;
+    float3 mean_c = max(m.rgb, 0.0);
+    float3 d = min(max(w.rgb - mean_c, 0.0), 0.35 * mean_c);
+    return any(isnan(d)) || any(isinf(d)) ? 0.0 : d;
+}
+
+// Symmetric saturation/chroma clamp toward luminance: stops single-channel
+// feedback runaway without clipping R/B harder than G (which shifted warm
+// white lighting green under asymmetric `min(c, hue * luma)`).
+float3 clamp_hue(float3 c) {
+    if (hue <= 0.0) return c;
+    float luma = dot(c, LUMA);
+    float peak = max(c.r, max(c.g, c.b));
+    float cap = hue * luma + 1e-6;
+    if (peak <= cap) return c;
+    float t = saturate((cap - luma) / max(peak - luma, 1e-6));
+    return lerp(float3(luma, luma, luma), c, t);
+}
+
+// Additive luminance-preserving floor lift: preserves daylight sky (`base_c`)
+// untouched when brighter than `floor_c`, hits exact `floor_l` below it without
+// multiplying saturated dark-blue sky-edge texels by `floor_l / base_l` (which
+// would blow up blue channels ~14x due to LUMA.b = 0.0722), and avoids
+// component-wise `max()` grafting green foliage bounce onto white lights.
+float3 lift_luma(float3 base_c, float3 floor_c) {
+    float base_l = dot(base_c, LUMA);
+    float floor_l = dot(floor_c, LUMA);
+    if (base_l >= floor_l) return base_c;
+    return base_c + floor_c * saturate(1.0 - base_l / max(floor_l, 1e-6));
+}
+
+// Smooth depth similarity weight (no abrupt underflow on thin silhouettes
+// without multi-depth tile buffers).
+float at_depth(float z, float at) {
+    return 1.0 / (0.02 + abs(z - at) / max(at, 1e-4));
+}
 
 // The share of `level` given in a scene as bright as the slow mean says
 // (`knee`): all of it in the dark, half where the mean is `knee`, less in
@@ -897,42 +946,103 @@ float3 seen(int2 p, float2 size) {
 
 #ifdef KEEP
 RWTexture2D<float3> radiance : register(u0);
+// Full-texel cell integration (5x5 threads per cell, adapted from
+// recompdev/tequila 2dc2158 `estimate.hlsl`, GPL-3.0-or-later): integrating
+// every texel eliminates 10x lamp jitter spikes from single-point sampling,
+// while `LAMP_MOST` + asymmetric upward slew cap eliminates distant pop-in
+// overexposure flashes.
+groupshared float3 part_light[25];
+groupshared float3 part_whole[25];
 [RootSignature(RS)]
-[numthreads(8, 4, 1)]
-void keep(uint3 at : SV_DispatchThreadID) {
+[numthreads(5, 5, 1)]
+void keep(uint3 at : SV_GroupID, uint3 part : SV_GroupThreadID, uint one : SV_GroupIndex) {
     uint w, h;
     radiance.GetDimensions(w, h);
-    float3 sum = 0;
-    for (uint y = 0; y < 5; y++) for (uint x = 0; x < 5; x++) {
-        uint2 p = uint2((float2(at.xy) + (float2(x, y) + 0.5) / 5.0) * float2(w, h) / float2(CX, CY));
-        float3 c = max(radiance[p], 0.0);
-        c = any(isnan(c)) || any(isinf(c)) ? 0.0 : c;
-        float4 share = cells[SHARES + (at.y * CX + at.x) * 25 + y * 5 + x];
-        float3 own = max(share.yzw, 0.0);
-        own = any(isnan(own)) || any(isinf(own)) ? 0.0 : own;
-        // The stand-in's own light sent back (`self_k`): a lit place sends
-        // out far more than it got from the stand-in and keeps nearly all.
-        c -= self_k * min(c, own);
-        // Lamps and glints count, but not for everything.
-        c /= max(1.0, dot(c, LUMA) / 20.0);
-        // Not the stand-in's own light, reflected (`once`).
-        sum += once > 0.0 && dot(own, float3(1.0, 1.0, 1.0)) > 0.0 ? c * saturate(share.x) : c;
+    uint cell = at.y * CX + at.x;
+    uint x = part.x, y = part.y;
+    uint2 a = (uint2(at.x * 5 + x, at.y * 5 + y) * uint2(w, h)) / uint2(CX * 5, CY * 5);
+    uint2 b = min(max((uint2(at.x * 5 + x + 1, at.y * 5 + y + 1) * uint2(w, h)) / uint2(CX * 5, CY * 5), a + 1), uint2(w, h));
+    float4 share = cells[SHARES + cell * 25 + y * 5 + x];
+    float3 own = max(share.yzw, 0.0);
+    own = any(isnan(own)) || any(isinf(own)) ? 0.0 : own;
+    bool has_own = once > 0.0 && dot(own, float3(1.0, 1.0, 1.0)) > 0.0;
+    float share_x = saturate(share.x);
+    float fast_luma = dot(max(cells[CELLS].rgb, 0.0), LUMA);
+    float last_luma = cells[WHOLE].w;
+    float room = max(isnan(fast_luma) || isinf(fast_luma) ? 0.0 : fast_luma,
+                     isnan(last_luma) || isinf(last_luma) ? 0.0 : max(last_luma, 0.0));
+    float held = cells[CELLS].a > 0.0 ? clamp(LAMP_MOST * room, 1e-3, 20.0) : 20.0;
+    float3 place_acc = 0, whole_acc = 0;
+    for (uint ty = a.y; ty < b.y; ty++) {
+        for (uint tx = a.x; tx < b.x; tx++) {
+            float3 c = max(radiance[uint2(tx, ty)], 0.0);
+            c = any(isnan(c)) || any(isinf(c)) ? 0.0 : c;
+            // The stand-in's own light sent back (`self_k`).
+            c -= self_k * min(c, own);
+            // Lamps and glints count, but not for everything.
+            c /= max(1.0, dot(c, LUMA) / 20.0);
+            if (has_own) c *= share_x;
+            whole_acc += c;
+            c /= max(1.0, dot(c, LUMA) / held);
+            place_acc += c;
+        }
     }
-    // Part of it kept from the frames before (`calm`): the light does not
-    // jump with each step.
+    float inv_n = 1.0 / max(float((b.x - a.x) * (b.y - a.y)), 1.0);
+    part_light[one] = place_acc * inv_n;
+    part_whole[one] = whole_acc * inv_n;
+    GroupMemoryBarrierWithGroupSync();
+    if (one != 0) return;
+    float3 sum = 0, whole_sum = 0;
+    for (uint i = 0; i < 25; i++) {
+        sum += part_light[i];
+        whole_sum += part_whole[i];
+    }
+    cells[WHOLE + 1 + cell] = float4(whole_sum / 25.0, 1.0);
+    // Part of it kept from the frames before (`calm`) with an upward slew cap
+    // so newly appearing distant lights ramp in smoothly without a 6x flash.
     float3 now = sum / 25.0;
-    float4 was = cells[at.y * CX + at.x];
-    bool held = was.a > 0.0 && !any(isnan(was.rgb)) && !any(isinf(was.rgb));
-    cells[at.y * CX + at.x] = float4(held ? lerp(now, max(was.rgb, 0.0), saturate(calm)) : now, 1.0);
+    float4 was = cells[cell];
+    bool prev_ok = was.a > 0.0 && !any(isnan(was.rgb)) && !any(isinf(was.rgb));
+    float3 prev = prev_ok ? max(was.rgb, 0.0) : now;
+    if (prev_ok) {
+        float prev_l = dot(prev, LUMA);
+        float now_l = dot(now, LUMA);
+        float rise_cap = max(max(prev_l * 2.5, room * 2.5), 0.05);
+        if (now_l > rise_cap) {
+            now *= rise_cap / max(now_l, 1e-6);
+        }
+    }
+    cells[cell] = float4(prev_ok ? lerp(now, prev, saturate(calm)) : now, 1.0);
 }
+groupshared float3 col_light[CX];
+groupshared float3 col_whole[CX];
 [RootSignature(RS)]
-[numthreads(1, 1, 1)]
-void mean() {
-    float3 sum = 0;
-    for (uint i = 0; i < CELLS; i++) sum += cells[i].rgb;
+[numthreads(CX, 1, 1)]
+void mean(uint one : SV_GroupIndex) {
+    float3 sum = 0, whole = 0;
+    for (uint i = one; i < CELLS; i += CX) {
+        sum += cells[i].rgb;
+        whole += cells[WHOLE + 1 + i].rgb;
+    }
+    col_light[one] = sum;
+    col_whole[one] = whole;
+    GroupMemoryBarrierWithGroupSync();
+    if (one != 0) return;
+    for (uint c = 1; c < CX; c++) {
+        sum += col_light[c];
+        whole += col_whole[c];
+    }
     float4 was = cells[CELLS];
     float3 now = sum / CELLS;
-    cells[CELLS] = float4(was.a > 0.0 ? lerp(was.rgb, now, follow) : now, 1.0);
+    float3 whole_now = whole / CELLS;
+    // Asymmetric fall rate (adapted from `estimate.hlsl`): mean drops 4x slower
+    // than it rises so turning away from a lamp does not darken the scene at once.
+    float rate = dot(now, LUMA) < dot(max(was.rgb, 0.0), LUMA) ? follow * 0.25 : follow;
+    bool was_ok = was.a > 0.0 && !any(isnan(was.rgb)) && !any(isinf(was.rgb));
+    cells[CELLS] = float4(was_ok ? lerp(max(was.rgb, 0.0), now, rate) : now, 1.0);
+    float4 was_w = cells[WHOLE];
+    bool w_ok = was_ok && !any(isnan(was_w.rgb)) && !any(isinf(was_w.rgb));
+    cells[WHOLE] = float4(w_ok ? lerp(max(was_w.rgb, 0.0), whole_now, rate) : whole_now, dot(now, LUMA));
     float4 slow = cells[SCENE_AT];
     bool held = slow.a > 0.0 && !any(isnan(slow.rgb)) && !any(isinf(slow.rgb));
     cells[SCENE_AT] = float4(held ? lerp(max(slow.rgb, 0.0), now, SCENE_FOLLOW) : now, 1.0);
@@ -944,8 +1054,24 @@ void mean() {
 [numthreads(8, 4, 1)]
 void place(uint3 at : SV_DispatchThreadID) {
     float2 size = float2(width, height);
-    float3 p = seen(int2((float2(at.xy) + 0.5) * size / float2(CX, CY)), size);
-    cells[CELLS + 1 + at.y * CX + at.x] = float4(p, p.z * p.z);
+    // Harmonic 1/z mean across 5 spots in the cell prevents a sky pixel behind
+    // a lamp or tree from pushing the cell to z=1000m; cap weight at 150m^2 so
+    // distant horizon lights cannot dominate foreground gather weights.
+    static const float2 OFFS[5] = {
+        float2(0.5, 0.5), float2(0.25, 0.25), float2(0.75, 0.25),
+        float2(0.25, 0.75), float2(0.75, 0.75)
+    };
+    float inv_z = 0.0;
+    for (uint i = 0; i < 5; i++) {
+        int2 q = int2((float2(at.xy) + OFFS[i]) * size / float2(CX, CY));
+        float d = depth.Load(int3(clamp(q, int2(0, 0), int2(size) - 1), 0));
+        float z = min(near / max(d, 1e-7), 1000.0);
+        inv_z += 1.0 / max(z, near);
+    }
+    float z = clamp(5.0 / max(inv_z, 1e-6), near, 1000.0);
+    float2 ndc = (float2(at.xy) + 0.5) / float2(CX, CY) * 2.0 - 1.0;
+    float3 p = float3(ndc.x * tan_y * size.x / size.y * z, -ndc.y * tan_y * z, z);
+    cells[CELLS + 1 + at.y * CX + at.x] = float4(p, min(z * z, 150.0 * 150.0));
 }
 #endif
 
@@ -1074,7 +1200,7 @@ void reflect_light(uint3 at : SV_DispatchThreadID) {
     found = clamp(found, 0.1 * all, 3.0 * all);
     found = lerp(found, cells[CELLS].rgb, 0.2) * level * lit_share();
     found = any(isnan(found)) || any(isinf(found)) ? 0.0 : max(found, 0.0);
-    if (hue > 0.0) found = min(found, hue * dot(found, LUMA) + 1e-6);
+    found = clamp_hue(found);
     float3 was = reflected[at.xy];
     was = any(isnan(was)) || any(isinf(was)) ? 0.0 : max(was, 0.0);
     float has = dot(was, LUMA);
@@ -1105,7 +1231,7 @@ void bound_light(uint3 at : SV_DispatchThreadID) {
     }
     found *= level * lit_share();
     found = any(isnan(found)) || any(isinf(found)) ? 0.0 : max(found, 0.0);
-    if (hue > 0.0) found = min(found, hue * dot(found, LUMA) + 1e-6);
+    found = clamp_hue(found);
     float3 was = reflected[at.xy];
     was = any(isnan(was)) || any(isinf(was)) ? 0.0 : max(was, 0.0);
     float has = dot(was, LUMA);
@@ -1191,7 +1317,7 @@ void raise(uint3 at : SV_DispatchThreadID) {
         int2 q = clamp(g0 + int2(k & 1, k >> 1), int2(0, 0), int2(PX, PY) - 1);
         float z = seen(int2((float2(q) + 0.5) * size / float2(PX, PY)), size).z;
         float2 b = float2(k & 1 ? f.x : 1 - f.x, k >> 1 ? f.y : 1 - f.y);
-        float w = (b.x * b.y + 1e-3) / (0.02 + abs(z - c.z) / c.z);
+        float w = (b.x * b.y + 1e-3) * at_depth(z, c.z);
         uint at0 = (q.y * PX + q.x) * 3;
         sr += w * points[at0];
         sg += w * points[at0 + 1];
@@ -1201,10 +1327,10 @@ void raise(uint3 at : SV_DispatchThreadID) {
     float3 all = float3(sr.w, sg.w, sb.w) / sum;
     found = all + 1.2 * float3(dot(sr.xyz, n), dot(sg.xyz, n), dot(sb.xyz, n)) / sum;
     found = clamp(found, 0.2 * all, 2.5 * all);
-    found = lerp(found, cells[CELLS].rgb, 0.2) * level * open;
+    found = (lerp(found, cells[CELLS].rgb, 0.25) + 0.25 * evenly()) * level * open;
     found = (isnan(found) || isinf(found)) ? 0.0 : max(found, 0.0);
-    // No colour runs away on its own (`hue`).
-    if (hue > 0.0) found = min(found, hue * dot(found, LUMA) + 1e-6);
+    // Symmetric chroma clamp: stops runaway feedback without shifting whites green.
+    found = clamp_hue(found);
     float3 was = unpack(light[p]);
     was = (isnan(was) || isinf(was)) ? 0.0 : max(was, 0.0);
     // Magenta/violet garbage the probes' memory held (green far under red and
@@ -1235,15 +1361,11 @@ void raise(uint3 at : SV_DispatchThreadID) {
     // title's own light, steady, is kept instead of an estimate that follows
     // what the screen shows (driving, 7/12); the top above stays whole, for
     // rooms by day lit by the sky the rays find through walls.
-    float3 now = max(was, found * least * lit_share());
-    // A floor of its own, not from the screen (`night`): a place outdoors at
-    // night that nothing on the screen lights was left black (7/12, by the
-    // canal behind Jason's house). Faintly cool, as moonlight; shaded in the
-    // creases. By day the title's light is far above it. In the probes'
-    // units, which the title shows ~40x brighter after dark than at noon: kept
-    // under the scene's own light (`scene`) when that is asked for.
+    float3 now = lift_luma(was, found * least * lit_share());
+    // A floor of its own, not from the screen (`night`): neutral-cool moonlight
+    // (0.98, 0.99, 1.02) without green-cyan cast, applied by luminance lift.
     float night_floor = scene_bounded(night);
-    if (night_floor > 0.0) now = max(now, float3(0.937, 1.012, 1.065) * night_floor * open);
+    if (night_floor > 0.0) now = lift_luma(now, float3(0.98, 0.99, 1.02) * night_floor * open);
     light[p] = pack(now);
     note_own(p, size, was, now);
 }
@@ -1317,8 +1439,8 @@ const PROBE_SLOT: usize = 20;
 /// Bytes of the cells' buffer and of the points'.
 const CELLS: u64 = 64 * 36;
 /// The cells, their mean, the places they are, the shares, the scene's slow
-/// mean (`SCENE_AT`).
-const CELL_BYTES: u64 = (2 * CELLS + 1 + 25 * CELLS + 1) * 16;
+/// mean (`SCENE_AT`), and `WHOLE` (unclamped slow mean + per-cell unclamped).
+const CELL_BYTES: u64 = (28 * CELLS + 3) * 16;
 const POINT_BYTES: u64 = 160 * 90 * 48;
 
 struct Pass {
@@ -2192,7 +2314,7 @@ pub(crate) fn after(list: &HostList, role: Role, views: &Views) -> bool {
         };
         match role {
             Role::Radiance => {
-                run(&pass.keep, 8, 9, 1);
+                run(&pass.keep, 64, 36, 1);
                 run(&pass.mean, 1, 1, 1);
                 KEPT.store(true, Ordering::Relaxed);
             }
@@ -2294,6 +2416,7 @@ mod tests {
     fn root_constants_match_the_shader() {
         assert!(SOURCE.contains(&format!("num32BitConstants={WORDS}")));
         assert_eq!((SCENE, PROBE_SLOT), (WORDS - 2, WORDS - 1));
+        assert_eq!(CELL_BYTES, (28 * CELLS + 3) * 16);
     }
 
     #[test]
