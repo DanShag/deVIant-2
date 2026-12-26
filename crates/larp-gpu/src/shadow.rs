@@ -196,6 +196,8 @@ pub(crate) struct Shadow {
     held: crate::finals::Held,
     /// Its place in a heap shared with other copies (`crate::ownedslab`).
     slab: Option<crate::ownedslab::Placed>,
+    /// Standing PC-memory slab piece (`crate::copyslab`, `< 1 MiB` mirrored copies).
+    copy_slab: Option<crate::copyslab::Slab>,
     /// Padded capacity and lifetime of a slice in a shared GPU_UPLOAD buffer.
     direct_slab: Option<(u64, Arc<crate::directslab::DirectLease>)>,
     pub(crate) place: crate::cardmem::placeline::Mark,
@@ -2195,6 +2197,9 @@ impl Drop for Shadow {
         } else if self.card.is_none() && !window && !self.mapped && self.len.next_multiple_of(1 << 16) < CARD_LEAST {
             SMALL[0].fetch_sub(1, Ordering::Relaxed);
         }
+        if let Some(slab) = self.copy_slab.take() {
+            crate::copyslab::give_back(slab);
+        }
         if let Some(card) = &mut self.card {
             CARD_BYTES[0].fetch_sub(card.size, Ordering::Relaxed);
             if card.before.get_mut().unwrap_or_else(|e| e.into_inner()).is_some() {
@@ -2793,6 +2798,7 @@ impl Shadow {
             readback: None,
             held: Default::default(),
             slab: None,
+            copy_slab: None,
             direct_slab: None,
             place: crate::cardmem::placeline::Mark::new(),
         }
@@ -6790,6 +6796,18 @@ fn lookup(address: u64, len: u64, end: u64) -> Result<Option<Arc<Shadow>>, Uploa
             };
             (key, Seen::of(entry), plan)
         };
+        let object = seen.object.as_ref().map_or(0, |o| Arc::as_ptr(o) as usize);
+        let maker = match crate::copyslab::turn(key.0, seen.end, object, seen.in_class) {
+            crate::copyslab::Turn::Make(guard) => guard,
+            crate::copyslab::Turn::Waited => continue 'ask,
+        };
+        if maker.is_some() {
+            let map = buffers();
+            let Some(entry) = map.get(&key).filter(|entry| seen.holds(entry)) else { continue 'ask };
+            if entry.shadow.as_ref().is_some_and(|s| seen.in_class || s.uploaded.is_none()) {
+                continue 'ask;
+            }
+        }
         let bytes = seen.end - key.0;
         // Made with no lock held.
         let needs_card = matches!(plan, Plan::Uploaded(_) | Plan::Owned);
@@ -7011,7 +7029,13 @@ fn mirrored(start: u64, len: u64, card_only: bool) -> Option<Shadow> {
     let host = host()?;
     let mut spilled = false;
     let mut slab = None;
+    let mut copy_slab = None;
     let make_host = || {
+        if size < CARD_LEAST && let Some(piece) = crate::copyslab::take(size) {
+            let result = (piece.resource().clone(), piece.data());
+            copy_slab = Some(piece);
+            return Some(result);
+        }
         let placed = crate::ownedslab::shadow_buffer(size, true).and_then(|(buffer, place)| {
             let mut data = std::ptr::null_mut();
             // SAFETY: a fresh resource placed in the CPU-visible WRITE_BACK
@@ -7065,6 +7089,7 @@ fn mirrored(start: u64, len: u64, card_only: bool) -> Option<Shadow> {
         SMALL[0].fetch_add(1, Ordering::Relaxed);
     }
     shadow.slab = slab;
+    shadow.copy_slab = copy_slab;
     shadow.card = card;
     if spilled {
         shadow.place.spilled();
