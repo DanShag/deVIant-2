@@ -199,7 +199,7 @@ void main(uint3 group_id : SV_GroupID, uint index : SV_GroupIndex)
         }
     }
 
-    uint value = (y << 8u) | x | (word << 16u);
+    uint value = x | (y << 9u) | ((word << 16u) & 0xfffe0000u);
 
     // Only the primary (0..15) and optional secondary (18..21) ranks survive the scan.
     uint2 below = 0u;
