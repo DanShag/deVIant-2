@@ -418,6 +418,9 @@ pub(crate) struct Shader {
     pub wave_size: Option<u32>,
     /// Thread-group shared memory, in dwords.
     pub lds_dwords: u32,
+    /// A compute shader that reads the host's group base (`USER_GROUP_BASE`): its host
+    /// groups are the console's ([`super::bitcode::opt::widen_32_groups`] leaves it).
+    pub group_base: bool,
     lds: Option<V>,
     main: V,
     pub entry: usize,
@@ -512,6 +515,7 @@ impl Shader {
             threads: None,
             wave_size: None,
             lds_dwords: 0,
+            group_base: false,
             lds: None,
             main,
             entry,
@@ -1075,31 +1079,33 @@ impl Shader {
                 && super::bitcode::corner_vs::requested_for(super::by_hash::current_hash())
             {
                 let threads = self.threads.unwrap_or([128, 1, 1]);
-                if self
-                    .m
-                    .try_lower_mesh_to_corner_vs(
-                        threads,
-                        mesh.topology,
-                        mesh.max_primitives,
-                        &mut self.inputs,
-                        &mut self.outputs,
-                        &self.prims,
-                    )
-                    .is_ok()
-                {
-                    self.mesh = None;
-                    self.threads = None;
-                    self.wave_size = None;
-                    self.prims.clear();
-                    self.lds_dwords = 0;
-                    self.m.place_shared = false;
-                    self.m.corner_vs = true;
-                    self.m.optimise(passes);
-                    if self.m.prune_dead_phi_arms() {
+                let hash = super::by_hash::current_hash();
+                match self.m.try_lower_mesh_to_corner_vs(
+                    threads,
+                    mesh.topology,
+                    mesh.max_primitives,
+                    &mut self.inputs,
+                    &mut self.outputs,
+                    &self.prims,
+                ) {
+                    Ok(()) => {
+                        self.mesh = None;
+                        self.threads = None;
+                        self.wave_size = None;
+                        self.prims.clear();
+                        self.lds_dwords = 0;
+                        self.m.place_shared = false;
+                        self.m.corner_vs = true;
                         self.m.optimise(passes);
+                        if self.m.prune_dead_phi_arms() {
+                            self.m.optimise(passes);
+                        }
+                        self.m.prune_unused_funcs();
+                        corner_vertices = mesh.max_primitives * 3;
                     }
-                    self.m.prune_unused_funcs();
-                    corner_vertices = mesh.max_primitives * 3;
+                    Err(reason) => {
+                        super::bitcode::corner_vs::record_skip_reason(hash, reason);
+                    }
                 }
             }
             if (self.threads.is_some() || self.pixel)
@@ -1108,6 +1114,38 @@ impl Shader {
                 && passes & super::bitcode::opt::GUARDS != 0
             {
                 self.m.guard_material_work();
+            }
+            // One-wave compute groups as host groups of two (doubles Pascal GP104's
+            // 32-CTA/64-warp SM occupancy ceiling on 32-thread compute groups).
+            // Ported from recompdev/tequila 2dc2158 (GPL-3.0-or-later).
+            if let Some(threads) = self.threads
+                && !self.pixel
+                && self.mesh.is_none()
+                && self.geometry.is_none()
+                && self.wave_size.is_none()
+                && self.lds_dwords == 0
+                && self.lds.is_none()
+                && super::bitcode::opt::widen_32_groups()
+                && let Some(host) = self.m.widen_thread_groups(threads, self.group_base)
+            {
+                self.threads = Some(host);
+            }
+            // Loop-invariant group-uniform raw buffer reads staged once into LDS
+            // under Pascal/Ada/Blackwell occupancy ceilings.
+            // Ported from recompdev/tequila 2dc2158 (GPL-3.0-or-later).
+            if let Some(threads) = self.threads
+                && !self.pixel
+                && self.mesh.is_none()
+                && self.geometry.is_none()
+                && super::bitcode::lds_preload::run_lds_preload(
+                    &mut self.m,
+                    threads,
+                    &mut self.lds,
+                    &mut self.lds_dwords,
+                )
+                && passes & (super::bitcode::opt::DEAD | super::bitcode::opt::FOLD) != 0
+            {
+                self.m.optimise(passes & (super::bitcode::opt::DEAD | super::bitcode::opt::FOLD));
             }
             let used = self.m.usage();
             for (flag, used) in [

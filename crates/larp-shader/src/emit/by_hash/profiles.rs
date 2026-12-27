@@ -64,4 +64,8 @@
     (0x8cb27ccf2d50c606, OptProfile::Standard),
     (0x982f3cccd5c04294, OptProfile::Standard),
     (0x488b12f581b37bfc, OptProfile::Standard),
+
+    // --- Native Corner VS Balanced Pins (revert P8v2 AggressiveSinkRematWide regressions) ---
+    (0x0a2ea81ca59d6510, OptProfile::Balanced),
+    (0x5bd95fdec765c0d6, OptProfile::Balanced),
 ]

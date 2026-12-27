@@ -24,7 +24,7 @@
 
 use std::cell::Cell;
 use std::collections::{HashMap, HashSet};
-use std::sync::OnceLock;
+use std::sync::{Mutex, OnceLock};
 
 use super::{Attr, Bin, Const, Func, Module, Op, Term, Ty, TypeDef, V, for_each_operand, pred};
 use crate::emit::container::SigElement;
@@ -72,12 +72,31 @@ fn env_rule() -> &'static EnvRule {
 
 thread_local! {
     static FORCE: Cell<Option<bool>> = const { Cell::new(None) };
+    static FORCE_PHASE0_RLF: Cell<Option<bool>> = const { Cell::new(None) };
 }
 
 /// Temporarily overrides `LARP_NATIVE_CORNER_VS` on the current thread (for tests).
 #[cfg(test)]
 pub fn with_native_corner_vs<R>(on: bool, f: impl FnOnce() -> R) -> R {
     crate::with_translation_setting(&FORCE, Some(on), f)
+}
+
+/// Temporarily overrides `LARP_CORNER_VS_PHASE0_RLF` on the current thread (for tests).
+#[cfg(test)]
+pub fn with_phase0_rlf<R>(on: bool, f: impl FnOnce() -> R) -> R {
+    crate::with_translation_setting(&FORCE_PHASE0_RLF, Some(on), f)
+}
+
+/// `LARP_CORNER_VS_PHASE0_RLF` (default on; `0`, `off`, `false` disables):
+/// lowers multi-instance mesh shaders whose tainted `dx.op.waveReadLaneFirst.*`
+/// feeds `setMeshOutputCounts` in a uniform dominating prefix block via a
+/// `tid = 0` Phase-0 prefix before Phase A.
+pub fn phase0_rlf_enabled() -> bool {
+    if let Some(forced) = FORCE_PHASE0_RLF.get() {
+        return forced;
+    }
+    static ON: OnceLock<bool> = OnceLock::new();
+    *ON.get_or_init(|| crate::emit::lower::env_switch_on("LARP_CORNER_VS_PHASE0_RLF"))
 }
 
 /// Whether `LARP_NATIVE_CORNER_VS` asks to lower mesh shader `hash` to a native Corner VS.
@@ -105,6 +124,26 @@ pub enum SkipReason {
     MissingMeshOps,
     NoPositionOutput,
     RemapFailed,
+}
+
+fn skip_reasons_map() -> &'static Mutex<HashMap<u64, SkipReason>> {
+    static MAP: OnceLock<Mutex<HashMap<u64, SkipReason>>> = OnceLock::new();
+    MAP.get_or_init(|| Mutex::new(HashMap::new()))
+}
+
+/// Records the `SkipReason` for a mesh shader that stayed on `ms_6_6` during translation.
+pub(crate) fn record_skip_reason(hash: u64, reason: SkipReason) {
+    if hash == 0 {
+        return;
+    }
+    if let Ok(mut guard) = skip_reasons_map().lock() {
+        guard.insert(hash, reason);
+    }
+}
+
+/// Returns the recorded `SkipReason` for a mesh shader translated in this process (`None` if loaded from disk cache).
+pub fn skip_reason_for(hash: u64) -> Option<SkipReason> {
+    skip_reasons_map().lock().ok()?.get(&hash).copied()
 }
 
 impl Module {
@@ -241,11 +280,11 @@ impl Module {
         let mut tid_zero_insts: HashSet<u32> = HashSet::new();
         let mut gid_x_insts: HashSet<u32> = HashSet::new();
         let mut gid_zero_insts: HashSet<u32> = HashSet::new();
-        let mut wave_rlf_insts: Vec<(u32, V)> = Vec::new();
+        let mut wave_rlf_insts: Vec<(u32, V, usize)> = Vec::new();
         let mut prim_slots: Vec<(u32, u8, bool)> = Vec::new();
         let mut prim_slot_map: HashMap<(u32, u8), usize> = HashMap::new();
         let mut emit_indices_count = 0usize;
-        let mut set_counts_count = 0usize;
+        let mut set_counts_insts: Vec<u32> = Vec::new();
         let mut store_vtx_count = 0usize;
         let mut phase_a_roots: Vec<u32> = Vec::new();
 
@@ -287,7 +326,7 @@ impl Module {
                             if args.len() != 3 {
                                 return Err(SkipReason::UnsupportedOp("bad setMeshOutputCounts"));
                             }
-                            set_counts_count += 1;
+                            set_counts_insts.push(id);
                             phase_a_roots.push(id);
                         } else if name == "dx.op.emitIndices" {
                             if args.len() != 5 {
@@ -354,7 +393,7 @@ impl Module {
                             if args.len() != 2 {
                                 return Err(SkipReason::UnsupportedOp("bad waveReadLaneFirst"));
                             }
-                            wave_rlf_insts.push((id, args[1]));
+                            wave_rlf_insts.push((id, args[1], b));
                         } else if name.starts_with("dx.op.wave")
                             || name.starts_with("dx.op.quad")
                             || name.starts_with("dx.op.threadId.")
@@ -367,7 +406,7 @@ impl Module {
             }
         }
 
-        if emit_indices_count == 0 || set_counts_count == 0 || store_vtx_count == 0 {
+        if emit_indices_count == 0 || set_counts_insts.is_empty() || store_vtx_count == 0 {
             return Err(SkipReason::MissingMeshOps);
         }
 
@@ -403,24 +442,8 @@ impl Module {
             }
         }
 
-        let mut wave_rlf_set: HashSet<u32> = HashSet::with_capacity(wave_rlf_insts.len());
-        for (id, arg) in wave_rlf_insts {
-            if let V::Inst(src) = arg
-                && tainted[src as usize]
-            {
-                return Err(SkipReason::TaintedWaveRead);
-            }
-            wave_rlf_set.insert(id);
-        }
-
-        // Compute prefix-sharing eligibility on the original CFG:
-        // - `dom_all_rets[b]`: block `b` dominates every reachable return block, so `orig_to_a[b]`
-        //   strictly dominates `phase_a_exit` and all of Phase B.
-        // - `uniform_block[b]`: `b` is reached only along non-tid-dependent branches, so Phase A
-        //   and Phase B execute the exact same control-flow path through `b`.
-        // - `live_in_a[oid]`: `oid` is already needed in Phase A (backward slice from mesh count /
-        //   index / prim outputs and uniform branches), so sharing it into Phase B adds ZERO extra
-        //   work for dead/culled corners while avoiding duplicate meshlet-header loads in Phase B.
+        // Compute CFG dominance & uniformity on the original CFG (needed for both
+        // Phase-0 tainted WaveReadLaneFirst validation and Phase A -> B prefix sharing).
         let orig_rets: Vec<usize> = rpo
             .iter()
             .copied()
@@ -467,6 +490,15 @@ impl Module {
                 break;
             }
         }
+        let orig_dominates = |a: usize, mut b: usize| -> bool {
+            while b != a {
+                if b == 0 || b == usize::MAX {
+                    return false;
+                }
+                b = orig_idom[b];
+            }
+            true
+        };
         let mut dom_all_rets = vec![false; orig_n];
         let mut common_dom = orig_rets[0];
         for &rb in &orig_rets[1..] {
@@ -517,6 +549,166 @@ impl Module {
                 break;
             }
         }
+
+        let mut wave_rlf_set: HashSet<u32> = HashSet::with_capacity(wave_rlf_insts.len());
+        let mut tainted_rlfs: Vec<(u32, V, usize)> = Vec::new();
+        for (id, arg, blk) in wave_rlf_insts {
+            if let V::Inst(src) = arg
+                && tainted[src as usize]
+            {
+                tainted_rlfs.push((id, arg, blk));
+            } else {
+                wave_rlf_set.insert(id);
+            }
+        }
+
+        // Sound Phase-0 prefix planning for multi-instance mesh shaders:
+        // When every tainted `dx.op.waveReadLaneFirst.*` lies in a block
+        // dominating all returns (`dom_all_rets`) and feeds `setMeshOutputCounts`
+        // (which D3D12 guarantees is threadgroup-uniform -> identical to lane 0,
+        // `tid = 0`), and the prefix `0 -> ... -> p0_exit_orig` is a closed
+        // acyclic SESE subgraph (even if it contains internal `tid`-dependent
+        // diamonds like indirect-meshlet remapping, since Phase 0 evaluates the
+        // exact lane-0 `tid = 0` path through them!), clone `p0_rpo` with
+        // `tid = 0` before Phase A and substitute each tainted RLF with its
+        // Phase-0 SSA value in both Phase A and Phase B.
+        // (`uniform_block[b]` is still required for `shared_p0` value sharing.)
+        let mut tainted_rlf_set: HashSet<u32> = HashSet::new();
+        let mut p0_rpo: Vec<usize> = Vec::new();
+        let mut p0_exit_orig: usize = 0;
+        let mut p0_exit_last_idx: usize = 0;
+        let mut shared_p0 = vec![false; orig_inst_n];
+        if !tainted_rlfs.is_empty() {
+            if !phase0_rlf_enabled() {
+                return Err(SkipReason::TaintedWaveRead);
+            }
+            let mut set_counts_slice = vec![false; orig_inst_n];
+            let mut slice_work: Vec<u32> = Vec::new();
+            for &id in &set_counts_insts {
+                if !set_counts_slice[id as usize] {
+                    set_counts_slice[id as usize] = true;
+                    slice_work.push(id);
+                }
+            }
+            while let Some(id) = slice_work.pop() {
+                for_each_operand(&self.insts[id as usize].op, |v| {
+                    if let V::Inst(src) = v
+                        && !set_counts_slice[src as usize]
+                    {
+                        set_counts_slice[src as usize] = true;
+                        slice_work.push(src);
+                    }
+                });
+            }
+            for &(id, _, blk) in &tainted_rlfs {
+                if !(dom_all_rets[blk] && set_counts_slice[id as usize]) {
+                    return Err(SkipReason::TaintedWaveRead);
+                }
+                tainted_rlf_set.insert(id);
+            }
+            p0_exit_orig = tainted_rlfs
+                .iter()
+                .max_by_key(|&&(_, _, b)| rpo_num[b])
+                .unwrap()
+                .2;
+            let Some(last_idx) = self.blocks[p0_exit_orig]
+                .body
+                .iter()
+                .rposition(|id| tainted_rlf_set.contains(id))
+            else {
+                return Err(SkipReason::TaintedWaveRead);
+            };
+            p0_exit_last_idx = last_idx;
+
+            let mut p0_mask = vec![false; orig_n];
+            let mut p0_stack = vec![p0_exit_orig];
+            p0_mask[p0_exit_orig] = true;
+            while let Some(b) = p0_stack.pop() {
+                for &p in &preds[b] {
+                    if !reachable[p] {
+                        continue;
+                    }
+                    // Reject any loop/backedge into Phase-0 blocks (including p0_exit_orig).
+                    if rpo_num[p] >= rpo_num[b] {
+                        return Err(SkipReason::TaintedWaveRead);
+                    }
+                    if !p0_mask[p] {
+                        p0_mask[p] = true;
+                        p0_stack.push(p);
+                    }
+                }
+            }
+            if !p0_mask[0] || !tainted_rlfs.iter().all(|&(_, _, blk)| p0_mask[blk]) {
+                return Err(SkipReason::TaintedWaveRead);
+            }
+            for &b in &rpo {
+                if !p0_mask[b] {
+                    continue;
+                }
+                if b != p0_exit_orig {
+                    match self.blocks[b].term {
+                        Some(Term::Br(t)) if p0_mask[t] && rpo_num[t] > rpo_num[b] => {}
+                        Some(Term::CondBr(_, t, f))
+                            if p0_mask[t]
+                                && p0_mask[f]
+                                && rpo_num[t] > rpo_num[b]
+                                && rpo_num[f] > rpo_num[b] => {}
+                        _ => return Err(SkipReason::TaintedWaveRead),
+                    }
+                }
+                let body_end = if b == p0_exit_orig {
+                    p0_exit_last_idx + 1
+                } else {
+                    self.blocks[b].body.len()
+                };
+                for &oid in &self.blocks[b].body[..body_end] {
+                    if let Op::Call(f, _) = &self.insts[oid as usize].op {
+                        let name = self.funcs[*f as usize].name.as_str();
+                        if name == "dx.op.setMeshOutputCounts"
+                            || name == "dx.op.emitIndices"
+                            || name.starts_with("dx.op.storeVertexOutput.")
+                            || name.starts_with("dx.op.storePrimitiveOutput.")
+                        {
+                            return Err(SkipReason::TaintedWaveRead);
+                        }
+                    }
+                }
+                p0_rpo.push(b);
+            }
+            // Untainted instructions & PHIs in uniform Phase-0 blocks dominating
+            // `p0_exit_orig` are already computed along the exact same uniform
+            // control flow and strictly dominate Phase A and Phase B -> share them!
+            for &b in &p0_rpo {
+                if !(uniform_block[b] && orig_dominates(b, p0_exit_orig)) {
+                    continue;
+                }
+                for &oid in &self.blocks[b].phis {
+                    if !tainted[oid as usize] {
+                        shared_p0[oid as usize] = true;
+                    }
+                }
+                let body_end = if b == p0_exit_orig {
+                    p0_exit_last_idx + 1
+                } else {
+                    self.blocks[b].body.len()
+                };
+                for &oid in &self.blocks[b].body[..body_end] {
+                    if tainted[oid as usize]
+                        || tid_insts.contains(&oid)
+                        || tid_zero_insts.contains(&oid)
+                        || gid_x_insts.contains(&oid)
+                        || gid_zero_insts.contains(&oid)
+                        || wave_rlf_set.contains(&oid)
+                        || tainted_rlf_set.contains(&oid)
+                    {
+                        continue;
+                    }
+                    shared_p0[oid as usize] = true;
+                }
+            }
+        }
+
+        // Compute Phase A -> B prefix-sharing eligibility (`shared_b`).
         let mut live_in_a = vec![false; orig_inst_n];
         let mut work: Vec<u32> = Vec::new();
         for &id in &phase_a_roots {
@@ -550,12 +742,14 @@ impl Module {
                 continue;
             }
             for &oid in self.blocks[b].phis.iter().chain(self.blocks[b].body.iter()) {
-                if tainted[oid as usize]
+                if shared_p0[oid as usize]
+                    || tainted[oid as usize]
                     || !live_in_a[oid as usize]
                     || tid_insts.contains(&oid)
                     || tid_zero_insts.contains(&oid)
                     || gid_x_insts.contains(&oid)
                     || gid_zero_insts.contains(&oid)
+                    || tainted_rlf_set.contains(&oid)
                 {
                     continue;
                 }
@@ -614,10 +808,15 @@ impl Module {
 
         // Allocate new blocks:
         // 0: vs_entry
-        // 1..=rpo.len(): Phase A
+        // optional Phase 0 (tid = 0 uniform prefix for tainted WaveReadLaneFirst)
+        // Phase A: rpo.len() blocks
         // phase_a_exit, optional live_entry, cull_exit, live_ret
         // Phase B: rpo.len() blocks
         let vs_entry = self.new_block();
+        let mut orig_to_p0: Vec<Option<usize>> = vec![None; orig_n];
+        for &ob in &p0_rpo {
+            orig_to_p0[ob] = Some(self.new_block());
+        }
         let mut orig_to_a: Vec<Option<usize>> = vec![None; orig_n];
         for &ob in &rpo {
             orig_to_a[ob] = Some(self.new_block());
@@ -636,7 +835,126 @@ impl Module {
         let iid = self.call_dx_op(vs_entry, "loadInput.i32", i32t, Attr::ReadNone, 4, &[k1, k0, k0_8, undef_i32]);
         let prim_id = self.bin(vs_entry, Bin::UDiv, vid, k3);
         let corner = self.bin(vs_entry, Bin::URem, vid, k3);
-        self.terminate(vs_entry, Term::Br(orig_to_a[0].unwrap()));
+        let entry_next = if !p0_rpo.is_empty() {
+            orig_to_p0[0].unwrap()
+        } else {
+            orig_to_a[0].unwrap()
+        };
+        self.terminate(vs_entry, Term::Br(entry_next));
+
+        // === PHASE 0 (optional): clone uniform acyclic prefix with tid -> 0 ===
+        let mut map_p0: Vec<Option<V>> = vec![None; orig_inst_n];
+        let mut p0_rlf_val: Vec<Option<V>> = vec![None; orig_inst_n];
+        if !p0_rpo.is_empty() {
+            for &ob in &p0_rpo {
+                let nb = orig_to_p0[ob].unwrap();
+                for &oid in &orig_blocks[ob].phis {
+                    let p = self.phi(nb, orig_insts[oid as usize].ty);
+                    map_p0[oid as usize] = Some(p);
+                }
+            }
+            for &ob in &p0_rpo {
+                let nb = orig_to_p0[ob].unwrap();
+                let body_end = if ob == p0_exit_orig {
+                    p0_exit_last_idx + 1
+                } else {
+                    orig_blocks[ob].body.len()
+                };
+                for &oid in &orig_blocks[ob].body[..body_end] {
+                    if tid_insts.contains(&oid) || tid_zero_insts.contains(&oid) || gid_zero_insts.contains(&oid) {
+                        map_p0[oid as usize] = Some(k0);
+                        continue;
+                    }
+                    if gid_x_insts.contains(&oid) {
+                        map_p0[oid as usize] = Some(iid);
+                        continue;
+                    }
+                    if wave_rlf_set.contains(&oid) || tainted_rlf_set.contains(&oid) {
+                        let Op::Call(_, ref args) = orig_insts[oid as usize].op else { unreachable!() };
+                        let mapped = match args[1] {
+                            V::Inst(src) => map_p0[src as usize],
+                            other => Some(other),
+                        };
+                        let Some(v) = mapped else {
+                            restore(self);
+                            return Err(SkipReason::RemapFailed);
+                        };
+                        map_p0[oid as usize] = Some(v);
+                        if tainted_rlf_set.contains(&oid) {
+                            p0_rlf_val[oid as usize] = Some(v);
+                        }
+                        continue;
+                    }
+                    let Some(new_op) = Self::remap_op(&orig_insts[oid as usize].op, &map_p0, &orig_to_p0) else {
+                        restore(self);
+                        return Err(SkipReason::RemapFailed);
+                    };
+                    let new_v = self.push(nb, orig_insts[oid as usize].ty, new_op);
+                    map_p0[oid as usize] = Some(new_v);
+                }
+                if ob == p0_exit_orig {
+                    self.terminate(nb, Term::Br(orig_to_a[0].unwrap()));
+                } else {
+                    match orig_blocks[ob].term {
+                        Some(Term::Br(t)) => self.terminate(nb, Term::Br(orig_to_p0[t].unwrap())),
+                        Some(Term::CondBr(c, t, f)) => {
+                            let rc = match c {
+                                V::Inst(src) => map_p0[src as usize],
+                                other => Some(other),
+                            };
+                            let Some(rc) = rc else {
+                                restore(self);
+                                return Err(SkipReason::RemapFailed);
+                            };
+                            self.terminate(
+                                nb,
+                                Term::CondBr(rc, orig_to_p0[t].unwrap(), orig_to_p0[f].unwrap()),
+                            );
+                        }
+                        _ => {
+                            restore(self);
+                            return Err(SkipReason::RemapFailed);
+                        }
+                    }
+                }
+            }
+            for &ob in &p0_rpo {
+                for &oid in &orig_blocks[ob].phis {
+                    let Some(new_phi) = map_p0[oid as usize] else { continue };
+                    let Some(Op::Phi(arms)) = Self::remap_op(&orig_insts[oid as usize].op, &map_p0, &orig_to_p0) else {
+                        restore(self);
+                        return Err(SkipReason::RemapFailed);
+                    };
+                    self.set_phi(new_phi, arms);
+                }
+            }
+            // In multi-instance mesh shaders, the tainted RLF operand (`total_verts` /
+            // `total_prims`, e.g. a PHI defined in the same block as `WaveReadLaneFirst`)
+            // must equal lane-0's value for all live threads (otherwise the console shader
+            // itself would emit garbage VGPRs as vertex indices/outputs). Substituting it
+            // with `p0_rlf_val` in Phase A and Phase B unifies `tid < arg` with
+            // `tid < rlf` so `prune_dead_phi_arms` + DCE eliminate the dead vertex-shading
+            // body from Phase A and drop redundant count math from Phase A/B.
+            for &(rlf_id, arg, blk) in &tainted_rlfs {
+                if let V::Inst(arg_id) = arg
+                    && !tid_insts.contains(&arg_id)
+                    && !shared_p0[arg_id as usize]
+                    && p0_rlf_val[arg_id as usize].is_none()
+                    && let Some(val) = p0_rlf_val[rlf_id as usize]
+                {
+                    let body_end = if blk == p0_exit_orig {
+                        p0_exit_last_idx + 1
+                    } else {
+                        orig_blocks[blk].body.len()
+                    };
+                    let in_same_blk = orig_blocks[blk].phis.contains(&arg_id)
+                        || orig_blocks[blk].body[..body_end].contains(&arg_id);
+                    if in_same_blk {
+                        p0_rlf_val[arg_id as usize] = Some(val);
+                    }
+                }
+            }
+        }
 
         // === PHASE A: clone CFG with tid -> prim_id, drop storeVertexOutput, track (pc, cv, lv, prims) ===
         let mut map_a: Vec<Option<V>> = vec![None; orig_inst_n];
@@ -654,6 +972,14 @@ impl Module {
         for &ob in &rpo {
             let nb = orig_to_a[ob].unwrap();
             for &oid in &orig_blocks[ob].phis {
+                if let Some(v) = p0_rlf_val[oid as usize] {
+                    map_a[oid as usize] = Some(v);
+                    continue;
+                }
+                if shared_p0[oid as usize] {
+                    map_a[oid as usize] = map_p0[oid as usize];
+                    continue;
+                }
                 let p = self.phi(nb, orig_insts[oid as usize].ty);
                 map_a[oid as usize] = Some(p);
             }
@@ -683,6 +1009,14 @@ impl Module {
             let (mut st_pc, mut st_cv, mut st_lv) = in_state_a[ob];
             let mut st_prim = in_prim_a[ob].clone();
             for &oid in &orig_blocks[ob].body {
+                if let Some(v) = p0_rlf_val[oid as usize] {
+                    map_a[oid as usize] = Some(v);
+                    continue;
+                }
+                if shared_p0[oid as usize] {
+                    map_a[oid as usize] = map_p0[oid as usize];
+                    continue;
+                }
                 if tid_insts.contains(&oid) {
                     map_a[oid as usize] = Some(prim_id);
                     continue;
@@ -801,6 +1135,9 @@ impl Module {
         // Pass A3: populate all Phase A PHIs and state PHIs.
         for &ob in &rpo {
             for &oid in &orig_blocks[ob].phis {
+                if p0_rlf_val[oid as usize].is_some() || shared_p0[oid as usize] {
+                    continue;
+                }
                 let Some(new_phi) = map_a[oid as usize] else { continue };
                 let Some(Op::Phi(arms)) = Self::remap_op(&orig_insts[oid as usize].op, &map_a, &orig_to_a) else {
                     restore(self);
@@ -930,6 +1267,14 @@ impl Module {
         for &ob in &rpo {
             let nb = orig_to_b[ob].unwrap();
             for &oid in &orig_blocks[ob].phis {
+                if let Some(v) = p0_rlf_val[oid as usize] {
+                    map_b[oid as usize] = Some(v);
+                    continue;
+                }
+                if shared_p0[oid as usize] {
+                    map_b[oid as usize] = map_p0[oid as usize];
+                    continue;
+                }
                 if shared_b[oid as usize] {
                     map_b[oid as usize] = map_a[oid as usize];
                     continue;
@@ -948,6 +1293,14 @@ impl Module {
             let nb = orig_to_b[ob].unwrap();
             let mut wrote = in_wrote_b[ob];
             for &oid in &orig_blocks[ob].body {
+                if let Some(v) = p0_rlf_val[oid as usize] {
+                    map_b[oid as usize] = Some(v);
+                    continue;
+                }
+                if shared_p0[oid as usize] {
+                    map_b[oid as usize] = map_p0[oid as usize];
+                    continue;
+                }
                 if shared_b[oid as usize] {
                     map_b[oid as usize] = map_a[oid as usize];
                     continue;
@@ -1043,7 +1396,7 @@ impl Module {
 
         for &ob in &rpo {
             for &oid in &orig_blocks[ob].phis {
-                if shared_b[oid as usize] {
+                if p0_rlf_val[oid as usize].is_some() || shared_p0[oid as usize] || shared_b[oid as usize] {
                     continue;
                 }
                 let Some(new_phi) = map_b[oid as usize] else { continue };
@@ -1107,20 +1460,49 @@ impl Module {
         matches!(v, V::Const(c) if matches!(self.consts.get(c as usize), Some((_, Const::Undef))))
     }
 
-    fn learn_bool_fact(&self, v: V, holds: bool, out: &mut HashMap<u32, bool>, depth: u32) {
+    fn canon_cmp(&self, v: V) -> Option<((u8, V, V), bool)> {
+        let V::Inst(ci) = v else { return None };
+        let Op::Cmp(p, a, b) = self.insts[ci as usize].op else { return None };
+        let pair = match p {
+            pred::EQ => ((pred::EQ, a.min(b), a.max(b)), false),
+            pred::NE => ((pred::EQ, a.min(b), a.max(b)), true),
+            pred::IULT => ((pred::IULT, a, b), false),
+            pred::IUGT => ((pred::IULT, b, a), false),
+            pred::IUGE => ((pred::IULT, a, b), true),
+            pred::IULE => ((pred::IULT, b, a), true),
+            pred::SLT => ((pred::SLT, a, b), false),
+            pred::SGT => ((pred::SLT, b, a), false),
+            pred::SGE => ((pred::SLT, a, b), true),
+            pred::SLE => ((pred::SLT, b, a), true),
+            _ => return None,
+        };
+        Some(pair)
+    }
+
+    fn learn_bool_fact(
+        &self,
+        v: V,
+        holds: bool,
+        out: &mut HashMap<u32, bool>,
+        out_cmp: &mut HashMap<(u8, V, V), bool>,
+        depth: u32,
+    ) {
         let V::Inst(ci) = v else { return };
         out.insert(ci, holds);
+        if let Some((key, neg)) = self.canon_cmp(v) {
+            out_cmp.insert(key, holds ^ neg);
+        }
         if depth == 0 {
             return;
         }
         match self.insts[ci as usize].op {
             Op::Bin(Bin::And, a, b) if holds => {
-                self.learn_bool_fact(a, true, out, depth - 1);
-                self.learn_bool_fact(b, true, out, depth - 1);
+                self.learn_bool_fact(a, true, out, out_cmp, depth - 1);
+                self.learn_bool_fact(b, true, out, out_cmp, depth - 1);
             }
             Op::Bin(Bin::Or, a, b) if !holds => {
-                self.learn_bool_fact(a, false, out, depth - 1);
-                self.learn_bool_fact(b, false, out, depth - 1);
+                self.learn_bool_fact(a, false, out, out_cmp, depth - 1);
+                self.learn_bool_fact(b, false, out, out_cmp, depth - 1);
             }
             Op::Bin(Bin::Xor, a, b) => {
                 let (x, k) = match (self.int_k(a), self.int_k(b)) {
@@ -1128,25 +1510,25 @@ impl Module {
                     (Some((1, k)), None) => (b, k),
                     _ => return,
                 };
-                self.learn_bool_fact(x, holds != (k != 0), out, depth - 1);
+                self.learn_bool_fact(x, holds != (k != 0), out, out_cmp, depth - 1);
             }
             Op::Select(c, t, f) if matches!(self.types[self.insts[ci as usize].ty.0 as usize], TypeDef::Int(1)) => {
                 let kt = self.int_k(t).map(|k| k.1);
                 let kf = self.int_k(f).map(|k| k.1);
                 if holds {
                     if kt == Some(0) {
-                        self.learn_bool_fact(c, false, out, depth - 1);
-                        self.learn_bool_fact(f, true, out, depth - 1);
+                        self.learn_bool_fact(c, false, out, out_cmp, depth - 1);
+                        self.learn_bool_fact(f, true, out, out_cmp, depth - 1);
                     } else if kf == Some(0) {
-                        self.learn_bool_fact(c, true, out, depth - 1);
-                        self.learn_bool_fact(t, true, out, depth - 1);
+                        self.learn_bool_fact(c, true, out, out_cmp, depth - 1);
+                        self.learn_bool_fact(t, true, out, out_cmp, depth - 1);
                     }
                 } else if kt == Some(1) {
-                    self.learn_bool_fact(c, false, out, depth - 1);
-                    self.learn_bool_fact(f, false, out, depth - 1);
+                    self.learn_bool_fact(c, false, out, out_cmp, depth - 1);
+                    self.learn_bool_fact(f, false, out, out_cmp, depth - 1);
                 } else if kf == Some(1) {
-                    self.learn_bool_fact(c, true, out, depth - 1);
-                    self.learn_bool_fact(t, false, out, depth - 1);
+                    self.learn_bool_fact(c, true, out, out_cmp, depth - 1);
+                    self.learn_bool_fact(t, false, out, out_cmp, depth - 1);
                 }
             }
             _ => {}
@@ -1204,9 +1586,11 @@ impl Module {
             }
         }
         let mut known: Vec<HashMap<u32, bool>> = vec![HashMap::new(); n];
+        let mut known_cmp: Vec<HashMap<(u8, V, V), bool>> = vec![HashMap::new(); n];
         for &b in &rpo {
             if b != 0 && idom[b] != usize::MAX {
                 known[b] = known[idom[b]].clone();
+                known_cmp[b] = known_cmp[idom[b]].clone();
             }
             if let [p] = preds[b][..]
                 && reachable[p]
@@ -1214,8 +1598,10 @@ impl Module {
                 && t != f
             {
                 let mut cur = std::mem::take(&mut known[b]);
-                self.learn_bool_fact(c, b == t, &mut cur, 8);
+                let mut cur_cmp = std::mem::take(&mut known_cmp[b]);
+                self.learn_bool_fact(c, b == t, &mut cur, &mut cur_cmp, 8);
                 known[b] = cur;
+                known_cmp[b] = cur_cmp;
             }
         }
         let mut uses: Vec<Vec<usize>> = vec![Vec::new(); self.insts.len()];
@@ -1272,11 +1658,23 @@ impl Module {
                 } else {
                     continue;
                 };
-                if uses[pid as usize].iter().all(|&ub| known[ub].get(&cond_id) == Some(&true)) {
+                let cond_canon = self.canon_cmp(V::Inst(cond_id));
+                let known_cond = |ub: usize| -> Option<bool> {
+                    if let Some(&h) = known[ub].get(&cond_id) {
+                        return Some(h);
+                    }
+                    if let Some((key, neg)) = cond_canon
+                        && let Some(&h) = known_cmp[ub].get(&key)
+                    {
+                        return Some(h ^ neg);
+                    }
+                    None
+                };
+                if uses[pid as usize].iter().all(|&ub| known_cond(ub) == Some(true)) {
                     if !self.is_undef_v(v_f) {
                         rewrites.push((pid, f_idx, self.insts[pid as usize].ty));
                     }
-                } else if uses[pid as usize].iter().all(|&ub| known[ub].get(&cond_id) == Some(&false))
+                } else if uses[pid as usize].iter().all(|&ub| known_cond(ub) == Some(false))
                     && !self.is_undef_v(v_t)
                 {
                     rewrites.push((pid, t_idx, self.insts[pid as usize].ty));
@@ -1497,6 +1895,325 @@ mod tests {
         assert_eq!(verts, 64 * 3);
         let mut validator = Validator::load(Validator::default_path().as_deref()).unwrap();
         validator.validate(&mut dxil).expect("per-primitive native corner VS must pass dxil.dll validation");
+    }
+
+    #[test]
+    fn lowers_multi_instance_tainted_wave_rlf_via_phase0() {
+        let mut s = Shader::new(false);
+        s.mesh = Some(Mesh {
+            max_vertices: 128,
+            max_primitives: 128,
+            topology: 2,
+        });
+        s.threads = Some([128, 1, 1]);
+        s.outputs.push(SigElement {
+            name: "SV_Position".into(),
+            index: 0,
+            kind: 3,
+            comp: 9,
+            interp: 4,
+            row: Some(0),
+            col: 0,
+            cols: 4,
+            usage: 0b1111,
+            half: false,
+        });
+        let b0 = s.entry;
+        let k0 = s.m.i32(0);
+        let k1 = s.m.i32(1);
+        let k2 = s.m.i32(2);
+        let k3 = s.m.i32(3);
+        let k0_8 = s.m.i8(0);
+        let k1_8 = s.m.i8(1);
+        let k2_8 = s.m.i8(2);
+        let k3_8 = s.m.i8(3);
+        let void = s.t.void;
+        let tid = s.op(b0, "flattenedThreadIdInGroup.i32", Attr::ReadNone, s.t.i32, 96, &[]);
+        let gid = s.op(b0, "groupId.i32", Attr::ReadNone, s.t.i32, 94, &[k0]);
+        // Uniform branch (mimics multi-instance mode toggle in GTA VI mesh shaders)
+        let is_single = s.m.cmp(b0, pred::EQ, gid, k0);
+        let b_multi = s.m.new_block();
+        let b_single = s.m.new_block();
+        let b_merge = s.m.new_block();
+        s.m.terminate(b0, Term::CondBr(is_single, b_single, b_multi));
+
+        // Multi-instance arm computes tid-tainted counts (collapses to tid=0 in Phase 0)
+        let inst_idx = s.m.bin(b_multi, Bin::UDiv, tid, k3);
+        let vc_multi = s.m.bin(b_multi, Bin::Add, k3, inst_idx);
+        let pc_multi = s.m.bin(b_multi, Bin::Add, k1, inst_idx);
+        s.m.terminate(b_multi, Term::Br(b_merge));
+        s.m.terminate(b_single, Term::Br(b_merge));
+
+        let vc_phi = s.m.phi(b_merge, s.t.i32);
+        s.m.set_phi(vc_phi, vec![(vc_multi, b_multi), (k3, b_single)]);
+        let pc_phi = s.m.phi(b_merge, s.t.i32);
+        s.m.set_phi(pc_phi, vec![(pc_multi, b_multi), (k1, b_single)]);
+        // Tainted WaveReadLaneFirst feeding setMeshOutputCounts in uniform dominating block
+        let vc_u = s.op(b_merge, "waveReadLaneFirst.i32", Attr::NoUnwind, s.t.i32, 118, &[vc_phi]);
+        let pc_u = s.op(b_merge, "waveReadLaneFirst.i32", Attr::NoUnwind, s.t.i32, 118, &[pc_phi]);
+        s.op(b_merge, "setMeshOutputCounts", Attr::NoUnwind, void, 168, &[vc_u, pc_u]);
+
+        let emit_ok = s.m.cmp(b_merge, pred::IULT, tid, pc_u);
+        let b_emit = s.m.new_block();
+        let b_after = s.m.new_block();
+        s.m.terminate(b_merge, Term::CondBr(emit_ok, b_emit, b_after));
+        s.op(b_emit, "emitIndices", Attr::NoUnwind, void, 169, &[tid, k0, k1, k2]);
+        s.m.terminate(b_emit, Term::Br(b_after));
+        let vtx_ok = s.m.cmp(b_after, pred::IULT, tid, vc_u);
+        let b_vtx = s.m.new_block();
+        let b_ret = s.m.new_block();
+        s.m.terminate(b_after, Term::CondBr(vtx_ok, b_vtx, b_ret));
+        let x = s.m.cast(b_vtx, super::super::Cast::UiToFp, tid, s.t.f32);
+        let f1 = s.m.f32(1.0f32.to_bits());
+        s.op(b_vtx, "storeVertexOutput.f32", Attr::NoUnwind, void, 171, &[k0, k0, k0_8, x, tid]);
+        s.op(b_vtx, "storeVertexOutput.f32", Attr::NoUnwind, void, 171, &[k0, k0, k1_8, f1, tid]);
+        s.op(b_vtx, "storeVertexOutput.f32", Attr::NoUnwind, void, 171, &[k0, k0, k2_8, f1, tid]);
+        s.op(b_vtx, "storeVertexOutput.f32", Attr::NoUnwind, void, 171, &[k0, k0, k3_8, f1, tid]);
+        s.m.terminate(b_vtx, Term::Br(b_ret));
+        s.m.terminate(b_ret, Term::Ret);
+
+        let (mut dxil, verts) = with_native_corner_vs(true, || {
+            with_phase0_rlf(true, || s.finish_with_corner())
+        });
+        assert_eq!(verts, 128 * 3);
+        let mut validator = Validator::load(Validator::default_path().as_deref()).unwrap();
+        validator
+            .validate(&mut dxil)
+            .expect("Phase-0 WaveReadLaneFirst corner VS must pass dxil.dll validation");
+    }
+
+    #[test]
+    fn lowers_phase0_rlf_after_tainted_sese_diamond() {
+        let mut s = Shader::new(false);
+        s.mesh = Some(Mesh {
+            max_vertices: 128,
+            max_primitives: 128,
+            topology: 2,
+        });
+        s.threads = Some([128, 1, 1]);
+        s.outputs.push(SigElement {
+            name: "SV_Position".into(),
+            index: 0,
+            kind: 3,
+            comp: 9,
+            interp: 4,
+            row: Some(0),
+            col: 0,
+            cols: 4,
+            usage: 0b1111,
+            half: false,
+        });
+        let b0 = s.entry;
+        let k0 = s.m.i32(0);
+        let k1 = s.m.i32(1);
+        let k2 = s.m.i32(2);
+        let k3 = s.m.i32(3);
+        let k0_8 = s.m.i8(0);
+        let k1_8 = s.m.i8(1);
+        let k2_8 = s.m.i8(2);
+        let k3_8 = s.m.i8(3);
+        let void = s.t.void;
+        let tid = s.op(b0, "flattenedThreadIdInGroup.i32", Attr::ReadNone, s.t.i32, 96, &[]);
+        // Tainted internal SESE diamond (like GTA VI indirect-meshlet remap `%169`)
+        let t_cond = s.m.cmp(b0, pred::IULT, tid, k2);
+        let b_a = s.m.new_block();
+        let b_b = s.m.new_block();
+        let b_merge = s.m.new_block();
+        s.m.terminate(b0, Term::CondBr(t_cond, b_a, b_b));
+        let va = s.m.bin(b_a, Bin::Add, tid, k3);
+        s.m.terminate(b_a, Term::Br(b_merge));
+        let vb = s.m.bin(b_b, Bin::Add, tid, k1);
+        s.m.terminate(b_b, Term::Br(b_merge));
+        let vc_phi = s.m.phi(b_merge, s.t.i32);
+        s.m.set_phi(vc_phi, vec![(va, b_a), (vb, b_b)]);
+        let vc_u = s.op(b_merge, "waveReadLaneFirst.i32", Attr::NoUnwind, s.t.i32, 118, &[vc_phi]);
+        s.op(b_merge, "setMeshOutputCounts", Attr::NoUnwind, void, 168, &[vc_u, k1]);
+        let emit_ok = s.m.cmp(b_merge, pred::IULT, tid, k1);
+        let b_emit = s.m.new_block();
+        let b_after = s.m.new_block();
+        s.m.terminate(b_merge, Term::CondBr(emit_ok, b_emit, b_after));
+        s.op(b_emit, "emitIndices", Attr::NoUnwind, void, 169, &[tid, k0, k1, k2]);
+        s.m.terminate(b_emit, Term::Br(b_after));
+        let x = s.m.cast(b_after, super::super::Cast::UiToFp, tid, s.t.f32);
+        let f1 = s.m.f32(1.0f32.to_bits());
+        s.op(b_after, "storeVertexOutput.f32", Attr::NoUnwind, void, 171, &[k0, k0, k0_8, x, tid]);
+        s.op(b_after, "storeVertexOutput.f32", Attr::NoUnwind, void, 171, &[k0, k0, k1_8, f1, tid]);
+        s.op(b_after, "storeVertexOutput.f32", Attr::NoUnwind, void, 171, &[k0, k0, k2_8, f1, tid]);
+        s.op(b_after, "storeVertexOutput.f32", Attr::NoUnwind, void, 171, &[k0, k0, k3_8, f1, tid]);
+        s.m.terminate(b_after, Term::Ret);
+
+        let (mut dxil, verts) = with_native_corner_vs(true, || {
+            with_phase0_rlf(true, || s.finish_with_corner())
+        });
+        assert_eq!(verts, 128 * 3);
+        let mut validator = Validator::load(Validator::default_path().as_deref()).unwrap();
+        validator
+            .validate(&mut dxil)
+            .expect("Phase-0 RLF after tainted SESE diamond must pass dxil.dll validation");
+    }
+
+    #[test]
+    fn prunes_phase_a_dead_vertex_phi_arm_across_swapped_ugt_and_folds_umul_zero() {
+        let mut s = Shader::new(false);
+        s.mesh = Some(Mesh {
+            max_vertices: 128,
+            max_primitives: 128,
+            topology: 2,
+        });
+        s.threads = Some([128, 1, 1]);
+        s.outputs.push(SigElement {
+            name: "SV_Position".into(),
+            index: 0,
+            kind: 3,
+            comp: 9,
+            interp: 4,
+            row: Some(0),
+            col: 0,
+            cols: 4,
+            usage: 0b1111,
+            half: false,
+        });
+        let b0 = s.entry;
+        let k0 = s.m.i32(0);
+        let k1 = s.m.i32(1);
+        let k2 = s.m.i32(2);
+        let k3 = s.m.i32(3);
+        let k0_8 = s.m.i8(0);
+        let k1_8 = s.m.i8(1);
+        let k2_8 = s.m.i8(2);
+        let k3_8 = s.m.i8(3);
+        let void = s.t.void;
+        let tid = s.op(b0, "flattenedThreadIdInGroup.i32", Attr::ReadNone, s.t.i32, 96, &[]);
+        let gid = s.op(b0, "groupId.i32", Attr::ReadNone, s.t.i32, 94, &[k0]);
+        // Simulate GFX10 reciprocal division via UMul(tid, rcp): folds to 0 in Phase 0!
+        let f_gid = s.m.cast(b0, super::super::Cast::UiToFp, gid, s.t.f32);
+        let f1 = s.m.f32(1.0f32.to_bits());
+        let rcp = s.m.bin(b0, Bin::SDiv, f1, f_gid);
+        let rcp_i = s.m.cast(b0, super::super::Cast::FpToUi, rcp, s.t.i32);
+        let pair_ty = s.m.named_struct("dx.types.twoi32", vec![s.t.i32, s.t.i32]);
+        let umul = s.op(b0, "binaryWithTwoOuts.i32", Attr::ReadNone, pair_ty, 42, &[tid, rcp_i]);
+        let inst = s.m.extract(b0, umul, 0);
+        let pc_tainted = s.m.bin(b0, Bin::Add, k1, inst);
+        let pc_u = s.op(b0, "waveReadLaneFirst.i32", Attr::NoUnwind, s.t.i32, 118, &[pc_tainted]);
+
+        // Vertex section computes a heavy float value (bitcast to i32) into a VGPR reused below.
+        let vtx_cond = s.m.cmp(b0, pred::IULT, tid, k3);
+        let b_vtx = s.m.new_block();
+        let b_novtx = s.m.new_block();
+        let b_join_vtx = s.m.new_block();
+        s.m.terminate(b0, Term::CondBr(vtx_cond, b_vtx, b_novtx));
+        let vx = s.m.cast(b_vtx, super::super::Cast::UiToFp, tid, s.t.f32);
+        let v_heavy = s.m.bin(b_vtx, Bin::Add, vx, f1);
+        let v_bits = s.m.cast(b_vtx, super::super::Cast::Bitcast, v_heavy, s.t.i32);
+        s.m.terminate(b_vtx, Term::Br(b_join_vtx));
+        s.m.terminate(b_novtx, Term::Br(b_join_vtx));
+
+        let reused_vgpr = s.m.phi(b_join_vtx, s.t.i32);
+        s.m.set_phi(reused_vgpr, vec![(v_bits, b_vtx), (k0, b_novtx)]);
+        // Prim section tests `IULT(tid, pc_tainted)` while emitIndices tests swapped `IUGT(pc_u, tid)`!
+        let prim_cond = s.m.cmp(b_join_vtx, pred::IULT, tid, pc_tainted);
+        let b_prim = s.m.new_block();
+        let b_noprim = s.m.new_block();
+        let b_join_prim = s.m.new_block();
+        s.m.terminate(b_join_vtx, Term::CondBr(prim_cond, b_prim, b_noprim));
+        let idx_val = s.m.bin(b_prim, Bin::Add, k0, k1);
+        s.m.terminate(b_prim, Term::Br(b_join_prim));
+        s.m.terminate(b_noprim, Term::Br(b_join_prim));
+
+        let tri_phi = s.m.phi(b_join_prim, s.t.i32);
+        s.m.set_phi(tri_phi, vec![(idx_val, b_prim), (reused_vgpr, b_noprim)]);
+        s.op(b_join_prim, "setMeshOutputCounts", Attr::NoUnwind, void, 168, &[k3, pc_u]);
+        // Swapped `IUGT(pc_u, tid)` guards emitIndices — must prune `reused_vgpr` from `tri_phi`!
+        let emit_cond = s.m.cmp(b_join_prim, pred::IUGT, pc_u, tid);
+        let b_emit = s.m.new_block();
+        let b_after = s.m.new_block();
+        s.m.terminate(b_join_prim, Term::CondBr(emit_cond, b_emit, b_after));
+        s.op(b_emit, "emitIndices", Attr::NoUnwind, void, 169, &[tid, k0, tri_phi, k2]);
+        s.m.terminate(b_emit, Term::Br(b_after));
+        let out_f = s.m.cast(b_after, super::super::Cast::Bitcast, reused_vgpr, s.t.f32);
+        s.op(b_after, "storeVertexOutput.f32", Attr::NoUnwind, void, 171, &[k0, k0, k0_8, out_f, tid]);
+        s.op(b_after, "storeVertexOutput.f32", Attr::NoUnwind, void, 171, &[k0, k0, k1_8, f1, tid]);
+        s.op(b_after, "storeVertexOutput.f32", Attr::NoUnwind, void, 171, &[k0, k0, k2_8, f1, tid]);
+        s.op(b_after, "storeVertexOutput.f32", Attr::NoUnwind, void, 171, &[k0, k0, k3_8, f1, tid]);
+        s.m.terminate(b_after, Term::Ret);
+
+        let (mut dxil, verts) = with_native_corner_vs(true, || {
+            with_phase0_rlf(true, || s.finish_with_corner())
+        });
+        assert_eq!(verts, 128 * 3);
+        let mut validator = Validator::load(Validator::default_path().as_deref()).unwrap();
+        validator
+            .validate(&mut dxil)
+            .expect("pruned Phase-A corner VS must pass dxil.dll validation");
+    }
+
+    #[test]
+    fn rejects_tainted_wave_rlf_outside_set_counts_or_non_uniform() {
+        let build = |in_non_uniform: bool| {
+            let mut s = Shader::new(false);
+            s.mesh = Some(Mesh {
+                max_vertices: 64,
+                max_primitives: 64,
+                topology: 2,
+            });
+            s.threads = Some([64, 1, 1]);
+            s.outputs.push(SigElement {
+                name: "SV_Position".into(),
+                index: 0,
+                kind: 3,
+                comp: 9,
+                interp: 4,
+                row: Some(0),
+                col: 0,
+                cols: 4,
+                usage: 0b1111,
+                half: false,
+            });
+            let b0 = s.entry;
+            let k0 = s.m.i32(0);
+            let k1 = s.m.i32(1);
+            let k2 = s.m.i32(2);
+            let k3 = s.m.i32(3);
+            let k0_8 = s.m.i8(0);
+            let void = s.t.void;
+            let tid = s.op(b0, "flattenedThreadIdInGroup.i32", Attr::ReadNone, s.t.i32, 96, &[]);
+            if in_non_uniform {
+                let cond = s.m.cmp(b0, pred::IULT, tid, k3);
+                let b_t = s.m.new_block();
+                let b_f = s.m.new_block();
+                s.m.terminate(b0, Term::CondBr(cond, b_t, b_f));
+                let bad = s.op(b_t, "waveReadLaneFirst.i32", Attr::NoUnwind, s.t.i32, 118, &[tid]);
+                s.op(b_t, "setMeshOutputCounts", Attr::NoUnwind, void, 168, &[bad, k1]);
+                s.op(b_t, "emitIndices", Attr::NoUnwind, void, 169, &[tid, k0, k1, k2]);
+                let f1 = s.m.f32(1.0f32.to_bits());
+                s.op(b_t, "storeVertexOutput.f32", Attr::NoUnwind, void, 171, &[k0, k0, k0_8, f1, tid]);
+                s.m.terminate(b_t, Term::Ret);
+                s.m.terminate(b_f, Term::Ret);
+            } else {
+                // Tainted waveReadLaneFirst NOT feeding setMeshOutputCounts (only vertex math)
+                let bad = s.op(b0, "waveReadLaneFirst.i32", Attr::NoUnwind, s.t.i32, 118, &[tid]);
+                s.op(b0, "setMeshOutputCounts", Attr::NoUnwind, void, 168, &[k3, k1]);
+                s.op(b0, "emitIndices", Attr::NoUnwind, void, 169, &[tid, k0, k1, k2]);
+                let x = s.m.cast(b0, super::super::Cast::UiToFp, bad, s.t.f32);
+                s.op(b0, "storeVertexOutput.f32", Attr::NoUnwind, void, 171, &[k0, k0, k0_8, x, tid]);
+                s.m.terminate(b0, Term::Ret);
+            }
+            s
+        };
+        for in_non_uniform in [false, true] {
+            let mut s = build(in_non_uniform);
+            let res = with_phase0_rlf(true, || {
+                s.m.try_lower_mesh_to_corner_vs(
+                    [64, 1, 1],
+                    2,
+                    64,
+                    &mut s.inputs,
+                    &mut s.outputs,
+                    &s.prims,
+                )
+            });
+            assert_eq!(res, Err(SkipReason::TaintedWaveRead));
+        }
     }
 
     #[test]

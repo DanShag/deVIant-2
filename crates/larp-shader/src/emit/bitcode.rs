@@ -9,9 +9,11 @@ use std::collections::{HashMap, HashSet};
 use std::hash::{BuildHasherDefault, Hasher};
 
 pub mod corner_vs;
+pub(crate) mod lds_preload;
 pub mod loops;
 pub mod opt;
 mod pairs;
+pub(crate) mod reuse;
 
 /// Fast, deterministic non-cryptographic hasher (FxHash) for internal lookup
 /// tables that are never iterated (so output ordering never depends on hashes).

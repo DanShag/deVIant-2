@@ -1711,14 +1711,14 @@ impl HostPipeline {
         // When `LARP_NATIVE_CORNER_VS` lowered a non-replaced mesh stage directly into a
         // `vs_6_6` Corner VS, bind stage 0 with VERTEX visibility and build a native
         // Graphics `VS + PS` PSO (full 64-DW root budget, bypassing `meshemu` proxy).
-        let native_corner_vertices = mesh
+        let mut native_corner_vertices = mesh
             .and_then(|ms| translation(ms, false, fallback, lean.of(0)))
             .filter(|t| !t.replaced)
             .map_or(0, |t| t.host.corner_vertices);
         if native_corner_vertices != 0 {
             stages[0].1 = D3D12_SHADER_VISIBILITY_VERTEX;
         }
-        let hw_mesh = mesh.is_some() && native_corner_vertices == 0;
+        let mut hw_mesh = mesh.is_some() && native_corner_vertices == 0;
         let mut can_fallback = false;
         for (i, &(s, _, masked)) in stages.iter().enumerate() {
             let selected = translation(s, masked, fallback, lean.of(i))?;
@@ -1733,10 +1733,11 @@ impl HostPipeline {
             tracing::warn!(?shaders, "host pipeline: shader DXIL unavailable");
             return None;
         }
-        // Guard `link_mesh` on native Corner VS: stage 0 is already lowered to
-        // `vs_6_6` (VS+PS PSO), where D3D12 matches VS OSG1 to PS ISG1 natively
-        // and re-translating `ms.container` could trip `linked != original.host`.
-        if let Some(ms) = mesh.filter(|_| dxils.len() == 2 && native_corner_vertices == 0) {
+        // Oversized mesh stages cache a depth-only form (`OSG1 = SV_Position`); link them
+        // against the color pixel signature for BOTH hw_mesh and native Corner VS pipelines.
+        // If a color-linked mesh could not lower to Corner VS while depth-only did, cleanly
+        // demote this PSO to `hw_mesh` (`meshemu` proxy) rather than refusing it.
+        if let Some(ms) = mesh.filter(|_| dxils.len() == 2) {
             let original = translation(ms, false, fallback, lean.of(0))?;
             if !original.replaced && !ms.container.is_empty() {
                 let linked = larp_shader::emit::link_mesh(
@@ -1746,7 +1747,16 @@ impl HostPipeline {
                     Ok(None) => {}
                     Ok(Some(mut linked)) => {
                         let bytes = std::mem::take(&mut linked.dxil);
-                        if linked != original.host {
+                        let mut expected = original.host.clone();
+                        if native_corner_vertices != 0 && linked.corner_vertices == 0 {
+                            expected.corner_vertices = 0;
+                            if linked != expected {
+                                return refuse("linked mesh binding ABI changed", shaders);
+                            }
+                            native_corner_vertices = 0;
+                            hw_mesh = true;
+                            stages[0].1 = D3D12_SHADER_VISIBILITY_MESH;
+                        } else if linked != original.host {
                             return refuse("linked mesh binding ABI changed", shaders);
                         }
                         dxils[0] = Some(Arc::from(bytes));
@@ -2460,9 +2470,13 @@ impl HostPipeline {
                 let mut set = SKIPPED_MESHES.lock().unwrap_or_else(|e| e.into_inner());
                 if set.insert(ms.hash.clone()) {
                     let unique = set.len();
+                    let reason = u64::from_str_radix(&ms.hash, 16)
+                        .ok()
+                        .and_then(larp_shader::emit::corner_vs_skip_reason);
                     tracing::info!(
                         unique_skipped = unique,
                         mesh = %ms.hash,
+                        reason = ?reason,
                         root_dwords,
                         ?shaders,
                         "mesh shader stayed on meshemu proxy (not lowered to native corner VS)"

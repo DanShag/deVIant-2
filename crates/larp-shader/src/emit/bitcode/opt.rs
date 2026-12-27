@@ -50,6 +50,8 @@
 //! Which passes run is `emit::shader_opt()` (`LARP_SHADER_OPT`), part of
 //! the translation and so of the shader cache's key.
 
+pub(crate) use widen::widen_32_groups;
+
 use std::collections::{BTreeMap, HashMap, HashSet};
 use std::hash::{Hash, Hasher};
 
@@ -63,8 +65,15 @@ use crate::emit::shader::{
 };
 
 mod amd_branches;
+pub(crate) mod bounded_loops;
+pub(crate) mod finite_legacy_mul;
+pub(crate) mod flm3;
+pub(crate) mod flm_bounds;
 mod guarded;
+pub(crate) mod pressure;
+pub(crate) mod trial;
 mod values;
+mod widen;
 use amd_branches::AmdBranches;
 
 /// Dead-code elimination.
@@ -823,7 +832,7 @@ fn integer_compare(p: u8, x: u64, y: u64, bits: u32) -> bool {
 }
 
 /// What `v` stands for after the replacements so far.
-fn resolve(repl: &[Option<V>], mut v: V) -> V {
+pub(super) fn resolve(repl: &[Option<V>], mut v: V) -> V {
     while let V::Inst(i) = v {
         match repl[i as usize] {
             Some(r) => v = r,
@@ -2265,6 +2274,13 @@ impl Module {
         if passes & FIXED != 0 && cfg.descriptors != DescMode::None && !self.blocks.is_empty() {
             self.place_descriptors(cfg.descriptors);
         }
+        if passes & REUSE != 0
+            && !self.blocks.is_empty()
+            && super::reuse::descriptors(self)
+            && passes & DEAD != 0
+        {
+            self.drop_dead();
+        }
         if passes & (FIXED | FOLD | DEAD) == (FIXED | FOLD | DEAD) && !self.blocks.is_empty() {
             self.fold_simple_diamonds();
         }
@@ -2284,6 +2300,7 @@ impl Module {
             if nextgen_codegen() && self.simplify_nextgen_idioms() {
                 self.drop_dead();
             }
+            self.run_flm3_passes();
             let mut lmul_changed = false;
             for _ in 0..3 {
                 if !self.simplify_legacy_muls() {
@@ -2308,6 +2325,11 @@ impl Module {
         if passes & (FOLD | DEAD) == (FOLD | DEAD) {
             // Run after our explicit DXIL FMad pass. Driver contraction
             // under fast-math flags is still up to the driver.
+            if !self.blocks.is_empty() && self.strip_bounded_loop_guards() {
+                self.prune();
+                self.merge_linear_blocks();
+                self.drop_dead();
+            }
             self.fold_scaled_integer_guards();
             self.merge_linear_blocks();
         }
@@ -2334,6 +2356,13 @@ impl Module {
             }
             // Retyping and widening can expose matches after the first walk.
             self.merge(passes & (REUSE | FIXED), cfg);
+        }
+        if passes & (LOADS | REUSE) == (LOADS | REUSE)
+            && !self.blocks.is_empty()
+            && self.try_reuse_raw_loads()
+            && passes & DEAD != 0
+        {
+            self.drop_dead();
         }
         if passes & (LOADS | DEAD) == (LOADS | DEAD) {
             static FORWARD: std::sync::OnceLock<bool> = std::sync::OnceLock::new();
@@ -2491,6 +2520,36 @@ impl Module {
         // have been the program's only implicit reads.
         self.drop_unused_functions();
         true
+    }
+
+    fn try_reuse_raw_loads(&mut self) -> bool {
+        if !self
+            .funcs
+            .iter()
+            .any(|f| f.name.starts_with("dx.op.rawBufferLoad."))
+            || self.mds.iter().any(|md| {
+                matches!(*md, MdDef::Value(_, v @ V::Inst(_))
+                if self.raw_read_args(v).is_some())
+            })
+        {
+            return false;
+        }
+        let mark = self.mark();
+        let peaks = pressure::widening_peaks(self).unwrap_or_default();
+        let peak = peaks.iter().copied().max().unwrap_or(0);
+        if super::reuse::raw_loads(self)
+            && self.ssa_check().is_ok()
+            && pressure::widening_peaks(self).is_some_and(|after| {
+                after.iter().enumerate().all(|(b, &p)| {
+                    let before = peaks.get(b).copied().unwrap_or(peak);
+                    p <= before
+                })
+            })
+        {
+            return true;
+        }
+        self.return_to(&mark);
+        false
     }
 
     fn finish_control_flow(&mut self, passes: u32, branches: AmdBranches) {
@@ -5643,17 +5702,45 @@ impl Module {
                 }
             }
             Op::Extract(V::Inst(agg), idx) => {
-                if let Op::Call(f, args) = &self.insts[agg as usize].op
-                    && self.funcs[*f as usize].name == "dx.op.waveActiveBallot"
-                {
-                    if wave32_intrinsics()
-                        && args.get(1).and_then(|&c| self.int_k(c)) == Some((1, 0))
+                if let Op::Call(f, args) = &self.insts[agg as usize].op {
+                    let name = self.funcs[*f as usize].name.as_str();
+                    if name == "dx.op.waveActiveBallot" {
+                        if wave32_intrinsics()
+                            && args.get(1).and_then(|&c| self.int_k(c)) == Some((1, 0))
+                        {
+                            return Some(self.k(ty, 32, 0));
+                        }
+                        let mw = crate::emit::lower::host_max_wave();
+                        if (mw > 0 && mw <= 32 && idx >= 1) || (mw > 0 && mw <= 64 && idx >= 2) {
+                            return Some(self.k(ty, 32, 0));
+                        }
+                    } else if name == "dx.op.binaryWithTwoOuts.i32"
+                        && idx <= 1
+                        && let [op_v, a, b] = args.as_slice()
+                        && let Some((32, op_code @ (41 | 42))) = self.int_k(*op_v)
                     {
-                        return Some(self.k(ty, 32, 0));
-                    }
-                    let mw = crate::emit::lower::host_max_wave();
-                    if (mw > 0 && mw <= 32 && idx >= 1) || (mw > 0 && mw <= 64 && idx >= 2) {
-                        return Some(self.k(ty, 32, 0));
+                        let ka = self.int_k(*a).map(|k| k.1 as u32);
+                        let kb = self.int_k(*b).map(|k| k.1 as u32);
+                        if ka == Some(0) || kb == Some(0) {
+                            return Some(self.k(ty, 32, 0));
+                        }
+                        if let (Some(x), Some(y)) = (ka, kb) {
+                            let prod = if op_code == 41 {
+                                (i64::from(x as i32) * i64::from(y as i32)) as u64
+                            } else {
+                                u64::from(x) * u64::from(y)
+                            };
+                            let word = if idx == 0 { (prod >> 32) as u32 } else { prod as u32 };
+                            return Some(self.k(ty, 32, u64::from(word)));
+                        }
+                        if op_code == 42 {
+                            if ka == Some(1) {
+                                return Some(if idx == 0 { self.k(ty, 32, 0) } else { *b });
+                            }
+                            if kb == Some(1) {
+                                return Some(if idx == 0 { self.k(ty, 32, 0) } else { *a });
+                            }
+                        }
                     }
                 }
                 None
@@ -8705,8 +8792,7 @@ impl Module {
         self.drop_unused_tables();
     }
 
-    fn drop_dead_insts(&mut self, effects: &[Effect]) -> Vec<bool> {
-        let reached = self.reached();
+    fn live_insts(&self, effects: &[Effect], reached: &[bool], retain_reads: bool) -> Vec<bool> {
         let mut live = vec![false; self.insts.len()];
         let mut work: Vec<u32> = Vec::new();
         let mark = |live: &mut [bool], work: &mut Vec<u32>, v: V| {
@@ -8722,7 +8808,12 @@ impl Module {
                 continue;
             }
             for &i in &blk.body {
-                if self.has_effect(effects, i) {
+                if self.has_effect(effects, i)
+                    || (retain_reads && matches!(self.insts[i as usize].op, Op::Load(..)))
+                    || (retain_reads
+                        && matches!(self.insts[i as usize].op, Op::Call(f, _)
+                        if self.funcs[f as usize].attr == Some(Attr::ReadOnly)))
+                {
                     mark(&mut live, &mut work, V::Inst(i));
                 }
             }
@@ -8730,11 +8821,22 @@ impl Module {
                 mark(&mut live, &mut work, c);
             }
         }
+        for md in &self.mds {
+            if let MdDef::Value(_, v) = *md {
+                mark(&mut live, &mut work, v);
+            }
+        }
         while let Some(i) = work.pop() {
             for_each_operand(&self.insts[i as usize].op, |v| {
                 mark(&mut live, &mut work, v)
             });
         }
+        live
+    }
+
+    fn drop_dead_insts(&mut self, effects: &[Effect]) -> Vec<bool> {
+        let reached = self.reached();
+        let live = self.live_insts(effects, &reached, false);
         for (b, blk) in self.blocks.iter_mut().enumerate() {
             if reached[b] {
                 blk.body.retain(|&i| live[i as usize]);
@@ -15600,10 +15702,19 @@ mod tests {
 
         let V::Inst(id) = sum else { unreachable!() };
         assert!(s.m.blocks[b].body.contains(&id));
-        assert!(matches!(
+        let is_plain_add = matches!(
             s.m.insts[id as usize].op,
             Op::Bin(Bin::Add, a, b) if a == product && b == bias
-        ));
+        );
+        let is_flm3_fmad = matches!(
+            &s.m.insts[id as usize].op,
+            Op::Call(f, args)
+                if s.m.funcs[*f as usize].name == "dx.op.tertiary.f32"
+                    && args.len() == 4
+                    && s.m.int_value(args[0]) == Some(46)
+                    && args[3] == bias
+        );
+        assert!(is_plain_add || is_flm3_fmad);
     }
 
     #[test]
@@ -17455,7 +17566,7 @@ mod pr3145_tests {
         }
     }
 
-    fn random_program(seed: u64) -> Module {
+    pub(super) fn random_program(seed: u64) -> Module {
         let mut k = kit();
         let i32t = k.m.int(32);
         let fty = k.m.func_ty(i32t, vec![i32t, i32t]);

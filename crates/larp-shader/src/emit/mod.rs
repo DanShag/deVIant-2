@@ -140,6 +140,7 @@ use crate::dxbc::{Container, FourCC};
 use crate::native::{HwStage, NativeProgram, RootType};
 use crate::{ShaderError, io, ir, resource, structure};
 
+pub use bitcode::corner_vs::{SkipReason as CornerSkipReason, skip_reason_for as corner_vs_skip_reason};
 pub use sampler::StaticSampler;
 pub use lower::{
     host_float_bits, host_max_wave, host_uses_wave32, set_host_max_wave, host_nvidia,
