@@ -27,10 +27,12 @@ fn parse_enabled(raw: Option<&str>) -> bool {
 pub(crate) fn made(copy: &Arc<HostTexture>, clear: Option<[u32; 5]>) {
     static WORKER: OnceLock<Option<mpsc::Sender<Made>>> = OnceLock::new();
     let worker = WORKER.get_or_init(|| {
-        if !parse_enabled(std::env::var("LARP_DEPTH_MEMORY_AHEAD").ok().as_deref()) || crate::host::on_wine() {
+        if !parse_enabled(std::env::var("LARP_DEPTH_MEMORY_AHEAD").ok().as_deref())
+            || !crate::vendor::native_nvidia()
+        {
             return None;
         }
-        let host = crate::host::host().filter(|h| h.nr_adapter().is_some_and(|a| a.VendorId == 0x10de))?;
+        let host = crate::host::host()?;
         let (tx, rx) = mpsc::channel();
         let work = move || {
             if let Err(error) = work(&host.device, &rx) {

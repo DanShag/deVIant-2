@@ -3,7 +3,7 @@
 //! For cards without hardware Mesh Shaders (NVIDIA Pascal/Volta, AMD Polaris/Vega/RDNA1),
 //! external mesh-to-corner converters (`meshemu-conv` `.cv11`) must re-execute nearly the
 //! entire mesh body in Phase A just to reach `setMeshOutputCounts`/`emitIndices` (which in
-//! GTA VI sit near instruction ~1920/2080), running ~1,900 vertex-shading instructions twice
+//! the title sit near instruction ~1920/2080), running ~1,900 vertex-shading instructions twice
 //! per live corner and wastefully on dead/culled triangles, while also capping the root
 //! signature at 54 DWORDs.
 //!
@@ -1976,7 +1976,7 @@ mod tests {
         let void = s.t.void;
         let tid = s.op(b0, "flattenedThreadIdInGroup.i32", Attr::ReadNone, s.t.i32, 96, &[]);
         let gid = s.op(b0, "groupId.i32", Attr::ReadNone, s.t.i32, 94, &[k0]);
-        // Uniform branch (mimics multi-instance mode toggle in GTA VI mesh shaders)
+        // Uniform branch (mimics multi-instance mode toggle in title mesh shaders)
         let is_single = s.m.cmp(b0, pred::EQ, gid, k0);
         let b_multi = s.m.new_block();
         let b_single = s.m.new_block();
@@ -2060,7 +2060,7 @@ mod tests {
         let k3_8 = s.m.i8(3);
         let void = s.t.void;
         let tid = s.op(b0, "flattenedThreadIdInGroup.i32", Attr::ReadNone, s.t.i32, 96, &[]);
-        // Tainted internal SESE diamond (like GTA VI indirect-meshlet remap `%169`)
+        // Tainted internal SESE diamond (like title indirect-meshlet remap `%169`)
         let t_cond = s.m.cmp(b0, pred::IULT, tid, k2);
         let b_a = s.m.new_block();
         let b_b = s.m.new_block();
@@ -2382,7 +2382,7 @@ mod tests {
                 std::fs::write(format!("{out_dir}/{name}.corner_vs.dxil"), &vs.dxil).unwrap();
             }
         }
-        println!("VALIDATED {lowered}/{tested} real top GTA VI mesh shaders through dxil.dll!");
+        println!("VALIDATED {lowered}/{tested} real top title mesh shaders through dxil.dll!");
         assert!(lowered > 0, "expected at least one mesh lowered");
     }
 }
