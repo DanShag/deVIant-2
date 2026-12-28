@@ -5483,6 +5483,7 @@ pub(crate) struct HostList {
     /// Bitmask of optional mutex-protected fields touched since the last clear
     /// (`DIRTY_*`), so `clear()` and submission scans skip untouched mutexes.
     dirty: std::sync::atomic::AtomicU16,
+    texture_reuse: TextureReuse,
     /// Counts the list in [`ALIVE`] while it lives.
     _alive: Counted,
     /// The title's occlusion queries recorded into it (`crate::query`).
@@ -10148,9 +10149,31 @@ fn clear_deferred(record: &Recording, held_lately: &HeldLately) {
     release_later(uploads, bytes);
 }
 
+// Alternating large and small recordings would repeatedly rebuild the
+// same maps after immediate eviction. Count sparse uses per container.
+// Reset owns the closed list, so these counters need no synchronization.
+#[derive(Default)]
+struct TextureReuse {
+    named: std::sync::atomic::AtomicU8,
+    entries: std::sync::atomic::AtomicU8,
+    away: std::sync::atomic::AtomicU8,
+    twins: std::sync::atomic::AtomicU8,
+}
+
+// Rebuilding a large map after a short lull can cost more than a
+// hundred small resets. Allow a longer run before trimming.
+const SPARSE_RESETS: u8 = 192;
+
+fn trim_texture_storage(runs: &std::sync::atomic::AtomicU8, len: usize, capacity: usize) -> bool {
+    let n = if len <= capacity / 4 { runs.load(Ordering::Relaxed) + 1 } else { 0 };
+    let trim = n == SPARSE_RESETS;
+    runs.store(if trim { 0 } else { n }, Ordering::Relaxed);
+    trim
+}
+
 /// Reset owns the closed list until the empty storage goes back. Detach
 /// only touched containers and drop their contents between sessions.
-fn clear_recorded_textures(record: &Recording, dirty: u16, used: &[UsedSet]) {
+fn clear_recorded_textures(record: &Recording, dirty: u16, used: &[UsedSet], reuse: &TextureReuse) {
     let mut session = record.session();
     if dirty & (DIRTY_NAMED | DIRTY_ENTRIES | DIRTY_AWAY | DIRTY_TWINS) != 0 {
         let mut named = (dirty & DIRTY_NAMED != 0).then(|| session.named(std::mem::take));
@@ -10164,10 +10187,22 @@ fn clear_recorded_textures(record: &Recording, dirty: u16, used: &[UsedSet]) {
         let mut twins = (dirty & DIRTY_TWINS != 0).then(|| session.twins(std::mem::take));
         drop(session);
 
-        if let Some(v) = &mut named { v.clear(); }
-        if let Some(v) = &mut entries { v.clear(); }
-        if let Some(v) = &mut away { v.clear(); }
-        if let Some(v) = &mut twins { v.clear(); }
+        // Use the usual byte limit only after sustained underuse.
+        macro_rules! clear {
+            ($slot:ident) => {
+                if let Some(v) = &mut $slot {
+                    if trim_texture_storage(&reuse.$slot, v.len(), v.capacity()) {
+                        v.reuse();
+                    } else {
+                        v.clear();
+                    }
+                }
+            };
+        }
+        clear!(named);
+        clear!(entries);
+        clear!(away);
+        clear!(twins);
         session = record.session();
         if let Some(v) = named { session.named(|slot| *slot = v); }
         if let Some(v) = entries { session.entries(|slot| *slot = v); }
@@ -10650,6 +10685,56 @@ impl<S> std::ops::DerefMut for SubmissionGuard<'_, S> {
 mod retirement_tests {
     use super::*;
     use std::sync::{Arc, Weak};
+
+    #[test]
+    fn dense_use_breaks_the_run_of_sparse_texture_resets() {
+        let runs = std::sync::atomic::AtomicU8::new(0);
+        for _ in 1..SPARSE_RESETS {
+            assert!(!trim_texture_storage(&runs, 2048, 8192));
+        }
+        assert!(!trim_texture_storage(&runs, 2049, 8192));
+        for _ in 1..SPARSE_RESETS {
+            assert!(!trim_texture_storage(&runs, 2048, 8192));
+        }
+        assert!(trim_texture_storage(&runs, 2048, 8192));
+        assert!(!trim_texture_storage(&runs, 2048, 8192));
+    }
+
+    #[test]
+    fn texture_reset_reuses_small_arrays_and_releases_oversized_storage() {
+        for cached in [true, false] {
+            let record = Recording::new(cached);
+            let reuse = TextureReuse::default();
+            let small = {
+                let mut session = record.session();
+                session.named(|v| v.reserve(KEEP_BYTES / std::mem::size_of::<(usize, Named)>() + 1));
+                session.entries(|v| v.reserve(KEEP_BYTES / 32 + 1));
+                session.twins(|v| v.reserve(KEEP_BYTES / 16 + 1));
+                session.away(|v| {
+                    v.reserve(4);
+                    v.capacity()
+                })
+            };
+            for _ in 1..SPARSE_RESETS {
+                clear_recorded_textures(&record, DIRTY_ENTRIES | DIRTY_AWAY, &[], &reuse);
+            }
+            assert!(record.session().entries(|v| v.capacity()) > 0);
+            clear_recorded_textures(&record, DIRTY_ENTRIES | DIRTY_AWAY, &[], &reuse);
+            {
+                let mut session = record.session();
+                assert_eq!(session.entries(|v| v.capacity()), 0);
+                assert_eq!(session.away(|v| v.capacity()), small);
+                assert!(session.named(|v| v.capacity()) > 0);
+                assert!(session.twins(|v| v.capacity()) > 0);
+            }
+            for _ in 0..SPARSE_RESETS {
+                clear_recorded_textures(&record, DIRTY_NAMED | DIRTY_TWINS, &[], &reuse);
+            }
+            let mut session = record.session();
+            assert_eq!(session.named(|v| v.capacity()), 0);
+            assert_eq!(session.twins(|v| v.capacity()), 0);
+        }
+    }
 
     #[test]
     fn deferred_drops_in_order_on_the_caller_with_recording_unlocked() {
@@ -12680,6 +12765,34 @@ fn boost_mmcss_games() -> MmcssGuard {
     MmcssGuard { task_handle: None }
 }
 
+/// Releases the submission lock before a flow-control wait on the flight line
+/// ([`relay_wait`]): once a flight has joined [`Line`] in submission order,
+/// holding the lock across the wait would block [`settle_now`] callers and
+/// the landing helper behind the line. Kept as a named operation so the
+/// lock-release ordering is directly testable without a device.
+fn release_submission_lock<T>(submitted: T) {
+    drop(submitted);
+}
+
+/// RAII guard balancing a successful read-back `Map` so `Unmap` still runs if
+/// copying out of the mapped buffer unwinds.
+#[must_use = "the mapping must stay live until the copy has finished"]
+struct ReadbackMapping<F: FnOnce()>(Option<F>);
+
+impl<F: FnOnce()> ReadbackMapping<F> {
+    fn new(unmap: F) -> Self {
+        Self(Some(unmap))
+    }
+}
+
+impl<F: FnOnce()> Drop for ReadbackMapping<F> {
+    fn drop(&mut self) {
+        if let Some(unmap) = self.0.take() {
+            unmap();
+        }
+    }
+}
+
 /// The lander ([`late`]): resets the host lists of landed flights and keeps
 /// them for reuse, as a queue does for the lists it ran
 /// (`crate::list::recycle`: descriptor slots, scratch chunks, allocator
@@ -13846,6 +13959,7 @@ impl Host {
                 segments: std::sync::atomic::AtomicU32::new(u32::from(open)),
                 writing: std::sync::atomic::AtomicBool::new(open),
                 dirty: std::sync::atomic::AtomicU16::new(0),
+                texture_reuse: TextureReuse::default(),
                 _alive: Counted::new(),
                 queries: crate::query::OnList::default(),
                 zones: crate::cardzones::OnList::default(),
@@ -16104,16 +16218,22 @@ impl Host {
         };
         let mut data = std::ptr::null_mut();
         let read = D3D12_RANGE { Begin: 0, End: total as usize };
-        let written = D3D12_RANGE::default();
-        // SAFETY: a read-back buffer of `total` bytes the card has written
-        // and finished with; mapped for reading, copied, unmapped with
-        // nothing written.
-        unsafe {
-            buffer.Map(0, Some(&raw const read), Some(&mut data)).ok()?;
-            let bytes = std::slice::from_raw_parts(data.cast::<u8>(), total as usize).to_vec();
-            buffer.Unmap(0, Some(&raw const written));
-            Some(bytes)
-        }
+        // SAFETY: `buffer` is a completed read-back buffer of `total` bytes
+        // mapped for reading only.
+        unsafe { buffer.Map(0, Some(&raw const read), Some(&mut data)) }.ok()?;
+        let mapping = ReadbackMapping::new(|| {
+            let written = D3D12_RANGE::default();
+            // SAFETY: this guard is created only after Map succeeds and drops
+            // before the borrowed `buffer`, balancing that Map.
+            unsafe {
+                buffer.Unmap(0, Some(&raw const written));
+            }
+        });
+        // SAFETY: `buffer` stays mapped until `mapping` drops below and holds
+        // `total` bytes written by the completed GPU copy.
+        let bytes = unsafe { std::slice::from_raw_parts(data.cast::<u8>(), total as usize) }.to_vec();
+        drop(mapping);
+        Some(bytes)
     }
 
     /// [`late`], on the thread that lands flights: for the plans of the
@@ -17172,11 +17292,13 @@ impl Host {
     /// for reuse then, as a queue does for the lists it ran.
     pub(crate) fn execute_late(&self, lists: Vec<crate::list::Detached>, order: Vec<usize>, queue: usize, after: [u64; 2]) {
         let _releases = ReleaseScope::enter();
-        drop(self.execute_late_group(lists, order, queue, after, None));
+        drop(self.execute_late_group(lists, order, queue, after, None, false));
     }
 
-    /// Split title submissions keep the submission lock across the groups
-    /// so other queues cannot insert work between their sends.
+    /// Split title submissions keep the submission lock across groups when
+    /// `keep_lock` is true and the flight line is not full, so other queues
+    /// cannot insert work between their sends. Before blocking on `LineWait`
+    /// (`most`), or when `keep_lock` is false, the lock is released first.
     fn execute_late_group<'a>(
         &'a self,
         lists: Vec<crate::list::Detached>,
@@ -17184,10 +17306,11 @@ impl Host {
         queue: usize,
         after: [u64; 2],
         submitted: Option<SubmissionGuard<'a>>,
+        keep_lock: bool,
     ) -> Option<SubmissionGuard<'a>> {
         if order.is_empty() {
             crate::list::recycle(lists, &order);
-            return submitted;
+            return if keep_lock { submitted } else { None };
         }
         // The profiler's zones of what is done here around the submission.
         let _zones = crate::submitzones::enter(crate::submitzones::Place::Join);
@@ -17245,6 +17368,20 @@ impl Host {
             items.extend(sent.writes.into_iter().map(|(at, what, bytes, mark)| Late::Write(at, what, bytes, mark)));
             *flying >= LATE_MOST
         };
+        // The flight is already joined to the line in submission order; the
+        // lock's ordering job is done for this group. Release it before any
+        // back-pressure wait below (or when no follow-up split group needs
+        // continuity): holding it across LineWait makes every observer that
+        // needs the submission lock (Present's settle path and the landing
+        // helper) wait behind the line, turning a slow card batch into a
+        // CardWait <-> LineWait lock-order stall. The relay never takes this
+        // lock, and the line update above is what orders the flight.
+        let kept = if most || !keep_lock {
+            release_submission_lock(submitted);
+            None
+        } else {
+            Some(submitted)
+        };
         LATE_STATS[0].fetch_add(1, Ordering::Relaxed);
         RELAY_MOVED.notify_one();
         crate::submitzones::to(crate::submitzones::Place::Most);
@@ -17257,7 +17394,7 @@ impl Host {
         // (The lists of landed flights are reset by the lander, which each
         // landing wakes: not here, on the thread the frame waits for, nor
         // on the relay, whose landings every settle waits for.)
-        Some(submitted)
+        kept
     }
 
     /// Runs `list`, a closed list of frame generation's
@@ -19309,7 +19446,7 @@ impl HostList {
         crate::query::reset(self);
         self.zones.reset();
         if dirty & (DIRTY_NAMED | DIRTY_ENTRIES | DIRTY_AWAY | DIRTY_TWINS | DIRTY_PIPELINES | DIRTY_CARD_READS) != 0 {
-            clear_recorded_textures(&self.record, dirty, &self.used_lately);
+            clear_recorded_textures(&self.record, dirty, &self.used_lately, &self.texture_reuse);
         }
         self.pass_state.store(false, Ordering::Relaxed);
         self.rt_read.store(false, Ordering::Relaxed);
@@ -24963,6 +25100,7 @@ impl Host {
             }
         };
         crate::hostmem::heap(pool, &heap);
+        crate::residency::title_heap(&self.device, &heap);
         let buffer = self.uav_buffer_from(&heap, 0, size)?;
         note_buffer("unordered access, over a heap of its own", &buffer, size);
         Some((buffer, heap))
@@ -25012,6 +25150,7 @@ impl Host {
             return None;
         }
         crate::hostmem::heap(pool, &heap);
+        crate::residency::title_heap(&self.device, &heap);
         note_buffer("unordered access, over a heap of its own the CPU maps", &buffer, size);
         Some((buffer, heap, data.cast()))
     }
@@ -28774,6 +28913,32 @@ mod removal_report_tests {
         });
         assert_eq!(next, Ok(Some(2)));
     }
+
+    #[test]
+    fn readback_mapping_unmaps_on_normal_drop_and_unwind() {
+        use std::sync::atomic::AtomicUsize;
+
+        let unmaps = AtomicUsize::new(0);
+        {
+            let mapping = ReadbackMapping::new(|| {
+                unmaps.fetch_add(1, Ordering::Relaxed);
+            });
+            assert_eq!(unmaps.load(Ordering::Relaxed), 0);
+            drop(mapping);
+            assert_eq!(unmaps.load(Ordering::Relaxed), 1);
+        }
+        assert_eq!(unmaps.load(Ordering::Relaxed), 1);
+
+        let panicked = std::panic::catch_unwind(std::panic::AssertUnwindSafe(|| {
+            let _mapping = ReadbackMapping::new(|| {
+                unmaps.fetch_add(1, Ordering::Relaxed);
+            });
+            assert_eq!(unmaps.load(Ordering::Relaxed), 1);
+            panic!("simulated copy unwind");
+        }));
+        assert!(panicked.is_err());
+        assert_eq!(unmaps.load(Ordering::Relaxed), 2);
+    }
 }
 
 #[cfg(test)]
@@ -28803,5 +28968,62 @@ mod fault_address_tests {
         assert!(fault_in(raw, source).ends_with("below its source)"));
         let va = sign_extended_fault(raw).unwrap_or(raw);
         assert_eq!(fault_in(va, source), " (fault at source +0x40000)");
+    }
+}
+
+#[cfg(test)]
+mod line_wait_lock_tests {
+    use super::{SubmissionGuard, release_submission_lock};
+    use std::sync::mpsc;
+    use std::sync::{Arc, Condvar, Mutex};
+    use std::time::Duration;
+
+    /// Models the CardWait <-> LineWait ordering: the submit-queue thread joins
+    /// a full flight line under the submission lock, then blocks waiting for
+    /// the line to drain (`relay_wait(WHY_MOST)`). While LineWait is parked,
+    /// the relay/landing observers must still be able to take the submission
+    /// lock; the waiter must release it before entering the line wait, not
+    /// after line pressure drops.
+    #[test]
+    fn line_wait_does_not_hold_the_submission_lock_before_relay_lands() {
+        let submission = Arc::new(Mutex::new([0u64; 2]));
+        let line_full = Arc::new((Mutex::new(true), Condvar::new()));
+        let (parked, wait) = mpsc::channel();
+        let waiter = {
+            let submission = Arc::clone(&submission);
+            let line_full = Arc::clone(&line_full);
+            std::thread::spawn(move || {
+                let guard = submission.lock().unwrap_or_else(|e| e.into_inner());
+                // Same ordering as Host::execute_late_group: the flight is already
+                // on the line, then submit-ahead drops the submission lock
+                // before waiting for the line to fall below LATE_MOST.
+                release_submission_lock(guard);
+                parked.send(()).unwrap();
+                let (full, cv) = &*line_full;
+                let mut full = full.lock().unwrap_or_else(|e| e.into_inner());
+                while *full {
+                    full = cv.wait(full).unwrap_or_else(|e| e.into_inner());
+                }
+            })
+        };
+        wait.recv_timeout(Duration::from_secs(5)).expect("waiter reached LineWait");
+        // The landing/observer side can take the submission lock while the
+        // queue thread is still parked in the line wait.
+        let guard = submission.try_lock().expect("LineWait must not hold the submission lock");
+        drop(guard);
+        // The relay landing drops line pressure and wakes the waiter.
+        let (full, cv) = &*line_full;
+        *full.lock().unwrap_or_else(|e| e.into_inner()) = false;
+        cv.notify_all();
+        waiter.join().unwrap();
+    }
+
+    #[test]
+    fn release_submission_lock_drops_submission_guard_immediately() {
+        let submission = Mutex::new([0u64; 2]);
+        let guard = SubmissionGuard::<()>::lock(&submission);
+        assert!(submission.try_lock().is_err());
+        release_submission_lock(guard);
+        assert!(submission.try_lock().is_ok());
     }
 }

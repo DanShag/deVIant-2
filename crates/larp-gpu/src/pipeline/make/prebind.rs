@@ -69,7 +69,7 @@ fn exercise(
     if eligible(pending) {
         // This is the PSO's first bind, so it takes the same turn as a title
         // list's (`FirstBind`). The time is the call's own, without the wait.
-        *elapsed = Some(p.first_bind.run(p.pso.as_raw() as usize, || {
+        *elapsed = Some(p.first_bind.run(p.pso.as_raw() as usize, &p.name, || {
             let start = Instant::now();
             // SAFETY: an open direct list and a live PSO of its device.
             unsafe { scratch.list.SetPipelineState(&p.pso) };
@@ -317,7 +317,7 @@ pub(super) fn note_meshemu_stub(pso: &ID3D12PipelineState, name: &Arc<str>) {
     wake.notify_one();
 }
 
-fn touch_meshemu_stub(idle: Option<Scratch>, pso: &ID3D12PipelineState) -> Result<Scratch> {
+fn touch_meshemu_stub(idle: Option<Scratch>, pso: &ID3D12PipelineState, name: &str) -> Result<Scratch> {
     let mut owner: Option<ID3D12Device> = None;
     // SAFETY: live PSO; query its actual device (the meshemu proxy device).
     unsafe { pso.GetDevice(&mut owner) }.context("stub PSO GetDevice")?;
@@ -342,7 +342,7 @@ fn touch_meshemu_stub(idle: Option<Scratch>, pso: &ID3D12PipelineState) -> Resul
             Scratch { list, allocator, device }
         }
     };
-    FirstBind::run_locked_raw(pso.as_raw() as usize, || {
+    FirstBind::run_locked_raw(pso.as_raw() as usize, name, || {
         // SAFETY: open private direct list and live PSO; never submitted.
         unsafe { scratch.list.SetPipelineState(pso) };
     });
@@ -390,7 +390,7 @@ fn meshemu_stub_worker() {
                 continue;
             }
             let t0 = Instant::now();
-            match touch_meshemu_stub(scratch.take(), &pso) {
+            match touch_meshemu_stub(scratch.take(), &pso, &name) {
                 Ok(s) => scratch = Some(s),
                 Err(error) => {
                     tracing::warn!(?error, "meshemu stub warmer: stopping after D3D12 error");

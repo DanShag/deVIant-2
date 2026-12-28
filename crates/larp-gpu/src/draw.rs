@@ -8704,15 +8704,13 @@ impl State {
         ready
     }
 
-    /// Remember the two colour textures bound by the hair resolve.
-    fn note_hair_tables(&self) {
+    /// Remember the hair colour and width table textures bound by `entries`.
+    fn note_hair_tables(&self, entries: &[(usize, u64)]) {
         if let Some(&Root::Table(first)) = self.compute.first() {
-            crate::hairtables::note_with(|| {
-                crate::hairtables::VIEWS_AT.map(|at| {
-                    let handle = first.checked_add(at)?;
-                    self.heap_of(handle)?;
-                    crate::descriptor::view(handle)
-                })
+            crate::hairtables::note_entries(entries, |at| {
+                let handle = first.checked_add(at)?;
+                self.heap_of(handle)?;
+                crate::descriptor::view(handle)
             });
         }
     }
@@ -9085,7 +9083,7 @@ impl State {
             // SAFETY: an open list and a live pipeline. A PSO's first bind is
             // not run on two threads at once (`FirstBind`, #2624).
             let set_pipeline = || {
-                p.first_bind.run(pso.as_raw() as usize, || unsafe { l.SetPipelineState(pso) })
+                p.first_bind.run(pso.as_raw() as usize, &p.name, || unsafe { l.SetPipelineState(pso) })
             };
             if let Some(trace) = &p.bind_trace {
                 let (bind, elapsed_us) = if compute {
@@ -10655,7 +10653,7 @@ impl State {
             return;
         }
         if p.indirect.hair_resolve {
-            self.note_hair_tables();
+            self.note_hair_tables(p.indirect.hair_views);
         }
         if !self.bind(list, p, true) {
             #[cfg(feature = "diagnostics")]
@@ -10666,7 +10664,12 @@ impl State {
         self.observe_rr_dispatch(list, p, rr_frame);
         let asked = [x, y, z];
         let groups = if threads { groups_of(p, asked) } else { asked };
-        let ([x, y, z], clamped) = clamp_direct_dispatch(groups, p.group_base.is_some());
+        let ([x, y, z], clamped) = if p.indirect.capped {
+            let capped = crate::indirect::cap_direct(groups);
+            (capped, capped != groups)
+        } else {
+            clamp_direct_dispatch(groups, p.group_base.is_some())
+        };
         if clamped {
             warn_clamped_dispatch(self.pipeline, groups, [x, y, z]);
         }
@@ -16626,7 +16629,7 @@ impl State {
             return indirect_failure(kind, stride, "sky-miss", Some(p));
         }
         if kind == DISPATCH && p.indirect.hair_resolve {
-            self.note_hair_tables();
+            self.note_hair_tables(p.indirect.hair_views);
         }
         let (arguments, len, count) = (records.address, records.bytes, records.counter);
         let Some(args) = self.memo.take_indirect(&mut self.indirect_args_pin, arguments, len, Asker::Indirect) else {
@@ -16775,8 +16778,7 @@ impl State {
             .filter(|_| exempt.is_none() && has_host_signature(DISPATCH, crate::indirect::PART_BYTES as u32));
         let writes_buffers = p.indirect.writes_buffers;
         let guard = parts.is_none() && kind == DISPATCH && max != 0
-            && crate::indirect::guard_enabled()
-            && p.indirect.guarded;
+            && (p.indirect.capped || crate::indirect::guard_enabled() && p.indirect.guarded);
         let hoist = (parts.is_some() || guard) && crate::indirect::hoist_enabled()
             && max == 1 && count.is_none()
             && (parts.is_some() || stride == crate::indirect::PART_BYTES as u32);
@@ -16854,7 +16856,7 @@ impl State {
                 crate::indirect::bound_split(list, (&args.buffer, offset), p.indirect.split_flags)
                     .map(|(b, o)| (Some(b), o, kind, stride))
             } else if guard {
-                // Bound RT lighting records before ExecuteIndirect. Rebind the
+                // Bound RT lighting and capped records before ExecuteIndirect. Rebind the
                 // original compute root and pipeline after the clamp pass.
                 let count_arg = counter.as_ref().map(|(s, at)| (&s.buffer, s.offset(*at)));
                 ran_compute = true;
@@ -16867,7 +16869,7 @@ impl State {
                 setup_failed("not bounded (no clamp, or arguments not 4-byte aligned)");
                 return false;
             };
-            if guard {
+            if guard && p.indirect.guarded {
                 static LOGGED: std::sync::Once = std::sync::Once::new();
                 LOGGED.call_once(|| tracing::info!("RT lighting dispatch guard recorded (LARP_GUARD_RT_DISPATCH=1)"));
             }
@@ -17157,7 +17159,7 @@ fn warn_clamped_dispatch(pipeline: usize, requested: [u32; 3], clamped: [u32; 3]
             pipeline = format_args!("{pipeline:#x}"),
             ?requested,
             ?clamped,
-            "dispatch: clamped thread groups to the D3D12 per-axis limit"
+            "dispatch: clamped thread groups to the most the host is given"
         );
     }
 }
