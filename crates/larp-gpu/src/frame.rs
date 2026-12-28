@@ -314,9 +314,27 @@ static CLOCK: Mutex<FrameClock> = Mutex::new(FrameClock {
     mip_sample: None,
 });
 static FRAME: AtomicU64 = AtomicU64::new(0);
+static WORLD_START: OnceLock<Instant> = OnceLock::new();
 static INTERVAL_US: AtomicU32 = AtomicU32::new(0);
 // Separate from the title interval used by adaptive pacing, streaming and divisor selection.
 static VBLANK_HOLD_NS: AtomicU64 = AtomicU64::new(0);
+
+/// Records the first moment the title renders a full world interval
+/// (`>2000` draws/frame), anchoring world-relative `LARP_INPUT_SCRIPT`
+/// timestamps (`w<seconds>s`) independently of menu/load delays.
+pub(crate) fn note_world_rendered(draws_per_frame: f64, now: Instant) {
+    if draws_per_frame > 2000.0 && WORLD_START.set(now).is_ok() {
+        tracing::info!(
+            draws = format_args!("{draws_per_frame:.0}"),
+            "world rendered: anchored world-relative input script clock"
+        );
+    }
+}
+
+/// When the title first crossed the full-world draw threshold (`>2000` draws/frame).
+pub fn world_started() -> Option<Instant> {
+    WORLD_START.get().copied()
+}
 
 pub(crate) fn hold_to_vblanks(hold: Option<Duration>) {
     let ns = hold.map_or(0, |d| u64::try_from(d.as_nanos()).unwrap_or(u64::MAX));

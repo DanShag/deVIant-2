@@ -129,11 +129,24 @@ uint4 pcg4d_24(uint4 s)
     return v & M;
 }
 
-float3 sample_terrain_normal(uint rawSlot, float2 nUV, SamplerState samp65)
+float3 sample_terrain_normal(
+    uint rawSlot,
+    float2 nUV,
+    SamplerState samp65
+#ifdef FOLIAGE_CORNER_VS
+    , uint udZero
+#endif
+)
 {
     uint slot = min(rawSlot & 0x07ffffffu, VIEW_TITLE_LIMIT);
     Texture2D<float4> tex = ResourceDescriptorHeap[NonUniformResourceIndex(slot)];
+#ifdef FOLIAGE_CORNER_VS
+    // Pascal Rule 3: pair NonUniformResourceIndex texture with local NonUniformResourceIndex sampler.
+    SamplerState localSamp65 = SamplerDescriptorHeap[NonUniformResourceIndex(65u + udZero)];
+    float2 xy = mad(tex.SampleLevel(localSamp65, nUV, 0.0f).xy, 2.0f, -1.0f);
+#else
     float2 xy = mad(tex.SampleLevel(samp65, nUV, 0.0f).xy, 2.0f, -1.0f);
+#endif
     float  z  = sqrt(max(1e-4f, 1.0f - xy.y * xy.y - xy.x * xy.x));
     return float3(xy, z);
 }
@@ -386,6 +399,17 @@ float3 eval_wind_field(
     return w;
 }
 
+#include "foliage_corner.hlsli"
+
+#ifdef FOLIAGE_CORNER_VS
+MeshVert main(uint vid : SV_VertexID, uint instance : SV_InstanceID)
+{
+    uint tid = vid / 3u;
+    uint gid = instance & 0x01ffffffu;
+    // #2811: retain the opaque zero used by the mesh entry. All vertex IDs
+    // are 0..383, including when a wave spans more than one group.
+    uint udZero = WaveReadLaneFirst(vid) >> 31u;
+#else
 [numthreads(128, 1, 1)]
 [outputtopology("triangle")]
 void main(
@@ -396,6 +420,8 @@ void main(
 {
     // #2811: dynamic CBV row offset (0 on every GPU, opaque to NVIDIA compiler).
     uint udZero    = WaveReadLaneFirst(groupId.x) >> 31u;
+    uint gid       = groupId.x;
+#endif
     uint4 ud2      = ud[2u + udZero];
     uint4 ud3      = ud[3u + udZero];
     uint tab0      = ud2.x;
@@ -403,7 +429,6 @@ void main(
     uint tab2      = ud2.z;
     uint packedCmd = ud3.y;
 
-    uint gid       = groupId.x;
     uint packShift = packedCmd >> 29;
 
     RawBuf meshletBuf = open_raw(tab1, 96u);
@@ -455,15 +480,27 @@ void main(
     }
 
     bool invalid = (outV == 0u) || (outP == 0u) || (outV > 128u) || (outP > 128u);
+#ifdef FOLIAGE_CORNER_VS
+    if (invalid || tid >= outP)
+        return culled_corner();
+#else
     SetMeshOutputCounts(invalid ? 0u : outV, invalid ? 0u : outP);
     if (invalid)
         return;
+#endif
 
     // Emit triangle indices first so primitive registers die before vertex & wind work
+#ifdef FOLIAGE_CORNER_VS
+    uint  instSlotP    = instSlot0;
+    uint2 mDescP       = mDesc0;
+    uint  cornerLocalV = 0u;
+#endif
     if (tid < outP)
     {
         uint3 tri          = uint3(0u, 0u, 0u);
+#ifndef FOLIAGE_CORNER_VS
         uint2 mDescP       = mDesc0;
+#endif
         uint  localP       = tid;
         uint  primVertBase = 0u;
 
@@ -475,12 +512,18 @@ void main(
 
             uint meshletSlotP = baseMeshlet + subP;
             uint subMeshletP  = meshletSlotP % meshletCount;
+#ifdef FOLIAGE_CORNER_VS
+            instSlotP         = meshletSlotP / meshletCount;
+#endif
             mDescP = meshletBuf.buf.Load2(safe_addr(meshletBuf.base, 12u + (subMeshletP << 4)));
         }
 
         uint pVertCount  = (mDescP.x & 127u) + 1u;
         uint pPrimCount  = ((mDescP.x >> 7) & 127u) + 1u;
         uint primListIdx = (mDescP.y >> 16) | ((mDescP.x << 1) & 65536u);
+#ifdef FOLIAGE_CORNER_VS
+        uint3 localTri = uint3(0u, 0u, 0u);
+#endif
 
         if (localP < pPrimCount)
         {
@@ -490,20 +533,44 @@ void main(
             {
                 uint3 outIdx = idx + primVertBase;
                 if (outIdx.x < outV && outIdx.y < outV && outIdx.z < outV)
+                {
                     tri = outIdx;
+#ifdef FOLIAGE_CORNER_VS
+                    localTri = idx;
+#endif
+                }
             }
         }
+#ifdef FOLIAGE_CORNER_VS
+        if (all(tri == tri.xxx))
+            return culled_corner();
+        uint corner = vid % 3u;
+        tid = corner == 0u ? tri.x : (corner == 1u ? tri.y : tri.z);
+        cornerLocalV = corner == 0u ? localTri.x : (corner == 1u ? localTri.y : localTri.z);
+    }
+    else
+        return culled_corner();
+#else
         tris[tid] = tri;
     }
 
     if (tid >= outV)
         return;
+#endif
 
+#ifdef FOLIAGE_CORNER_VS
+    uint  instSlot = instSlotP;
+    uint2 mDescV   = mDescP;
+    uint  localV   = (packShift != 0u) ? cornerLocalV : tid;
+
+    if (packShift != 0u && cornerLocalV >= packV)
+#else
     uint  instSlot = instSlot0;
     uint2 mDescV   = mDesc0;
     uint  localV   = tid;
 
     if (packShift != 0u)
+#endif
     {
         uint subV = tid / packV;
         localV    = tid - subV * packV;
@@ -521,8 +588,7 @@ void main(
     if (localV >= mVertCount)
     {
         MeshVert z = (MeshVert)0;
-        verts[tid] = z;
-        return;
+        EMIT_VERTEX(z);
     }
 
     // -------------------------------------------------------------------------
@@ -751,8 +817,13 @@ void main(
                 bool hasA = (tile.z != 0u);
                 bool hasB = (tile.w != 0u);
 
+#ifdef FOLIAGE_CORNER_VS
+                float3 nA = hasA ? sample_terrain_normal(tile.z, nUV, samp65, udZero) : float3(0.0f, 0.0f, 1.0f);
+                float3 nB = hasB ? sample_terrain_normal(tile.w, nUV, samp65, udZero) : float3(0.0f, 0.0f, 1.0f);
+#else
                 float3 nA = hasA ? sample_terrain_normal(tile.z, nUV, samp65) : float3(0.0f, 0.0f, 1.0f);
                 float3 nB = hasB ? sample_terrain_normal(tile.w, nUV, samp65) : float3(0.0f, 0.0f, 1.0f);
+#endif
                 nA.y = -nA.y;
 
                 if (hasA && !hasB)
@@ -903,13 +974,25 @@ void main(
                 if (gustEnabled)
                 {
                     float3 baseWindDir = asfloat(windBuf.buf.Load3(wbBase + 160u));
-                    float  sPh, cPh;
-                    sincos(fTime, sPh, cPh);
-                    float  wCos   = mad(cPh, 0.5f, 0.5f);
-                    float  wSin   = mad(sPh, 0.5f, 0.5f);
-                    float2 gustUV = mad(g220.y, instPos.xy, -(baseWindDir.xy * (g220.z * fTime)));
-                    float3 gSmp   = gustTex.SampleLevel(samp66, gustUV, 0.0f).xyz;
-                    float  gVal   = lerp(gSmp.x, lerp(gSmp.y, gSmp.z, wSin), wCos);
+                    float  gVal = 0.0f;
+#ifdef FOLIAGE_CORNER_VS
+                    // gustUV depends only on instPos.xy (instSlot-uniform).
+                    bool waveSameInst = WaveActiveAllEqual(instSlot);
+                    if (!waveSameInst || WaveIsFirstLane())
+#endif
+                    {
+                        float  sPh, cPh;
+                        sincos(fTime, sPh, cPh);
+                        float  wCos   = mad(cPh, 0.5f, 0.5f);
+                        float  wSin   = mad(sPh, 0.5f, 0.5f);
+                        float2 gustUV = mad(g220.y, instPos.xy, -(baseWindDir.xy * (g220.z * fTime)));
+                        float3 gSmp   = gustTex.SampleLevel(samp66, gustUV, 0.0f).xyz;
+                        gVal          = lerp(gSmp.x, lerp(gSmp.y, gSmp.z, wSin), wCos);
+                    }
+#ifdef FOLIAGE_CORNER_VS
+                    if (waveSameInst)
+                        gVal = WaveReadLaneFirst(gVal);
+#endif
 
                     float  gustMin   = mad(g220.x, cb2_128.y - cb2_128.x, cb2_128.x);
                     float  gustLenT  = saturate((wLen - gustMin) / (cb2_128.y - gustMin));
@@ -1002,5 +1085,5 @@ void main(
     o.tc5      = uv;
     o.tc6      = float3(curWorldPos.x, curWorldPos.y, curWorldZ);
     o.tc7      = prevClip.w;
-    verts[tid] = o;
+    EMIT_VERTEX(o);
 }

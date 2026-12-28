@@ -9,7 +9,9 @@
 //!
 //! ```text
 //! <when> <what>
-//! <when>: <seconds>s since the process started | f<frame> (frames begun)
+//! <when>: <seconds>s since the process started |
+//!         w<seconds>s since the world rendered (>2000 draws/frame) |
+//!         f<frame> (frames begun)
 //! <what>: press <button> [<ms>]   down, held <ms> (150), up
 //!         down <button> | up <button>
 //!         stick <l|r> <x> <y>     -1 to 1, up positive; held until the
@@ -52,6 +54,7 @@ const PRESS: Duration = Duration::from_millis(150);
 #[derive(Clone, Copy, Debug, PartialEq)]
 enum When {
     Seconds(Duration),
+    WorldSeconds(Duration),
     Frame(u64),
 }
 
@@ -97,16 +100,31 @@ fn when(word: &str) -> Result<When, String> {
             .parse()
             .map(When::Frame)
             .map_err(|_| format!("bad frame `{word}`"))
+    } else if let Some(rest) = word.strip_prefix('w') {
+        rest.strip_suffix('s')
+            .and_then(|s| s.parse::<f64>().ok())
+            .filter(|s| s.is_finite() && *s >= 0.0)
+            .and_then(|s| Duration::try_from_secs_f64(s).ok())
+            .map(When::WorldSeconds)
+            .ok_or_else(|| format!("bad world time `{word}`"))
     } else if let Some(seconds) = word.strip_suffix('s') {
         seconds
             .parse::<f64>()
             .ok()
-            .filter(|s| *s >= 0.0)
+            .filter(|s| s.is_finite() && *s >= 0.0)
             .and_then(|s| Duration::try_from_secs_f64(s).ok())
             .map(When::Seconds)
             .ok_or_else(|| format!("bad time `{word}`"))
     } else {
-        Err(format!("`{word}` is no time (`<seconds>s` or `f<frame>`)"))
+        Err(format!("`{word}` is no time (`<seconds>s`, `w<seconds>s` or `f<frame>`)"))
+    }
+}
+
+fn is_due(when: When, elapsed: Duration, world_elapsed: Option<Duration>, frame: u64) -> bool {
+    match when {
+        When::Seconds(at) => elapsed >= at,
+        When::WorldSeconds(at) => world_elapsed.is_some_and(|we| we >= at),
+        When::Frame(at) => frame >= at,
     }
 }
 
@@ -197,19 +215,20 @@ impl Scripted {
             return;
         }
         let elapsed = now.saturating_duration_since(self.started);
+        let world_elapsed = larp_gpu::frame::world_started()
+            .map(|ws| now.saturating_duration_since(ws));
         let frame = larp_gpu::frame::current();
-        let due = |s: &Step| match s.when {
-            When::Seconds(at) => elapsed >= at,
-            When::Frame(at) => frame >= at,
-        };
+        let due = |s: &Step| is_due(s.when, elapsed, world_elapsed, frame);
         let (due, left): (Vec<Step>, Vec<Step>) =
             std::mem::take(&mut self.pending).into_iter().partition(due);
         self.pending = left;
         for step in due {
-            tracing::debug!(
-                "input script: frame {frame}, {:.1} s: {}",
-                elapsed.as_secs_f64(),
-                step.what
+            tracing::info!(
+                frame,
+                elapsed_s = format_args!("{:.2}", elapsed.as_secs_f64()),
+                world_s = world_elapsed.map(|d| format!("{:.2}", d.as_secs_f64())),
+                step = %step.what,
+                "input script step"
             );
             match step.what {
                 What::Press(bit, held) => {
@@ -340,5 +359,42 @@ pub(super) fn wrap(host: Box<dyn Source>) -> Box<dyn Source> {
             tracing::warn!(path = %path.display(), line, "input script: refused, none is played: {e}");
             host
         }
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    #[test]
+    fn parses_process_world_and_frame_timestamps() {
+        let steps = parse(
+            "# comment\n\
+             12.5s press A\n\
+             w10s stick l 0.0 0.75\n\
+             w18.5s stick r 0.0 0.0\n\
+             f120 trigger r 0.5\n",
+        )
+        .unwrap();
+        assert_eq!(steps.len(), 4);
+        assert_eq!(steps[0].when, When::Seconds(Duration::from_millis(12_500)));
+        assert_eq!(steps[1].when, When::WorldSeconds(Duration::from_secs(10)));
+        assert_eq!(steps[2].when, When::WorldSeconds(Duration::from_millis(18_500)));
+        assert_eq!(steps[3].when, When::Frame(120));
+
+        for bad in ["w-1s press A", "w10 press A", "ws press A", "wNaNs press A", "NaNs press A"] {
+            assert!(parse(bad).is_err(), "expected error for `{bad}`");
+        }
+    }
+
+    #[test]
+    fn world_timestamps_wait_for_world_start_independently_of_process_age() {
+        let w12 = When::WorldSeconds(Duration::from_secs(12));
+        // Even 100s after process start, w12s stays pending until world renders.
+        assert!(!is_due(w12, Duration::from_secs(100), None, 500));
+        // 11.9s after world start is still pending.
+        assert!(!is_due(w12, Duration::from_secs(100), Some(Duration::from_millis(11_900)), 500));
+        // 12.0s after world start fires cleanly even if process age is smaller or larger.
+        assert!(is_due(w12, Duration::from_secs(40), Some(Duration::from_secs(12)), 100));
     }
 }

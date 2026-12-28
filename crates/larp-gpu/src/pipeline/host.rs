@@ -1719,12 +1719,13 @@ impl HostPipeline {
                 s.translated()
             }
         }
-        // When `LARP_NATIVE_CORNER_VS` lowered a non-replaced mesh stage directly into a
+        // When `LARP_NATIVE_CORNER_VS` lowered a mesh stage directly into a
         // `vs_6_6` Corner VS, bind stage 0 with VERTEX visibility and build a native
         // Graphics `VS + PS` PSO (full 64-DW root budget, bypassing `meshemu` proxy).
         let mut native_corner_vertices = mesh
             .and_then(|ms| translation(ms, false, fallback, lean.of(0)))
-            .filter(|t| !t.replaced)
+            // Only a signature-checked corner replacement keeps this count.
+            // A regular .mesh.dxil clears it when installed.
             .map_or(0, |t| t.host.corner_vertices);
         if native_corner_vertices != 0 {
             stages[0].1 = D3D12_SHADER_VISIBILITY_VERTEX;

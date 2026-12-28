@@ -54,7 +54,9 @@ fn build_id() {
 }
 
 /// A replacement's stage names and dxc's target profiles.
-const STAGES: [(&str, &str); 4] = [("compute", "cs_6_6"), ("pixel", "ps_6_6"), ("vertex", "vs_6_6"), ("mesh", "ms_6_6")];
+const STAGES: [(&str, &str); 5] = [
+    ("compute", "cs_6_6"), ("pixel", "ps_6_6"), ("vertex", "vs_6_6"), ("mesh", "ms_6_6"), ("corner_vs", "vs_6_6"),
+];
 
 /// The target profile of a file named `<16 hex>.<stage>` (without its
 /// extension); `None` for any other name.
@@ -209,7 +211,9 @@ fn replacements() {
     let repo = Path::new(env!("CARGO_MANIFEST_DIR")).ancestors().nth(2).unwrap();
     let shaders = repo.join("shaders");
     let sources = shaders.join("replace");
-    let out = repo.join("target").join("shader-replace");
+    println!("cargo:rerun-if-env-changed=VODKA_SHADER_TARGET_DIR");
+    let target = std::env::var_os("VODKA_SHADER_TARGET_DIR").map(PathBuf::from).unwrap_or_else(|| repo.join("target"));
+    let out = target.join("shader-replace");
     println!("cargo:rerun-if-changed={}", shaders.display());
     println!("cargo:rerun-if-changed={}", out.display());
     println!("cargo:rerun-if-env-changed=DXC");
@@ -223,7 +227,7 @@ fn replacements() {
     // separate Cargo target directories. Serialize the freshness check and
     // publication so another build cannot rename the same DXC staging file.
     let guard = std::fs::File::options().create(true).truncate(false).read(true).write(true)
-        .open(repo.join("target").join("shader-replace.lock"))
+        .open(target.join("shader-replace.lock"))
         .expect("open shader replacement build lock");
     guard.lock().expect("lock shader replacement outputs");
     let mut include = None;
@@ -241,10 +245,15 @@ fn replacements() {
             continue;
         }
         let Some(profile) = profile(name) else {
-            failed.push(format!("{}: not named <16 hex digits>.<compute|pixel|vertex|mesh>.{kind}", path.display()));
+            failed.push(format!("{}: not named <16 hex digits>.<compute|pixel|vertex|mesh|corner_vs>.{kind}", path.display()));
             continue;
         };
-        let from = modified(path);
+        // Corner entry points share their entire mesh implementation, including its per-hash constants.
+        let from = if let Some(hash) = name.strip_suffix(".corner_vs") {
+            modified(path).max(modified(&sources.join(format!("{hash}.mesh.hlsl"))))
+        } else {
+            modified(path)
+        };
         let extension = if kind == "hlsl" { "dxil" } else { kind };
         let to = out.join(format!("{name}.{extension}"));
         built.push(to.clone());

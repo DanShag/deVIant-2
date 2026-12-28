@@ -153,6 +153,17 @@ impl LoopProof<'_> {
         (limit > 0 && back == next && init.iter().all(|&v| self.k(v) == Some(0))).then_some(limit)
     }
 
+    // Rematerialization can leave two ANDs, one before the loop and one
+    // inside it. Equal operands here are invariant: the earlier AND must
+    // dominate the header, so neither input can be a loop-carried value.
+    fn same_bound(&self, a: V, b: V) -> bool {
+        a == b
+            || (self.header < self.m.phase_a_end
+                && matches!((self.m.op_of(a), self.m.op_of(b)),
+                (Some(Op::Bin(Bin::And, x, y)), Some(Op::Bin(Bin::And, u, v)))
+                    if (x == u && y == v) || (x == v && y == u)))
+    }
+
     // A dominating compare is insufficient if the zero arm can also enter.
     fn nonzero_on_entry(&self, n: V) -> bool {
         let mut b = self.header;
@@ -164,7 +175,9 @@ impl LoopProof<'_> {
             let Some(&Op::Cmp(p, x, y)) = self.m.op_of(c) else {
                 continue;
             };
-            if !(x == n && self.k(y) == Some(0) || y == n && self.k(x) == Some(0)) {
+            if !(self.k(y) == Some(0) && self.same_bound(x, n)
+                || self.k(x) == Some(0) && self.same_bound(y, n))
+            {
                 continue;
             }
             let dest = match p {
@@ -357,6 +370,61 @@ impl LoopProof<'_> {
         }
     }
 
+    // A side-effect-free, single-block spin may leave by the cap alone.
+    // Once the separate abort edge is proven dead, a two-block counter
+    // can also fold, but only with its own proof of finite progress.
+    fn spin_exit(&self, uses: &[u32]) -> Option<usize> {
+        let h = self.header;
+        let l = self.latch;
+        let Term::CondBr(c, yes, no) = self.m.blocks[h].term? else {
+            return None;
+        };
+        if yes == no || (yes != l && no != l) {
+            return None;
+        }
+        if l != h && (self.tree.preds[l] != [h] || self.m.blocks[l].term != Some(Term::Br(h))) {
+            return None;
+        }
+        let stay = yes == l;
+        let capped = |v| self.guard_limit(v, stay).is_some();
+        let finite = match *self.m.op_of(c)? {
+            Op::Bin(Bin::Or, x, y) if !stay => capped(x) || capped(y),
+            Op::Bin(Bin::And, x, y) if stay => capped(x) || capped(y),
+            _ => capped(c) || self.exits(c, stay, 4096, 1),
+        };
+        if !finite {
+            return None;
+        }
+        // Account for every use, including PHI edges and the test. Even
+        // a single escaping counter (e.g. into the exit PHI) forbids this.
+        let mut local = HashMap::<u32, u32>::new();
+        let mut count = |v| {
+            if let V::Inst(i) = v {
+                *local.entry(i).or_default() += 1;
+            }
+        };
+        count(c);
+        let ids = || {
+            [Some(h), (l != h).then_some(l)]
+                .into_iter()
+                .flatten()
+                .flat_map(|b| {
+                    let block = &self.m.blocks[b];
+                    block.phis.iter().chain(&block.body)
+                })
+        };
+        for &i in ids() {
+            let op = &self.m.insts[i as usize].op;
+            if !matches!(op, Op::Phi(_) | Op::Bin(..) | Op::Cmp(..)) {
+                return None;
+            }
+            for_each_operand(op, &mut count);
+        }
+        ids()
+            .all(|&i| local.get(&i).copied().unwrap_or(0) == uses[i as usize])
+            .then_some(if stay { no } else { yes })
+    }
+
     fn rewrite(&self) -> Option<(Term, Option<usize>)> {
         let Term::CondBr(cond, t, f) = self.m.blocks[self.latch].term? else {
             return None;
@@ -453,6 +521,7 @@ impl Module {
         if !self.is_reducible_cfg(&tree) {
             return false;
         }
+        let uses = (self.phase_a_end != 0).then(|| self.instruction_uses());
         let mut changes = Vec::new();
         for &header in &tree.order[1..] {
             let mut latches = tree.preds[header]
@@ -480,7 +549,13 @@ impl Module {
                 latch,
                 body,
             };
-            if let Some((term, removed)) = proof.rewrite() {
+            if let Some(exit) = uses
+                .as_ref()
+                .filter(|_| header < self.phase_a_end)
+                .and_then(|u| proof.spin_exit(u))
+            {
+                changes.push((header, Term::Br(exit), Some(latch)));
+            } else if let Some((term, removed)) = proof.rewrite() {
                 changes.push((latch, term, removed));
             }
         }

@@ -76,6 +76,18 @@ struct MeshVert
     float4 prevPos   : TEXCOORD6;
 };
 
+// Direct ResourceHeap indices stop at the title's null slot (lower.rs
+// heap_slot). Table entries already use host slots and must not be clamped.
+uint foliage_title_slot(uint word)
+{
+    uint index = word & 0x07ffffffu;
+#ifdef FOLIAGE_CORNER_VS
+    return min(index, TITLE_VIEW_LIMIT);
+#else
+    return index;
+#endif
+}
+
 uint safe_addr(uint base, uint off)
 {
     uint sum = off + base;
@@ -434,7 +446,7 @@ float3 eval_wind_field(
                     float  vWeight  = asfloat(vHdr.x);
                     float  vMipScl  = asfloat(vHdr.y);
                     uint   normMode = vHdr.z;
-                    uint   vTexSlot = vHdr.w & 0x07ffffffu;
+                    uint   vTexSlot = foliage_title_slot(vHdr.w);
 
                     float3 rel = samplePos - vOrig;
                     float2 vUV = float2(rel.x * vInvXY.x, mad(-rel.y, vInvXY.y, 1.0f));
@@ -800,6 +812,17 @@ void blend_bone_matrix(
 }
 #endif
 
+#include "foliage_corner.hlsli"
+
+#ifdef FOLIAGE_CORNER_VS
+MeshVert main(uint vid : SV_VertexID, uint instance : SV_InstanceID)
+{
+    uint tid = vid / 3u;
+    uint gid = instance & 0x01ffffffu;
+    // #2811: retain the opaque zero used by the mesh entry. All vertex IDs
+    // are 0..383, including when a wave spans more than one group.
+    uint udZero = WaveReadLaneFirst(vid) >> 31u;
+#else
 [numthreads(128, 1, 1)]
 [outputtopology("triangle")]
 void main(
@@ -810,6 +833,8 @@ void main(
 {
     // #2811: dynamic CBV row offset (0 on every GPU, opaque to NVIDIA compiler).
     uint udZero    = WaveReadLaneFirst(groupId.x) >> 31u;
+    uint gid       = groupId.x;
+#endif
     uint4 ud2      = ud[2u + udZero];
     uint4 ud3      = ud[3u + udZero];
     uint tabA      = ud2.x;
@@ -817,7 +842,6 @@ void main(
     uint tabC      = ud2.z;
     uint packedCmd = ud3.y;
 
-    uint gid       = groupId.x;
     uint packShift = packedCmd >> 29;
 
     RawBuf propBuf    = open_raw(tabB, 96u);
@@ -853,7 +877,7 @@ void main(
             if (baseIdx != 32767u)
             {
                 RawBuf globalCfg = open_raw(tabA, 1600u);
-                typedSlot  = globalCfg.buf.Load(globalCfg.base + 2040u) & 0x07ffffffu;
+                typedSlot  = foliage_title_slot(globalCfg.buf.Load(globalCfg.base + 2040u));
                 typedBase  = baseIdx << 4;
                 validTyped = true;
             }
@@ -925,17 +949,29 @@ void main(
     }
 
     bool invalid = (outV == 0u) || (outP == 0u) || (outV > 128u) || (outP > 128u);
+#ifdef FOLIAGE_CORNER_VS
+    if (invalid || tid >= outP)
+        return culled_corner();
+#else
     uint finalV  = invalid ? 0u : outV;
     uint finalP  = invalid ? 0u : outP;
     SetMeshOutputCounts(finalV, finalP);
     if (invalid)
         return;
+#endif
 
     // Emit triangle indices immediately so primitive registers die before vertex/wind work
+#ifdef FOLIAGE_CORNER_VS
+    uint  instSlotP    = instSlot0;
+    uint2 mDescP       = mDesc0;
+    uint  cornerLocalV = 0u;
+#endif
     if (tid < outP)
     {
         uint3 tri          = uint3(0u, 0u, 0u);
+#ifndef FOLIAGE_CORNER_VS
         uint2 mDescP       = mDesc0;
+#endif
         uint  localP       = tid;
         uint  primVertBase = 0u;
 
@@ -959,13 +995,22 @@ void main(
             if (indirectEntryP >= 0)
             {
                 subMeshletP = asuint(indirectEntryP) & 65535u;
+#ifdef FOLIAGE_CORNER_VS
+                instSlotP   = asuint(indirectEntryP) >> 16;
+#endif
             }
             else
             {
                 subMeshletP = meshletSlotP % meshletCount;
+#ifdef FOLIAGE_CORNER_VS
+                instSlotP   = meshletSlotP / meshletCount;
+#endif
             }
 #else
             subMeshletP = meshletSlotP % meshletCount;
+#ifdef FOLIAGE_CORNER_VS
+            instSlotP   = meshletSlotP / meshletCount;
+#endif
 #endif
             mDescP = meshletBuf.buf.Load2(safe_addr(meshletBuf.base, 12u + (subMeshletP << 4)));
         }
@@ -973,6 +1018,9 @@ void main(
         uint pVertCount  = (mDescP.x & 127u) + 1u;
         uint pPrimCount  = ((mDescP.x >> 7) & 127u) + 1u;
         uint primListIdx = (mDescP.y >> 16) | ((mDescP.x << 1) & 65536u);
+#ifdef FOLIAGE_CORNER_VS
+        uint3 localTri = uint3(0u, 0u, 0u);
+#endif
 
         if (localP < pPrimCount)
         {
@@ -982,21 +1030,47 @@ void main(
             {
                 uint3 outIdx = idx + primVertBase;
                 if (outIdx.x < outV && outIdx.y < outV && outIdx.z < outV)
+                {
                     tri = outIdx;
+#ifdef FOLIAGE_CORNER_VS
+                    localTri = idx;
+#endif
+                }
             }
         }
+#ifdef FOLIAGE_CORNER_VS
+        if (all(tri == tri.xxx))
+            return culled_corner();
+        uint corner = vid % 3u;
+        tid = corner == 0u ? tri.x : (corner == 1u ? tri.y : tri.z);
+        cornerLocalV = corner == 0u ? localTri.x : (corner == 1u ? localTri.y : localTri.z);
+    }
+    else
+        return culled_corner();
+#else
         tris[tid] = tri;
     }
 
     // Inactive vertex threads exit immediately
     if (tid >= outV)
         return;
+#endif
 
+#ifdef FOLIAGE_CORNER_VS
+    uint  instSlot = instSlotP;
+    uint2 mDescV   = mDescP;
+    uint  localV   = (packShift != 0u) ? cornerLocalV : tid;
+
+    // Fast path reuses subP/mDescP/instSlotP from primitive decode; exact fallback
+    // only if a packed meshlet ever had localTri >= packV.
+    if (packShift != 0u && cornerLocalV >= packV)
+#else
     uint  instSlot = instSlot0;
     uint2 mDescV   = mDesc0;
     uint  localV   = tid;
 
     if (packShift != 0u)
+#endif
     {
         uint subV = tid / packV;
         localV    = tid - subV * packV;
@@ -1036,8 +1110,7 @@ void main(
     if (localV >= mVertCount)
     {
         MeshVert z = (MeshVert)0;
-        verts[tid] = z;
-        return;
+        EMIT_VERTEX(z);
     }
 
     // Check per-instance cull bitmask early: culled instances output degenerate (0,0,0,1)
@@ -1052,8 +1125,7 @@ void main(
     {
         MeshVert z = (MeshVert)0;
         z.pos = float4(0.0f, 0.0f, 0.0f, 1.0f);
-        verts[tid] = z;
-        return;
+        EMIT_VERTEX(z);
     }
 
     float instAlpha = float((instMeta >> 16) & 255u) * INV_255;
@@ -1363,10 +1435,16 @@ void main(
                 {
                     uint tx = uint(canopyTile.x);
                     uint ty = uint(canopyTile.y);
-                    uint tileSlot = canopyBuf.buf.Load(safe_addr(canopyBuf.base, 8u + (((ty << 1) + tx) << 2))) & 0x07ffffffu;
+                    uint tileSlot = foliage_title_slot(canopyBuf.buf.Load(safe_addr(canopyBuf.base, 8u + (((ty << 1) + tx) << 2))));
                     Texture2D<float4> tileTex = ResourceDescriptorHeap[NonUniformResourceIndex(tileSlot)];
                     float2 tuv = float2(frac(canopyTile.x), 1.0f - frac(canopyTile.y));
+#ifdef FOLIAGE_CORNER_VS
+                    // Pascal Rule 3: pair NonUniformResourceIndex texture with local NonUniformResourceIndex sampler.
+                    SamplerState tileSamp65 = SamplerDescriptorHeap[NonUniformResourceIndex(65u + udZero)];
+                    canopyMask = tileTex.SampleLevel(tileSamp65, tuv, 0.0f).y;
+#else
                     canopyMask = tileTex.SampleLevel(samp65, tuv, 0.0f).y;
+#endif
                 }
                 shelter = 1.0f - canopyMask;
 
@@ -1447,5 +1525,5 @@ void main(
                          prevClip.y * -0.5f * jitterScale.y,
                          prevClip.z,
                          prevClip.w);
-    verts[tid] = o;
+    EMIT_VERTEX(o);
 }

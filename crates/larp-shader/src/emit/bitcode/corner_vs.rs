@@ -1475,6 +1475,11 @@ impl Module {
             half: false,
         });
 
+        // The optimizer leaves block indices stable. The wave replay and
+        // Phase B are allocated after this boundary.
+        if super::opt::phase_a_enabled() {
+            self.phase_a_end = phase_a_exit;
+        }
         Ok(())
     }
 
@@ -1651,6 +1656,7 @@ impl Module {
             }
         }
         let mut rewrites: Vec<(u32, usize, Ty)> = Vec::new();
+        let mut guard = None;
         for &mb in &rpo {
             for &pid in &self.blocks[mb].phis {
                 if uses[pid as usize].is_empty() {
@@ -1700,11 +1706,29 @@ impl Module {
                     && !self.is_undef_v(v_t)
                 {
                     rewrites.push((pid, t_idx, self.insts[pid as usize].ty));
+                } else if mb < self.phase_a_end
+                    && self.term(t) == Some(Term::Br(mb))
+                    && self.term(f) == Some(Term::Br(mb))
+                    && let Some(((pred::IULT, lane, count), false)) = cond_canon
+                    && let Some(&first) = uses[pid as usize].first()
+                {
+                    // A distinct count is useful only as a runtime guard.
+                    // Choose deterministically even with multiple facts.
+                    if let Some(other) = known_cmp[first].keys().filter_map(|&(p, x, y)| {
+                        (p == pred::IULT && x == lane && count != y
+                            && uses[pid as usize].iter().all(|&b| known_cmp[b].get(&(p, x, y)) == Some(&true)))
+                            .then_some(y)
+                    }).min() {
+                        guard = Some((*d0, v_f, other));
+                    }
                 }
             }
         }
+        let guarded = guard.is_some_and(|(b, v, count)| {
+            self.guard_vertex_fallback(b, v, count, &preds, &idom, &uses)
+        });
         if rewrites.is_empty() {
-            return false;
+            return guarded;
         }
         for (pid, arm_idx, ty) in rewrites {
             let u = self.undef(ty);

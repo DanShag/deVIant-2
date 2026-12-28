@@ -23068,6 +23068,7 @@ impl Meter {
         let fps = frames / elapsed.as_secs_f64();
         let ms = elapsed.as_secs_f64() * 1000.0 / frames;
         let draws = interval_draws as f64 / frames;
+        crate::frame::note_world_rendered(draws, now);
         let card_copies = interval_card_copies as f64 / frames;
         let card_barriers = interval_card_barriers as f64 / frames;
         (self.since, self.frames, self.drawn) = (std::time::Instant::now(), 0, drawn);

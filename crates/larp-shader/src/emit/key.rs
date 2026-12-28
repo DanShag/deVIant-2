@@ -45,6 +45,7 @@ pub const LATER_SWITCHES: &[&str] = &[
     "LARP_WATER_TAPS",
     "LARP_PLACE_VALUES",
     "LARP_NATIVE_CORNER_VS",
+    "LARP_PHASEA_ADCE",
 ];
 pub const EMULATION: &[&str] = &[
     "LARP_VIEW_LIMIT",

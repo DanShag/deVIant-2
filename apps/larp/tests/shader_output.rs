@@ -5,6 +5,14 @@ use std::process::Command;
 #[path = "../build_support/shader_output.rs"]
 mod shader_output;
 
+fn compiled_shaders() -> std::path::PathBuf {
+    let repo = Path::new(env!("CARGO_MANIFEST_DIR")).ancestors().nth(2).unwrap();
+    option_env!("VODKA_SHADER_TARGET_DIR")
+        .map(std::path::PathBuf::from)
+        .unwrap_or_else(|| repo.join("target"))
+        .join("shader-replace")
+}
+
 #[test]
 fn staging_refreshes_its_own_files_but_preserves_custom_packs() {
     let root = std::env::temp_dir().join(format!("vodka-shaders-{}", std::process::id()));
@@ -45,7 +53,7 @@ fn cargo_binary_finds_compiled_replacements_without_an_override() {
     );
 
     let repo = root.ancestors().nth(2).unwrap();
-    let compiled = repo.join("target/shader-replace");
+    let compiled = compiled_shaders();
     let bin = exe.parent().unwrap();
     let staged = bin.join("shader-replace");
     if !staged.join(".vodka-build").is_dir() {
@@ -68,7 +76,7 @@ fn cargo_binary_finds_compiled_replacements_without_an_override() {
 #[test]
 fn incomplete_promoted_replacement_falls_back_to_translation() {
     let root = Path::new(env!("CARGO_MANIFEST_DIR"));
-    let source = root.join("../../target/shader-replace");
+    let source = compiled_shaders();
     let dir = std::env::temp_dir().join(format!("vodka-promotions-{}", std::process::id()));
     fs::create_dir(&dir).unwrap();
     let name = "2dc364df5d3278b8.compute.dxil";

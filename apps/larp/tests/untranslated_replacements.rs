@@ -55,7 +55,10 @@ fn decal_resolve_layout() -> NativeProgram {
 // so an override in the environment cannot change what is read.
 #[test]
 fn a_program_that_does_not_translate_takes_its_replacement_only_with_an_interface() {
-    let dir = std::path::Path::new(env!("CARGO_MANIFEST_DIR")).join("../../target/shader-replace");
+    let dir = option_env!("VODKA_SHADER_TARGET_DIR")
+        .map(std::path::PathBuf::from)
+        .unwrap_or_else(|| std::path::Path::new(env!("CARGO_MANIFEST_DIR")).join("../../target"))
+        .join("shader-replace");
     if std::env::var_os("LARP_SHADER_REPLACE").as_deref() != Some(dir.as_os_str()) {
         let child = std::process::Command::new(std::env::current_exe().unwrap())
             .args([

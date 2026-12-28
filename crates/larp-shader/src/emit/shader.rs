@@ -1074,7 +1074,12 @@ impl Shader {
         let passes = super::shader_opt() & super::bitcode::opt::MODULE;
         if passes != 0 {
             self.m.place_shared = self.should_place_shared();
+            let adce = (self.pixel || self.mesh.is_some())
+                && super::bitcode::opt::phase_a_enabled();
             self.m.optimise(passes);
+            if adce && self.pixel && self.m.merge_discard_tails() {
+                self.m.optimise(passes);
+            }
             if let Some(mesh) = self.mesh
                 && super::bitcode::corner_vs::requested_for(super::by_hash::current_hash())
             {
@@ -1097,8 +1102,15 @@ impl Shader {
                         self.m.place_shared = false;
                         self.m.corner_vs = true;
                         self.m.optimise(passes);
+                        if adce {
+                            self.m.strip_bounded_loop_guards();
+                            self.m.clean_corner_cfg();
+                        }
                         if self.m.prune_dead_phi_arms() {
                             self.m.optimise(passes);
+                        }
+                        if adce {
+                            self.m.clean_corner_cfg();
                         }
                         self.m.prune_unused_funcs();
                         corner_vertices = mesh.max_primitives * 3;

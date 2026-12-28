@@ -11,7 +11,7 @@
 //! the programs the layer runs are those with their replacements.
 //!
 //! The folder holds `<hash>.<stage>.dxil`: the 16 hex digits the layer
-//! prints for a program, and `vertex`, `pixel`, `compute` or `mesh`. Only
+//! prints for a program, and `vertex`, `pixel`, `compute` or `mesh`. A `corner_vs` replaces only a mesh already lowered to a VS. Only
 //! the code is replaced: the translation still runs (or comes from the
 //! shader cache, which therefore never holds a replacement) and its
 //! [`HostShader`] is kept, its `dxil` swapped for the file's bytes. So a
@@ -52,11 +52,12 @@ use larp_shader::emit::{
 use larp_shader::{Container, DxilProgram, FourCC, HwStage, NativeProgram, ResourceType, RootType, ShaderKind};
 
 /// The stages a replacement can be for, as the layer names them.
-const STAGES: [(&str, ShaderKind); 4] = [
+const STAGES: [(&str, ShaderKind); 5] = [
     ("vertex", ShaderKind::Vertex),
     ("pixel", ShaderKind::Pixel),
     ("compute", ShaderKind::Compute),
     ("mesh", ShaderKind::Mesh),
+    ("corner_vs", ShaderKind::Vertex),
 ];
 
 /// The layer's name of a translated program's stage.
@@ -633,6 +634,14 @@ impl Replacements {
         if base.uses_promoted_bindings() && !larp_shader::emit::promote_bindings_enabled() {
             return None;
         }
+        // These files affect replacement_abi and the warm manifest together. They
+        // use the same fixed descriptor layout as the packaged foliage mesh code.
+        if key.1 == "corner_vs" && (!corner_enabled()
+            || larp_shader::emit::view_heap_limit() != 999_999
+            || larp_shader::emit::heap_view_slot() != 606_783)
+        {
+            return None;
+        }
         if key == FACE_RIG && !face_rig_supported(
             larp_shader::emit::host_is_amd(),
             crate::host::on_wine(),
@@ -859,7 +868,7 @@ fn read(dir: &Path, bundled: bool) -> Result<Replacements, String> {
     for path in declarations {
         let name = path.file_name().and_then(|n| n.to_str()).unwrap_or_default();
         let declared = key(name, ".views").ok_or_else(|| {
-            "not named <16 lower-case hex digits>.<vertex|pixel|compute|mesh>.views".to_owned()
+            "not named <16 lower-case hex digits>.<vertex|pixel|compute|mesh|corner_vs>.views".to_owned()
         });
         let declared = declared.and_then(|(hash, stage, _)| {
             let key = (hash, stage);
@@ -892,7 +901,7 @@ fn read(dir: &Path, bundled: bool) -> Result<Replacements, String> {
     for path in cbv_decls {
         let name = path.file_name().and_then(|n| n.to_str()).unwrap_or_default();
         let declared = key(name, ".cbvs")
-            .ok_or_else(|| "not named <16 lower-case hex digits>.<vertex|pixel|compute|mesh>.cbvs".to_owned())
+            .ok_or_else(|| "not named <16 lower-case hex digits>.<vertex|pixel|compute|mesh|corner_vs>.cbvs".to_owned())
             .and_then(|(hash, stage, _)| {
                 let key = (hash, stage);
                 if !files.contains_key(&key) {
@@ -917,7 +926,7 @@ fn read(dir: &Path, bundled: bool) -> Result<Replacements, String> {
     for path in srv_decls {
         let name = path.file_name().and_then(|n| n.to_str()).unwrap_or_default();
         let declared = key(name, ".srvs")
-            .ok_or_else(|| "not named <16 lower-case hex digits>.<vertex|pixel|compute|mesh>.srvs".to_owned())
+            .ok_or_else(|| "not named <16 lower-case hex digits>.<vertex|pixel|compute|mesh|corner_vs>.srvs".to_owned())
             .and_then(|(hash, stage, _)| {
                 let key = (hash, stage);
                 if !files.contains_key(&key) {
@@ -944,7 +953,7 @@ fn read(dir: &Path, bundled: bool) -> Result<Replacements, String> {
     for path in tsrv_decls {
         let name = path.file_name().and_then(|n| n.to_str()).unwrap_or_default();
         let declared = key(name, ".tsrvs")
-            .ok_or_else(|| "not named <16 lower-case hex digits>.<vertex|pixel|compute|mesh>.tsrvs".to_owned())
+            .ok_or_else(|| "not named <16 lower-case hex digits>.<vertex|pixel|compute|mesh|corner_vs>.tsrvs".to_owned())
             .and_then(|(hash, stage, _)| {
                 let key = (hash, stage);
                 if !files.contains_key(&key) {
@@ -971,7 +980,7 @@ fn read(dir: &Path, bundled: bool) -> Result<Replacements, String> {
     for path in tuav_decls {
         let name = path.file_name().and_then(|n| n.to_str()).unwrap_or_default();
         let declared = key(name, ".tuavs")
-            .ok_or_else(|| "not named <16 lower-case hex digits>.<vertex|pixel|compute|mesh>.tuavs".to_owned())
+            .ok_or_else(|| "not named <16 lower-case hex digits>.<vertex|pixel|compute|mesh|corner_vs>.tuavs".to_owned())
             .and_then(|(hash, stage, kind)| {
                 let key = (hash, stage);
                 if !files.contains_key(&key) {
@@ -1003,7 +1012,7 @@ fn read(dir: &Path, bundled: bool) -> Result<Replacements, String> {
     for path in interfaces {
         let name = path.file_name().and_then(|n| n.to_str()).unwrap_or_default();
         let declared = key(name, ".interface")
-            .ok_or_else(|| "not named <16 lower-case hex digits>.<vertex|pixel|compute|mesh>.interface".to_owned())
+            .ok_or_else(|| "not named <16 lower-case hex digits>.<vertex|pixel|compute|mesh|corner_vs>.interface".to_owned())
             .and_then(|(hash, stage, _)| {
                 let key = (hash, stage);
                 if !files.contains_key(&key) {
@@ -1028,7 +1037,7 @@ fn read(dir: &Path, bundled: bool) -> Result<Replacements, String> {
             continue;
         }
         let attached = key(name, ".miss.dxil")
-            .ok_or_else(|| "not named <16 lower-case hex digits>.<vertex|pixel|compute|mesh>.miss.dxil".to_owned())
+            .ok_or_else(|| "not named <16 lower-case hex digits>.<vertex|pixel|compute|mesh|corner_vs>.miss.dxil".to_owned())
             .and_then(|(hash, stage, kind)| {
                 let key = (hash, stage);
                 if !files.contains_key(&key) {
@@ -1433,7 +1442,7 @@ fn load_file(path: &Path, bundled: bool) -> Result<(ReplacementKey, File), Strin
     let name = path.file_name().and_then(|n| n.to_str()).unwrap_or_default();
     let Some((hash, stage, kind)) = key(name, ".dxil") else {
         return Err(
-            "not named <16 lower-case hex digits>.<vertex|pixel|compute|mesh>.dxil (or .views, a declaration)".to_owned()
+            "not named <16 lower-case hex digits>.<vertex|pixel|compute|mesh|corner_vs>.dxil (or .views, a declaration)".to_owned()
         );
     };
     let (bytes, digest_set, bindings, stores) = container(path, stage, kind, bundled)?;
@@ -1476,6 +1485,9 @@ fn container(
     let program = DxilProgram::parse(part.data).map_err(|e| format!("its DXIL part does not parse: {e}"))?;
     if program.kind != kind {
         return Err(format!("a {:?} program, named {stage}", program.kind));
+    }
+    if stage == "corner_vs" && program.shader_model != (6, 6) {
+        return Err("a corner replacement must be vs_6_6".to_owned());
     }
     if c.part(FourCC::RTS0).is_some() {
         return Err("it has a root signature of its own (RTS0); the host's is made from the translation".to_owned());
@@ -2073,10 +2085,61 @@ fn strip_unused_walker(host: &mut HostShader, bindings: &[Binding]) {
     host.root_uavs.retain(|&s| s != SLOT_FAULTS);
 }
 
+fn corner_enabled() -> bool {
+    static ENABLED: std::sync::OnceLock<bool> = std::sync::OnceLock::new();
+    *ENABLED.get_or_init(|| std::env::var("LARP_CORNER_REPLACE").as_deref() == Ok("1"))
+}
+
+// ISG1/OSG1 use 32-byte rows (larp_shader::emit::signature). DXC interns
+// repeated names and pads the string table differently than the translator.
+// Compare every row field except the string offset, and the actual name.
+fn same_signature(a: &[u8], b: &[u8]) -> bool {
+    fn rows(bytes: &[u8]) -> Option<&[u8]> {
+        let n = u32::from_le_bytes(bytes.get(..4)?.try_into().ok()?) as usize;
+        let start = u32::from_le_bytes(bytes.get(4..8)?.try_into().ok()?) as usize;
+        if n == 0 || start < 8 {
+            return None;
+        }
+        bytes.get(start..)?.get(..n.checked_mul(32)?)
+    }
+    fn name<'a>(bytes: &'a [u8], row: &[u8]) -> Option<&'a [u8]> {
+        let at = u32::from_le_bytes(row[4..8].try_into().ok()?) as usize;
+        let tail = bytes.get(at..)?;
+        let len = tail.iter().position(|&b| b == 0)?;
+        (len != 0).then_some(&tail[..len])
+    }
+    let (Some(x), Some(y)) = (rows(a), rows(b)) else { return false };
+    x.len() == y.len() && x.chunks_exact(32).zip(y.chunks_exact(32)).all(|(l, r)| {
+        l[..4] == r[..4] && l[8..] == r[8..] && name(a, l).is_some_and(|n| Some(n) == name(b, r))
+    })
+}
+
+fn corner_compatible(original: &[u8], replacement: &[u8]) -> bool {
+    let (Ok(a), Ok(b)) = (Container::parse(original), Container::parse(replacement)) else {
+        return false;
+    };
+    [FourCC::ISG1, FourCC::OSG1].into_iter().all(|part| {
+        matches!((a.part(part), b.part(part)), (Some(l), Some(r)) if same_signature(l.data, r.data))
+    })
+}
+
 /// As [`apply`], also returning the replacement DXIL's fail-closed
 /// `(writes_buffers, writes_images)` classification.
 pub(crate) fn apply_with_stores(hash: &str, stage: &str, host: &mut HostShader) -> Option<Applied> {
-    let file = file(hash, stage)?;
+    // A translated corner draw retains its vertex count. Never substitute
+    // vertex bytecode for a real MS or for a translation-less interface.
+    let (stage, file) = if stage == "mesh" && host.corner_vertices != 0
+        && let Some(candidate) = file(hash, "corner_vs")
+    {
+        if host.corner_vertices != 384 || !corner_compatible(&host.dxil, &candidate.bytes) {
+            REFUSED.fetch_add(1, Relaxed);
+            tracing::warn!(hash, "incompatible foliage corner count or signature; retaining translated VS");
+            return None;
+        }
+        ("corner_vs", candidate)
+    } else {
+        (stage, file(hash, stage)?)
+    };
     // Pack GTX10: `LARP_RT_MISS=1` or cards below ray-tracing tier 1.1: a
     // replacement that traces structures would be refused by the host and its
     // dispatches dropped. Its miss form, when the folder has one, is taken in
@@ -2237,6 +2300,10 @@ pub(crate) fn apply_with_stores(hash: &str, stage: &str, host: &mut HostShader) 
         );
         return None;
     }
+    if stage == "mesh" {
+        // A regular .mesh.dxil replaces the translated VS with a real MS.
+        with.corner_vertices = 0;
+    }
     *host = with;
     host.dxil = bytes.clone();
     // The replacement's own code says how it reads its views: no place is
@@ -2286,7 +2353,7 @@ pub(crate) fn apply_with_stores(hash: &str, stage: &str, host: &mut HostShader) 
 
 /// Whether the folder has a usable replacement for program `hash` of `stage`.
 pub fn has(hash: &str, stage: &str) -> bool {
-    file(hash, stage).is_some()
+    file(hash, stage).is_some() || (stage == "mesh" && file(hash, "corner_vs").is_some())
 }
 
 /// Program `hash` of `stage` does not translate: said if the folder has a
@@ -2460,6 +2527,63 @@ pub(crate) fn report() {
 mod tests {
     use super::{File, ReplacementHash, Replacements, SHADOW, key, retired};
     use std::sync::OnceLock;
+
+    #[test]
+    fn corner_stage_is_vertex_bytecode_for_a_mesh_hash() {
+        let (_, stage, kind) = key("89a622617919c92a.corner_vs.dxil", ".dxil").unwrap();
+        assert_eq!(stage, "corner_vs");
+        assert_eq!(kind, larp_shader::ShaderKind::Vertex);
+        assert!(key("89a622617919c92a.corner_vs.mesh.dxil", ".dxil").is_none());
+    }
+
+    #[test]
+    fn corner_signatures_allow_string_pooling_but_require_exact_rows() {
+        let mut a = vec![0u8; 40];
+        a[0] = 1;
+        a[4] = 8;
+        a[12] = 40;
+        a.extend_from_slice(b"TEXCOORD\0");
+        let mut b = a.clone();
+        b[12] = 41;
+        b.insert(40, 0);
+        assert!(super::same_signature(&a, &b));
+        for offset in [0, 4, 8, 12, 16, 20, 24, 28, 32, 33, 36, 41] {
+            let mut bad = b.clone();
+            bad[offset] ^= 1;
+            assert!(!super::same_signature(&a, &bad), "offset {offset}");
+        }
+        for end in 0..b.len() {
+            assert!(!super::same_signature(&a, &b[..end]));
+        }
+    }
+
+    #[test]
+    #[ignore = "run alone with LARP_TOP_DXBC_DIR, LARP_SHADER_REPLACE, LARP_NATIVE_CORNER_VS=1 and LARP_CORNER_REPLACE=1"]
+    fn real_foliage_corner_replacements_validate() {
+        use larp_shader::emit::{self, validator::Validator};
+        let dir = std::path::PathBuf::from(std::env::var_os("LARP_TOP_DXBC_DIR").unwrap());
+        emit::set_host_nvidia(true);
+        emit::set_host_max_wave(32);
+        emit::set_view_heap_limit(999_999);
+        emit::set_view_title_limit(606_782);
+        super::open().unwrap();
+        let mut validator = Validator::load(Validator::default_path().as_deref()).unwrap();
+        for hash in ["89a622617919c92a", "adc5c689b0552cc2", "a6a6702e5c2a8ba9"] {
+            let bytes = std::fs::read(dir.join(format!("{hash}.dxbc"))).unwrap();
+            assert!(super::has(hash, "mesh"));
+            let mut host = emit::with_promote_cbvs_disabled(|| emit::translate(&bytes)).unwrap();
+            assert_eq!(host.corner_vertices, 384);
+            validator.validate(&mut host.dxil).unwrap();
+            let original = host.dxil.clone();
+            let applied = super::apply_with_stores(hash, "mesh", &mut host).unwrap();
+            assert!(applied.path.ends_with(format!("{hash}.corner_vs.dxil")));
+            assert!(!applied.writes_buffers && !applied.writes_images);
+            assert_eq!(host.corner_vertices, 384);
+            assert_ne!(original, host.dxil);
+            validator.validate(&mut host.dxil).unwrap();
+            println!("{hash}: {} -> {} bytes, dxil.dll OK", original.len(), host.dxil.len());
+        }
+    }
 
     #[test]
     fn facial_rig_requires_wave64_on_wine_and_the_portable_heap_layout() {

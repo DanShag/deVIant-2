@@ -349,6 +349,8 @@ pub(crate) struct Module {
     /// (`LARP_NATIVE_CORNER_VS`), eligible for loop-aware register-pressure
     /// and wide-load optimization without disturbing meshemu `.cv11` or compute.
     pub(crate) corner_vs: bool,
+    /// Exclusive block limit for Phase A cleanup, zero when disabled.
+    phase_a_end: usize,
     /// Source wave width from the mesh program, independent of the host VS.
     pub(crate) mesh_wave_lanes: Option<u32>,
     /// A compute program for a Radeon card, whose repeated values are placed

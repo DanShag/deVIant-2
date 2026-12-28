@@ -70,6 +70,8 @@ pub(crate) mod finite_legacy_mul;
 pub(crate) mod flm3;
 pub(crate) mod flm_bounds;
 mod guarded;
+mod phase_a;
+pub(crate) use phase_a::phase_a_enabled;
 pub(crate) mod pressure;
 pub(crate) mod trial;
 mod values;
