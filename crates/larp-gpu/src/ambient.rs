@@ -1215,93 +1215,140 @@ void clear_air(uint3 at : SV_DispatchThreadID) {
 
 #ifdef REFLECT
 RWTexture2D<float3> reflected : register(u0);
-// Each texel of the reflections' image (half the picture's size): the light
-// the points around send along the reflected direction, as `raise` takes it
-// along the normal; `level` is the share, `constant` the share of the
-// title's sky kept, made no brighter than that.
+// Each texel of the reflections' image (half the picture's size): keeps the
+// title's real sky (`was`) verbatim when it fits within `sky_cap` of the local
+// / room radiance (outdoors by day and at night), while clamping and replacing
+// leaked exterior daytime sky indoors (100x brighter than the room) with the
+// directional room radiance `room_refl`. Does not apply diffuse `lit_share()`
+// (`knee`) to the sky ceiling so bright outdoor reflections are never dimmed,
+// and falls back to room radiance instead of skipping when `c.z >= 999.0`
+// (transparent glass over sky or empty depth).
 [RootSignature(RS)]
 [numthreads(8, 8, 1)]
 void reflect_light(uint3 at : SV_DispatchThreadID) {
     uint w, h;
     reflected.GetDimensions(w, h);
     if (at.x >= w || at.y >= h) return;
-    float2 size = float2(width, height);
-    int2 p = int2((float2(at.xy) + 0.5) * size / float2(w, h));
-    float3 c = seen(p, size);
-    // Nothing is reflected by the sky.
-    if (c.z >= 999.0) return;
-    float3 l = seen(p + int2(-1, 0), size), r = seen(p + int2(1, 0), size);
-    float3 u = seen(p + int2(0, -1), size), d = seen(p + int2(0, 1), size);
-    float3 dx = abs(l.z - c.z) < abs(r.z - c.z) ? c - l : r - c;
-    float3 dy = abs(u.z - c.z) < abs(d.z - c.z) ? c - u : d - c;
-    float3 n = normalize(cross(dy, dx) + float3(0, 0, -1e-9));
-    if (dot(n, c) > 0.0) n = -n;
-    float3 v = normalize(c);
-    float3 ray = v - 2.0 * dot(v, n) * n;
-    float2 g = (float2(p) + 0.5) / size * float2(PX, PY) - 0.5;
-    int2 g0 = int2(floor(g));
-    float2 f = g - float2(g0);
-    float4 sr = 0, sg = 0, sb = 0;
-    float sum = 0;
-    for (int k = 0; k < 4; k++) {
-        int2 q = clamp(g0 + int2(k & 1, k >> 1), int2(0, 0), int2(PX, PY) - 1);
-#ifdef AMBIENT_FAST
-        float z = points[POINTS_Z + q.y * PX + q.x].x;
-#else
-        float z = seen(int2((float2(q) + 0.5) * size / float2(PX, PY)), size).z;
-#endif
-        float2 b = float2(k & 1 ? f.x : 1 - f.x, k >> 1 ? f.y : 1 - f.y);
-        float wgt = (b.x * b.y + 1e-3) / (0.02 + abs(z - c.z) / c.z);
-        uint at0 = (q.y * PX + q.x) * 3;
-        sr += wgt * points[at0];
-        sg += wgt * points[at0 + 1];
-        sb += wgt * points[at0 + 2];
-        sum += wgt;
-    }
-    float3 all = float3(sr.w, sg.w, sb.w) / sum;
-    // Radiance from the first moments: three times the direction's share
-    // for an even spread of directions, a little less for a smooth image.
-    float3 found = all + 2.0 * float3(dot(sr.xyz, ray), dot(sg.xyz, ray), dot(sb.xyz, ray)) / sum;
-    found = clamp(found, 0.1 * all, 3.0 * all);
-    found = lerp(found, cells[CELLS].rgb, 0.2) * level * lit_share();
-    found = any(isnan(found)) || any(isinf(found)) ? 0.0 : max(found, 0.0);
-    found = clamp_hue(found);
     float3 was = reflected[at.xy];
     was = any(isnan(was)) || any(isinf(was)) ? 0.0 : max(was, 0.0);
     float has = dot(was, LUMA);
-    was *= min(1.0, dot(found, LUMA) / max(has, 1e-6));
-    reflected[at.xy] = lerp(found, was, constant);
+    // Leave unwritten / non-miss texels untouched so rough surfaces never glow.
+    if (has <= 1e-6) return;
+    float3 room_mean = max(cells[CELLS].rgb, 0.0);
+    room_mean = any(isnan(room_mean)) || any(isinf(room_mean)) ? 0.0 : room_mean;
+    float2 size = float2(width, height);
+    int2 p = int2((float2(at.xy) + 0.5) * size / float2(w, h));
+    float3 c = seen(p, size);
+    float3 base_found = room_mean;
+    if (c.z < 999.0) {
+        float3 l = seen(p + int2(-1, 0), size), r = seen(p + int2(1, 0), size);
+        float3 u = seen(p + int2(0, -1), size), d = seen(p + int2(0, 1), size);
+        float3 dx = abs(l.z - c.z) < abs(r.z - c.z) ? c - l : r - c;
+        float3 dy = abs(u.z - c.z) < abs(d.z - c.z) ? c - u : d - c;
+        float3 n = normalize(cross(dy, dx) + float3(0, 0, -1e-9));
+        if (dot(n, c) > 0.0) n = -n;
+        float3 v = normalize(c);
+        float3 ray = v - 2.0 * dot(v, n) * n;
+        float2 g = (float2(p) + 0.5) / size * float2(PX, PY) - 0.5;
+        int2 g0 = int2(floor(g));
+        float2 f = g - float2(g0);
+        float4 sr = 0, sg = 0, sb = 0;
+        float sum = 0;
+        for (int k = 0; k < 4; k++) {
+            int2 q = clamp(g0 + int2(k & 1, k >> 1), int2(0, 0), int2(PX, PY) - 1);
+#ifdef AMBIENT_FAST
+            float z = points[POINTS_Z + q.y * PX + q.x].x;
+#else
+            float z = seen(int2((float2(q) + 0.5) * size / float2(PX, PY)), size).z;
+#endif
+            float2 b = float2(k & 1 ? f.x : 1 - f.x, k >> 1 ? f.y : 1 - f.y);
+            float wgt = (b.x * b.y + 1e-3) / (0.02 + abs(z - c.z) / c.z);
+            uint at0 = (q.y * PX + q.x) * 3;
+            sr += wgt * points[at0];
+            sg += wgt * points[at0 + 1];
+            sb += wgt * points[at0 + 2];
+            sum += wgt;
+        }
+        float3 all = float3(sr.w, sg.w, sb.w) / max(sum, 1e-6);
+        float3 dir_found = all + 2.0 * float3(dot(sr.xyz, ray), dot(sg.xyz, ray), dot(sb.xyz, ray)) / max(sum, 1e-6);
+        dir_found = clamp(dir_found, 0.1 * all, 3.0 * all);
+        base_found = lerp(dir_found, room_mean, 0.2);
+    } else {
+        float2 g = (float2(at.xy) + 0.5) / float2(w, h) * float2(PX, PY) - 0.5;
+        int2 g0 = int2(floor(g));
+        float2 f = g - float2(g0);
+        float3 seen_there = 0.0;
+        [unroll]
+        for (int k = 0; k < 4; k++) {
+            int2 q = clamp(g0 + int2(k & 1, k >> 1), int2(0, 0), int2(PX, PY) - 1);
+            float2 b = float2(k & 1 ? f.x : 1.0 - f.x, k >> 1 ? f.y : 1.0 - f.y);
+            uint at0 = (uint(q.y) * PX + uint(q.x)) * 3;
+            float3 pt = float3(points[at0].w, points[at0 + 1].w, points[at0 + 2].w);
+            pt = any(isnan(pt)) || any(isinf(pt)) ? room_mean : max(pt, 0.0);
+            seen_there += (b.x * b.y) * pt;
+        }
+        base_found = lerp(seen_there, room_mean, 0.25);
+    }
+    base_found = any(isnan(base_found)) || any(isinf(base_found)) ? room_mean : max(base_found, 0.0);
+    float ref_l = max(dot(base_found, LUMA), dot(room_mean, LUMA));
+    float sky_cap = max(ref_l * level * 4.0, 0.05);
+    float keep = saturate(sky_cap / has);
+    float3 clamped_was = was * keep;
+    float3 room_refl = clamp_hue(base_found * level);
+    float rl = dot(room_refl, LUMA);
+    if (rl > sky_cap) room_refl *= sky_cap / max(rl, 1e-6);
+    float sky_w = lerp(constant, 1.0, keep * keep);
+    reflected[at.xy] = lerp(room_refl, clamped_was, sky_w);
 }
 #endif
 
 #ifdef BOUND
 RWTexture2D<float3> reflected : register(u0);
-// The same image where the scene's depth was not among the program's tables
-// (no point, no normal, so no reflected direction): each texel takes the
-// light the points around the surface seen there hold, whatever its
-// direction, and the room's slow mean before any point was gathered
-// (`strength`: 1 once they were). `level` and `constant` as above.
+// Fast sky-leak clamp for `Role::Miss` (and fallback when no scene depth is
+// bound): bilinearly samples the local radiance gathered by `Role::Resolve`'s
+// real depth pass (`points[at0].w`, when `strength > 0`) blended with the
+// room's slow mean `cells[CELLS].rgb`, then applies the exact `sky_cap` rule
+// as `reflect_light` without re-running `place`+`gather` on `CS_RayMiss`'s
+// empty R32_TYPELESS depth target.
 [RootSignature(RS)]
 [numthreads(8, 8, 1)]
 void bound_light(uint3 at : SV_DispatchThreadID) {
     uint w, h;
     reflected.GetDimensions(w, h);
     if (at.x >= w || at.y >= h) return;
-    float3 found = cells[CELLS].rgb;
-    if (strength > 0.0) {
-        uint2 q = min(uint2((float2(at.xy) + 0.5) / float2(w, h) * float2(PX, PY)), uint2(PX - 1, PY - 1));
-        uint at0 = (q.y * PX + q.x) * 3;
-        float3 seen_there = float3(points[at0].w, points[at0 + 1].w, points[at0 + 2].w);
-        found = lerp(seen_there, found, 0.2);
-    }
-    found *= level * lit_share();
-    found = any(isnan(found)) || any(isinf(found)) ? 0.0 : max(found, 0.0);
-    found = clamp_hue(found);
     float3 was = reflected[at.xy];
     was = any(isnan(was)) || any(isinf(was)) ? 0.0 : max(was, 0.0);
     float has = dot(was, LUMA);
-    was *= min(1.0, dot(found, LUMA) / max(has, 1e-6));
-    reflected[at.xy] = lerp(found, was, constant);
+    if (has <= 1e-6) return;
+    float3 room_mean = max(cells[CELLS].rgb, 0.0);
+    room_mean = any(isnan(room_mean)) || any(isinf(room_mean)) ? 0.0 : room_mean;
+    float3 base_found = room_mean;
+    if (strength > 0.0) {
+        float2 g = (float2(at.xy) + 0.5) / float2(w, h) * float2(PX, PY) - 0.5;
+        int2 g0 = int2(floor(g));
+        float2 f = g - float2(g0);
+        float3 seen_there = 0.0;
+        [unroll]
+        for (int k = 0; k < 4; k++) {
+            int2 q = clamp(g0 + int2(k & 1, k >> 1), int2(0, 0), int2(PX, PY) - 1);
+            float2 b = float2(k & 1 ? f.x : 1.0 - f.x, k >> 1 ? f.y : 1.0 - f.y);
+            uint at0 = (uint(q.y) * PX + uint(q.x)) * 3;
+            float3 pt = float3(points[at0].w, points[at0 + 1].w, points[at0 + 2].w);
+            pt = any(isnan(pt)) || any(isinf(pt)) ? room_mean : max(pt, 0.0);
+            seen_there += (b.x * b.y) * pt;
+        }
+        base_found = lerp(seen_there, room_mean, 0.25);
+    }
+    base_found = any(isnan(base_found)) || any(isinf(base_found)) ? room_mean : max(base_found, 0.0);
+    float ref_l = max(dot(base_found, LUMA), dot(room_mean, LUMA));
+    float sky_cap = max(ref_l * level * 4.0, 0.05);
+    float keep = saturate(sky_cap / has);
+    float3 clamped_was = was * keep;
+    float3 room_refl = clamp_hue(base_found * level);
+    float rl = dot(room_refl, LUMA);
+    if (rl > sky_cap) room_refl *= sky_cap / max(rl, 1e-6);
+    float sky_w = lerp(constant, 1.0, keep * keep);
+    reflected[at.xy] = lerp(room_refl, clamped_was, sky_w);
 }
 #endif
 
@@ -2136,19 +2183,23 @@ static KEPT: std::sync::atomic::AtomicBool = std::sync::atomic::AtomicBool::new(
 /// [`without_depth`] may read of them.
 static GATHERED: std::sync::atomic::AtomicBool = std::sync::atomic::AtomicBool::new(false);
 
-/// `LARP_AMBIENT_SPECULAR_BOUND=1` (off by default): a dispatch of the miss
-/// program whose tables hold the rays' image and no depth of the picture is
-/// followed all the same, by [`without_depth`].
-///
-/// Why: in the title's first minutes (the office of the opening, sessions
-/// 2026-11-28 00:37 and 00:45) the place of the depth held a 1x1 texture and
-/// no table entry was a depth of twice the image's size, so the stand-in ran
-/// in no frame for about three minutes: 241 to 570 dispatches every ten
-/// seconds left with the sky's light, in a room a hundred times darker. Skin,
-/// glasses and eyes mirrored the sky.
+fn parse_bound_asked(value: Option<&str>) -> bool {
+    !value.is_some_and(|v| v.trim() == "0")
+}
+
+/// `LARP_AMBIENT_SPECULAR_BOUND` (default ON when `specular` is enabled;
+/// `LARP_AMBIENT_SPECULAR_BOUND=0` disables): uses `bound_light` directly for
+/// `Role::Miss` (and depthless miss dispatches) without re-running
+/// `place`+`gather` on `CS_RayMiss`'s R32_TYPELESS depth target.
 fn bound_asked() -> bool {
     static ON: OnceLock<bool> = OnceLock::new();
-    *ON.get_or_init(|| std::env::var_os("LARP_AMBIENT_SPECULAR_BOUND").is_some_and(|v| v == "1"))
+    *ON.get_or_init(|| parse_bound_asked(std::env::var("LARP_AMBIENT_SPECULAR_BOUND").ok().as_deref()))
+}
+
+/// Whether `LARP_AMBIENT_DIAG=1` is active (used by `draw.rs` for one-shot
+/// table diagnostics on `Role::Miss`).
+pub(crate) fn diag_enabled() -> bool {
+    diag_on()
 }
 
 /// What the passes read and write, as views in the heap the list has set.
@@ -2157,6 +2208,10 @@ pub(crate) struct Views {
     pub(crate) image: D3D12_GPU_DESCRIPTOR_HANDLE,
     /// The scene's depth, for [`Role::Resolve`].
     pub(crate) depth: D3D12_GPU_DESCRIPTOR_HANDLE,
+    /// Guest resource identity of `depth` (0 if none/unknown), so `Role::Miss`
+    /// and `Role::Resolve` share `place`+`gather` only when targeting the exact
+    /// same depth resource in the same frame.
+    pub(crate) depth_res: u64,
     /// The size of the image, and how many slices it has.
     pub(crate) size: [u32; 2],
     pub(crate) slices: u32,
@@ -2359,8 +2414,9 @@ fn is_small_secondary_viewport(size: [u32; 2]) -> bool {
     false
 }
 
-/// The title's frame (its presents so far), the depth's view and size the
-/// points were last gathered from, by either stand-in.
+/// The title's frame (its presents so far), the depth's resource identity
+/// (falling back to descriptor handle when 0) and size the points were last
+/// gathered from, by either stand-in.
 static LAST_GATHER: Mutex<Option<(u64, u64, [u32; 2])>> = Mutex::new(None);
 
 /// Whether the points were gathered already in this frame from this depth
@@ -2370,7 +2426,8 @@ static LAST_GATHER: Mutex<Option<(u64, u64, [u32; 2])>> = Mutex::new(None);
 fn gathered_for(views: &Views, ask: bool) -> bool {
     static ON: OnceLock<bool> = OnceLock::new();
     let on = *ON.get_or_init(|| !std::env::var_os("LARP_AMBIENT_GATHER_ONCE").is_some_and(|v| v == "0"));
-    let key = (crate::queue::presented(), views.depth.ptr, views.depth_size);
+    let depth_id = if views.depth_res != 0 { views.depth_res } else { views.depth.ptr };
+    let key = (crate::queue::presented(), depth_id, views.depth_size);
     let mut last = LAST_GATHER.lock().unwrap_or_else(|e| e.into_inner());
     if on && ask && *last == Some(key) {
         return true;
@@ -2424,7 +2481,13 @@ pub(crate) fn after(list: &HostList, role: Role, views: &Views) -> bool {
     list.keep(&pass.cells);
     list.keep(&pass.points);
     let [strength, radius] = shade();
-    let floats = [level, constant, strength, radius, 0.1, 0.45];
+    let miss_bound = role == Role::Miss && bound_asked() && pass.bound.is_some();
+    let strength_word = if miss_bound {
+        if GATHERED.load(Ordering::Relaxed) { 1.0f32 } else { 0.0 }
+    } else {
+        strength
+    };
+    let floats = [level, constant, strength_word, radius, 0.1, 0.45];
     let mut words = [0u32; WORDS];
     for (to, v) in words.iter_mut().zip(floats) {
         *to = v.to_bits();
@@ -2479,11 +2542,10 @@ pub(crate) fn after(list: &HostList, role: Role, views: &Views) -> bool {
             }
             Role::Air => run(&pass.air, views.size[0].div_ceil(8), views.size[1].div_ceil(8), views.slices.div_ceil(2)),
             Role::Resolve => {
-                if constant == 0.0 {
+                if constant == 0.0 && !gathered_for(views, true) {
                     run(&pass.place, 8, 9, 1);
                     run(&pass.gather, if fast_math() { 10 } else { 20 }, 12, 1);
                     GATHERED.store(true, Ordering::Relaxed);
-                    gathered_for(views, false);
                 }
                 // What the title's resolve left, before the raise
                 // (diagnostics only): the probe resets the root arguments, so
@@ -2502,17 +2564,22 @@ pub(crate) fn after(list: &HostList, role: Role, views: &Views) -> bool {
                 diag_note(Path::Raise);
             }
             Role::Miss => {
-                // The points afresh, from this frame's depth: the diffuse
-                // stand-in makes them later in the frame. Once a frame and
-                // depth: the miss program runs for opaque, then transparent
-                // surfaces, of the same picture's depth, and a second place
-                // and gather made the same points (~1 ms on a GTX 1080).
-                if !gathered_for(views, true) {
-                    run(&pass.place, 8, 9, 1);
-                    run(&pass.gather, if fast_math() { 10 } else { 20 }, 12, 1);
-                    GATHERED.store(true, Ordering::Relaxed);
+                // `CS_RayMiss` binds an R32_TYPELESS target that reads 0 under
+                // `LARP_RT_MISS=1` (not `Role::Resolve`'s R32G8X24_TYPELESS
+                // scene depth). Running `place`+`gather` on it wasted ~0.4 ms/f
+                // and overwrote `pass.points` with z=1000m garbage. By default
+                // (`LARP_AMBIENT_SPECULAR_BOUND != 0`) run `pass.bound` directly
+                // using `Role::Resolve`'s real `pass.points` + `cells[CELLS]`.
+                if let Some(bound) = pass.bound.as_ref().filter(|_| miss_bound) {
+                    run(bound, views.size[0].div_ceil(8), views.size[1].div_ceil(8), 1);
+                } else {
+                    if !gathered_for(views, true) {
+                        run(&pass.place, 8, 9, 1);
+                        run(&pass.gather, if fast_math() { 10 } else { 20 }, 12, 1);
+                        GATHERED.store(true, Ordering::Relaxed);
+                    }
+                    run(&pass.reflect, views.size[0].div_ceil(8), views.size[1].div_ceil(8), 1);
                 }
-                run(&pass.reflect, views.size[0].div_ceil(8), views.size[1].div_ceil(8), 1);
             }
         }
     }
@@ -2682,5 +2749,18 @@ mod tests {
         assert_eq!(parse_preset_pair("-1,0"), None);
         assert_eq!(parse_preset_pair("6,-1"), None);
         assert_eq!(parse_preset_pair("x,1"), None);
+    }
+
+    #[test]
+    fn specular_and_bound_defaults_parse() {
+        assert_eq!(parse_specular(""), None);
+        assert_eq!(parse_specular("0"), None);
+        assert_eq!(parse_specular("1.0,0.0"), Some(Specular { share: 1.0, sky: 0.0 }));
+        assert_eq!(parse_specular("1.0,0.2"), Some(Specular { share: 1.0, sky: 0.2 }));
+        assert_eq!(parse_specular("0.8"), Some(Specular { share: 0.8, sky: 0.0 }));
+        assert!(parse_bound_asked(None));
+        assert!(parse_bound_asked(Some("1")));
+        assert!(!parse_bound_asked(Some("0")));
+        assert!(!parse_bound_asked(Some(" 0 ")));
     }
 }

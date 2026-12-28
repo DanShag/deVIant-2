@@ -10905,7 +10905,7 @@ impl State {
             let res = crate::resource::host_resource(resource as This)?;
             // SAFETY: a live resource.
             let desc = unsafe { res.GetDesc() };
-            Some((desc, host.gpu_handle(index)))
+            Some((desc, host.gpu_handle(index), resource))
         };
         let stencil_at = |(slot, offset): (u8, u32)| {
             let Some(&Root::Table(table)) = self.roots_ref(true).get(usize::from(slot)) else {
@@ -10948,7 +10948,7 @@ impl State {
                 .filter(|u| u.kind == kind && u.root == RootType::Table)
                 .filter(|u| kind != ResourceType::Srv || !stencil_at((u.slot, u.table_offset_dwords)))
                 .filter_map(|u| entry(kind, (u.slot, u.table_offset_dwords)))
-                .find(|(d, _)| fits(d))
+                .find(|(d, _, _)| fits(d))
         };
         let image = match role {
             Role::Miss => entry(ResourceType::Uav, at).or_else(|| {
@@ -10975,7 +10975,7 @@ impl State {
         // The optional neutral probe pass (`LARP_PROBE_NEUTRAL`).
         if role == Role::Resolve
             && crate::ambient::neutral_level().is_some()
-            && let Some((desc, handle)) = image.as_ref()
+            && let Some((desc, handle, _)) = image.as_ref()
             && at_slot(ResourceType::Uav, at.0, at.1).is_some_and(|(v, ..)| {
                 crate::ambient::neutral_view(&crate::descriptor::host::placed_texture(&v).unwrap_or(v))
             })
@@ -10985,18 +10985,18 @@ impl State {
         }
         let depth = match role {
             Role::Resolve => (if stencil_at(DEPTH) { None } else { entry(ResourceType::Srv, DEPTH) }).or_else(|| {
-                let size = image.as_ref().map(|(d, _)| (d.Width, d.Height));
+                let size = image.as_ref().map(|(d, _, _)| (d.Width, d.Height));
                 t.used
                     .iter()
                     .filter(|u| u.kind == ResourceType::Srv && u.root == RootType::Table)
                     .filter(|u| !stencil_at((u.slot, u.table_offset_dwords)))
                     .filter_map(|u| entry(ResourceType::Srv, (u.slot, u.table_offset_dwords)))
-                    .find(|(d, _)| depth_like(d) && size == Some((d.Width, d.Height)))
+                    .find(|(d, _, _)| depth_like(d) && size == Some((d.Width, d.Height)))
             }),
             Role::Miss => {
-                let of = image.as_ref().map(|(d, _)| *d);
+                let of = image.as_ref().map(|(d, _, _)| *d);
                 (if stencil_at(MISS_DEPTH) { None } else { entry(ResourceType::Srv, MISS_DEPTH) })
-                    .filter(|(d, _)| of.as_ref().is_some_and(|of| picture_depth(d, of)))
+                    .filter(|(d, _, _)| of.as_ref().is_some_and(|of| picture_depth(d, of)))
                     .or_else(|| {
                         let of = of?;
                         scan(ResourceType::Srv, &|d| picture_depth(d, &of))
@@ -11011,13 +11011,14 @@ impl State {
                 && crate::ambient::without_depth(list, &Views {
                     image,
                     depth: image,
+                    depth_res: 0,
                     size: [of.Width as u32, of.Height],
                     slices: 1,
                     depth_size: [of.Width as u32, of.Height],
                 })
         };
         if role == Role::Miss && (image.is_none() || depth.is_none()) {
-            let bound = image.is_some_and(|(of, image)| without_depth(&of, image));
+            let bound = image.is_some_and(|(of, image, _)| without_depth(&of, image));
             crate::ambient::note_miss(if bound { MissNote::Bound } else { MissNote::NotReady });
             if !bound {
                 static SEEN: std::sync::Mutex<Vec<String>> = std::sync::Mutex::new(Vec::new());
@@ -11031,7 +11032,7 @@ impl State {
                         .map(|u| {
                             let at = (u.slot, u.table_offset_dwords);
                             match entry(u.kind, at) {
-                                Some((d, _)) => format!("{:?}{:?} {}x{} f{} dim{}", u.kind, at, d.Width, d.Height, d.Format.0, d.Dimension.0),
+                                Some((d, _, _)) => format!("{:?}{:?} {}x{} f{} dim{}", u.kind, at, d.Width, d.Height, d.Format.0, d.Dimension.0),
                                 None => format!("{:?}{:?} -", u.kind, at),
                             }
                         })
@@ -11041,7 +11042,7 @@ impl State {
             }
             return bound;
         }
-        let (Some((of, image)), Some((seen, depth))) = (image, depth) else {
+        let (Some((of, image, img_res)), Some((seen, depth, depth_res))) = (image, depth) else {
             static SEEN: std::sync::Mutex<Vec<Role>> = std::sync::Mutex::new(Vec::new());
             let mut seen = SEEN.lock().unwrap_or_else(|e| e.into_inner());
             if !seen.contains(&role) {
@@ -11053,7 +11054,7 @@ impl State {
                     .map(|u| {
                         let at = (u.slot, u.table_offset_dwords);
                         match entry(u.kind, at) {
-                            Some((d, _)) => {
+                            Some((d, _, _)) => {
                                 format!("{:?}{:?} {}x{}x{} f{} dim{}", u.kind, at, d.Width, d.Height, d.DepthOrArraySize, d.Format.0, d.Dimension.0)
                             }
                             None => format!("{:?}{:?} -", u.kind, at),
@@ -11084,10 +11085,30 @@ impl State {
             }
             return false;
         }
+        if matches!(role, Role::Miss | Role::Resolve) && crate::ambient::diag_enabled() {
+            static LOGGED_ROLES: AtomicU64 = AtomicU64::new(0);
+            let bit = if role == Role::Resolve { 1u64 << 63 } else { 1u64 << layer.min(62) };
+            if LOGGED_ROLES.fetch_or(bit, Ordering::Relaxed) & bit == 0 {
+                tracing::info!(
+                    ?role,
+                    layer,
+                    img_res = format_args!("{img_res:#x}"),
+                    img_ptr = format_args!("{:#x}", image.ptr),
+                    img_size = ?(of.Width, of.Height),
+                    img_fmt = of.Format.0,
+                    depth_res = format_args!("{depth_res:#x}"),
+                    depth_ptr = format_args!("{:#x}", depth.ptr),
+                    depth_size = ?(seen.Width, seen.Height),
+                    depth_fmt = seen.Format.0,
+                    "ambient diag: bound resources"
+                );
+            }
+        }
         static RAN: AtomicU64 = AtomicU64::new(0);
         let ran = crate::ambient::after(list, role, &Views {
             image,
             depth,
+            depth_res: depth_res as u64,
             size: [of.Width as u32, of.Height],
             slices: u32::from(of.DepthOrArraySize),
             depth_size: [seen.Width as u32, seen.Height],
