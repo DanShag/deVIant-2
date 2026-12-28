@@ -26,7 +26,10 @@ use std::cell::Cell;
 use std::collections::{HashMap, HashSet};
 use std::sync::{Mutex, OnceLock};
 
-use super::{Attr, Bin, Const, Func, Module, Op, Term, Ty, TypeDef, V, for_each_operand, pred};
+use super::{
+    Attr, Bin, Const, Func, Module, Op, Term, Ty, TypeDef, V, for_each_operand, map_operands, pred,
+    successors,
+};
 use crate::emit::container::SigElement;
 
 #[derive(Debug, Clone)]
@@ -73,6 +76,7 @@ fn env_rule() -> &'static EnvRule {
 thread_local! {
     static FORCE: Cell<Option<bool>> = const { Cell::new(None) };
     static FORCE_PHASE0_RLF: Cell<Option<bool>> = const { Cell::new(None) };
+    static FORCE_WAVE_FOLD: Cell<Option<bool>> = const { Cell::new(None) };
 }
 
 /// Temporarily overrides `LARP_NATIVE_CORNER_VS` on the current thread (for tests).
@@ -87,6 +91,12 @@ pub fn with_phase0_rlf<R>(on: bool, f: impl FnOnce() -> R) -> R {
     crate::with_translation_setting(&FORCE_PHASE0_RLF, Some(on), f)
 }
 
+/// Temporarily overrides `LARP_CORNER_VS_WAVE_FOLD` on the current thread (for tests).
+#[cfg(test)]
+pub fn with_wave_fold<R>(on: bool, f: impl FnOnce() -> R) -> R {
+    crate::with_translation_setting(&FORCE_WAVE_FOLD, Some(on), f)
+}
+
 /// `LARP_CORNER_VS_PHASE0_RLF` (default on; `0`, `off`, `false` disables):
 /// lowers multi-instance mesh shaders whose tainted `dx.op.waveReadLaneFirst.*`
 /// feeds output counts through a closed, dominating prefix. Replay wave-local
@@ -97,6 +107,19 @@ pub fn phase0_rlf_enabled() -> bool {
     }
     static ON: OnceLock<bool> = OnceLock::new();
     *ON.get_or_init(|| crate::emit::lower::env_switch_on("LARP_CORNER_VS_PHASE0_RLF"))
+}
+
+/// `LARP_CORNER_VS_WAVE_FOLD` (default on; `0`, `off`, `false` disables):
+/// before Corner VS lowering, collapses pure per-lane `v_movrels_b32` waterfall
+/// self-loops and uniform fast-path `WaveAnyTrue(WaveReadLaneFirst(k) != k)`
+/// guards when structural proofs establish per-lane equivalence and Pascal Rule 3
+/// descriptor-handle uniformity safety.
+pub fn wave_fold_enabled() -> bool {
+    if let Some(forced) = FORCE_WAVE_FOLD.get() {
+        return forced;
+    }
+    static ON: OnceLock<bool> = OnceLock::new();
+    *ON.get_or_init(|| crate::emit::lower::env_switch_on("LARP_CORNER_VS_WAVE_FOLD"))
 }
 
 /// Whether `LARP_NATIVE_CORNER_VS` asks to lower mesh shader `hash` to a native Corner VS.
@@ -119,6 +142,7 @@ pub enum SkipReason {
     HasGroupsharedOrPrivate,
     EntryHasPredecessors,
     UnsupportedOp(&'static str),
+    UnsafeWaveFold(&'static str),
     TaintedWaveRead,
     PartialWaveRead,
     IndirectWaveCount,
@@ -224,6 +248,1297 @@ impl Module {
     /// per-primitive outputs as `nointerpolation` vertex outputs in `outputs`), or
     /// `Err(SkipReason)` without mutating `self`, `inputs`, or `outputs`.
     pub(crate) fn try_lower_mesh_to_corner_vs(
+        &mut self,
+        threads: [u32; 3],
+        topology: u8,
+        max_primitives: u32,
+        inputs: &mut Vec<SigElement>,
+        outputs: &mut Vec<SigElement>,
+        prims: &[SigElement],
+    ) -> Result<(), SkipReason> {
+        if topology != 2 || max_primitives == 0 || self.blocks.is_empty() {
+            return Err(SkipReason::NotTriangleMesh);
+        }
+        if !outputs.iter().any(|o| o.kind == 3) {
+            return Err(SkipReason::NoPositionOutput);
+        }
+        if self.globals.iter().any(|g| g.space == 3 || g.private) {
+            return Err(SkipReason::HasGroupsharedOrPrivate);
+        }
+
+        if wave_fold_enabled() && self.has_wave_fold_candidate() {
+            let saved_blocks = self.blocks.clone();
+            let saved_insts = self.insts.clone();
+            let saved_funcs = self.funcs.clone();
+            let saved_func_ids = self.func_ids.clone();
+            let saved_consts = self.consts.len();
+            let saved_types = self.types.len();
+            let res = self
+                .fold_corner_vs_waves(threads)
+                .and_then(|_| {
+                    self.try_lower_mesh_to_corner_vs_inner(
+                        threads,
+                        topology,
+                        max_primitives,
+                        inputs,
+                        outputs,
+                        prims,
+                    )
+                });
+            if res.is_err() {
+                self.blocks = saved_blocks;
+                self.insts = saved_insts;
+                self.funcs = saved_funcs;
+                self.func_ids = saved_func_ids;
+                if self.consts.len() > saved_consts {
+                    for constant in self.consts.drain(saved_consts..) {
+                        self.const_ids.remove(&constant);
+                    }
+                }
+                if self.types.len() > saved_types {
+                    for def in self.types.drain(saved_types..) {
+                        self.type_ids.remove(&def);
+                    }
+                    for cached in [
+                        &mut self.ty_void,
+                        &mut self.ty_i1,
+                        &mut self.ty_i8,
+                        &mut self.ty_i32,
+                        &mut self.ty_f32,
+                    ] {
+                        *cached = cached.filter(|t| (t.0 as usize) < saved_types);
+                    }
+                }
+            }
+            return res;
+        }
+
+        self.try_lower_mesh_to_corner_vs_inner(
+            threads,
+            topology,
+            max_primitives,
+            inputs,
+            outputs,
+            prims,
+        )
+    }
+
+    /// Cheap read-only scan checking whether the reachable CFG contains a
+    /// potentially foldable wave self-loop or `waveAnyTrue`/`waveAllTrue`
+    /// branch while containing no permanently disqualifying ops (such as
+    /// `quad*`, barriers, or UAV/memory stores).
+    fn has_wave_fold_candidate(&self) -> bool {
+        let (rpo, preds) = self.reachable_graph();
+        if rpo.is_empty() || rpo[0] != 0 || !preds[0].is_empty() {
+            return false;
+        }
+        let mut found = false;
+        for &b in &rpo {
+            let self_loop = matches!(
+                self.blocks[b].term,
+                Some(Term::CondBr(_, t, f)) if (t == b) ^ (f == b)
+            );
+            for &id in &self.blocks[b].body {
+                match &self.insts[id as usize].op {
+                    Op::Store(..) | Op::AtomicRmw(..) | Op::CmpXchg(..) => return false,
+                    Op::Call(f, _) => {
+                        let name = self.funcs[*f as usize].name.as_str();
+                        if name == "dx.op.barrier"
+                            || name == "dx.op.discard"
+                            || name.starts_with("dx.op.quad")
+                            || name.starts_with("dx.op.threadId.")
+                            || name.starts_with("dx.op.rawBufferStore.")
+                            || name.starts_with("dx.op.bufferStore.")
+                            || name.starts_with("dx.op.textureStore.")
+                            || name.starts_with("dx.op.atomic")
+                        {
+                            return false;
+                        }
+                        if name == "dx.op.waveAnyTrue"
+                            || name == "dx.op.waveAllTrue"
+                            || (self_loop && name.starts_with("dx.op.waveReadLaneFirst."))
+                        {
+                            found = true;
+                        }
+                    }
+                    _ => {}
+                }
+            }
+        }
+        found
+    }
+
+    fn compute_idom(n: usize, rpo: &[usize], preds: &[Vec<usize>]) -> (Vec<usize>, Vec<usize>) {
+        let mut rpo_num = vec![usize::MAX; n];
+        for (k, &b) in rpo.iter().enumerate() {
+            rpo_num[b] = k;
+        }
+        let mut idom = vec![usize::MAX; n];
+        if !rpo.is_empty() {
+            idom[rpo[0]] = rpo[0];
+        }
+        loop {
+            let mut changed = false;
+            for &b in rpo.iter().skip(1) {
+                let mut new_d = usize::MAX;
+                for &p in &preds[b] {
+                    if idom[p] == usize::MAX {
+                        continue;
+                    }
+                    if new_d == usize::MAX {
+                        new_d = p;
+                        continue;
+                    }
+                    let (mut x, mut y) = (p, new_d);
+                    while x != y {
+                        while rpo_num[x] > rpo_num[y] {
+                            x = idom[x];
+                        }
+                        while rpo_num[y] > rpo_num[x] {
+                            y = idom[y];
+                        }
+                    }
+                    new_d = x;
+                }
+                if idom[b] != new_d {
+                    idom[b] = new_d;
+                    changed = true;
+                }
+            }
+            if !changed {
+                break;
+            }
+        }
+        (rpo_num, idom)
+    }
+
+    fn apply_value_replacements(&mut self, repl: &HashMap<u32, V>) {
+        if repl.is_empty() {
+            return;
+        }
+        let resolve = |mut v: V| -> V {
+            let mut steps = 0usize;
+            while let V::Inst(id) = v {
+                if let Some(&next) = repl.get(&id)
+                    && next != v
+                    && steps < 64
+                {
+                    v = next;
+                    steps += 1;
+                } else {
+                    break;
+                }
+            }
+            v
+        };
+        for inst in &mut self.insts {
+            map_operands(&mut inst.op, |v| {
+                *v = resolve(*v);
+            });
+        }
+        for blk in &mut self.blocks {
+            if let Some(Term::CondBr(ref mut c, _, _)) = blk.term {
+                *c = resolve(*c);
+            }
+        }
+    }
+
+    fn prune_unreachable_and_phi_arms(&mut self) {
+        let reached = self.reached();
+        for (b, blk) in self.blocks.iter_mut().enumerate() {
+            if !reached[b] {
+                blk.body.clear();
+                blk.phis.clear();
+                continue;
+            }
+            for &pid in &blk.phis {
+                if let Op::Phi(ref mut arms) = self.insts[pid as usize].op {
+                    arms.retain(|&(_, pred_b)| reached[pred_b]);
+                }
+            }
+        }
+    }
+
+    fn is_pure_waterfall_op(&self, op: &Op) -> bool {
+        match op {
+            Op::Bin(..) | Op::Cast(..) | Op::Cmp(..) | Op::Select(..) | Op::Extract(..) => true,
+            Op::Call(f, _) => {
+                let func = &self.funcs[*f as usize];
+                if func.attr != Some(Attr::ReadNone) {
+                    return false;
+                }
+                let name = func.name.as_str();
+                name.starts_with("dx.op.unary.")
+                    || name.starts_with("dx.op.binary.")
+                    || name.starts_with("dx.op.tertiary.")
+                    || name == "dx.op.legacyF16ToF32"
+                    || name == "dx.op.legacyF32ToF16"
+                    || name.starts_with("dx.op.dot")
+                    || name == "dx.op.makeDouble"
+                    || name == "dx.op.splitDouble"
+            }
+            _ => false,
+        }
+    }
+
+    fn is_uniform_read_op(&self, op: &Op) -> bool {
+        if self.is_pure_waterfall_op(op) {
+            return true;
+        }
+        if let Op::Call(f, _) = op {
+            let name = self.funcs[*f as usize].name.as_str();
+            return name.starts_with("dx.op.cbufferLoadLegacy.")
+                || name.starts_with("dx.op.rawBufferLoad.")
+                || name.starts_with("dx.op.bufferLoad.")
+                || name.starts_with("dx.op.textureLoad.")
+                || name == "dx.op.getDimensions"
+                || name == "dx.op.createHandleFromHeap"
+                || name == "dx.op.createHandleFromBinding"
+                || name == "dx.op.createHandle"
+                || name == "dx.op.annotateHandle";
+        }
+        false
+    }
+
+    /// Returns whether a `dx.types.ResBind` constant aggregate represents a
+    /// sampler range (`class == 3`, or unknown/non-constant conservatively true).
+    fn res_bind_is_sampler(&self, v: V) -> bool {
+        let V::Const(ci) = v else { return true };
+        let Some((_, Const::Aggregate(fields))) = self.consts.get(ci as usize) else {
+            return true;
+        };
+        let Some(&class_ci) = fields.get(3) else {
+            return true;
+        };
+        match self.consts.get(class_ci as usize) {
+            Some((_, Const::Int(class))) => *class == 3,
+            _ => true,
+        }
+    }
+
+    fn is_bool_negation_of(&self, v: V, target: V) -> bool {
+        let V::Inst(id) = v else { return false };
+        matches!(
+            self.insts[id as usize].op,
+            Op::Bin(Bin::Xor, a, b)
+                if (a == target && self.int_k(b) == Some((1, 1)))
+                    || (b == target && self.int_k(a) == Some((1, 1)))
+        )
+    }
+
+    /// Runs the two structural Corner VS wave-folding passes before lowering:
+    /// 1. Pure per-lane `v_movrels_b32` waterfall self-loop collapse.
+    /// 2. Uniform fast-path `WaveAnyTrue(WaveReadLaneFirst(k) != k)` guard fold.
+    fn fold_corner_vs_waves(&mut self, threads: [u32; 3]) -> Result<(), SkipReason> {
+        self.fold_movrels_waterfall_loops()?;
+        self.fold_uniform_fast_path_guards(threads)?;
+        Ok(())
+    }
+
+    /// Collapses pure per-lane `v_movrels_b32` waterfall self-loops of the form:
+    ///   `%iter = phi [0, entry], [%iter_next, L]`
+    ///   `%acc  = phi [%init, entry], [%acc_next, L]`
+    ///   `%first = waveReadLaneFirst(%idx)`   (%idx loop-invariant)
+    ///   `%hit = icmp eq %first, %idx`
+    ///   `%val = pure_alu(%first, %acc, invariants...)`
+    ///   `%acc_next = select %hit, %val, %acc`
+    ///   `br (%hit || %iter_next >= K), exit, L`   (K >= 64)
+    /// into straight-line `pure_alu(%idx, %init, invariants...) -> br exit`.
+    fn fold_movrels_waterfall_loops(&mut self) -> Result<bool, SkipReason> {
+        let (rpo, preds) = self.reachable_graph();
+        let n = self.blocks.len();
+        let mut reachable = vec![false; n];
+        for &b in &rpo {
+            reachable[b] = true;
+        }
+        let inst_n = self.insts.len();
+        let mut def_block: Vec<Option<usize>> = vec![None; inst_n];
+        let mut use_sites: Vec<Vec<(usize, Option<u32>)>> = vec![Vec::new(); inst_n];
+        for &b in &rpo {
+            for &id in self.blocks[b].phis.iter().chain(self.blocks[b].body.iter()) {
+                def_block[id as usize] = Some(b);
+            }
+        }
+        for &b in &rpo {
+            for &id in self.blocks[b].phis.iter().chain(self.blocks[b].body.iter()) {
+                for_each_operand(&self.insts[id as usize].op, |v| {
+                    if let V::Inst(src) = v {
+                        use_sites[src as usize].push((b, Some(id)));
+                    }
+                });
+            }
+            if let Some(Term::CondBr(V::Inst(c), ..)) = self.blocks[b].term {
+                use_sites[c as usize].push((b, None));
+            }
+        }
+
+        let mut folded_any = false;
+        let mut repl: HashMap<u32, V> = HashMap::new();
+        let mut hit_ids: Vec<u32> = Vec::new();
+
+        for &b in &rpo {
+            let Some(Term::CondBr(cond, t, f)) = self.blocks[b].term else {
+                continue;
+            };
+            let (exit_blk, exit_on_true) = if f == b && t != b {
+                (t, true)
+            } else if t == b && f != b {
+                (f, false)
+            } else {
+                continue;
+            };
+            let reach_preds: Vec<usize> = preds[b]
+                .iter()
+                .copied()
+                .filter(|&p| reachable[p])
+                .collect();
+            if !reach_preds.contains(&b) || !reach_preds.iter().any(|&p| p != b) {
+                continue;
+            }
+
+            // Find the unique waveReadLaneFirst in `b` and ensure no other wave ops exist in `b`.
+            let mut rlf: Option<(u32, V)> = None;
+            let mut pure_body = true;
+            for &id in &self.blocks[b].body {
+                if let Op::Call(func_id, ref args) = self.insts[id as usize].op {
+                    let name = self.funcs[func_id as usize].name.as_str();
+                    if name.starts_with("dx.op.waveReadLaneFirst.") {
+                        if rlf.is_some() || args.len() != 2 {
+                            pure_body = false;
+                            break;
+                        }
+                        rlf = Some((id, args[1]));
+                        continue;
+                    }
+                }
+                if !self.is_pure_waterfall_op(&self.insts[id as usize].op) {
+                    pure_body = false;
+                    break;
+                }
+            }
+            let Some((rlf_id, idx)) = rlf else {
+                continue;
+            };
+            if !pure_body {
+                continue;
+            }
+            // `idx` must be loop-invariant (not defined in `b`).
+            if let V::Inst(src) = idx
+                && def_block[src as usize] == Some(b)
+            {
+                continue;
+            }
+            // `rlf_id` must not escape the loop block.
+            if use_sites[rlf_id as usize].iter().any(|&(ub, _)| ub != b) {
+                continue;
+            }
+
+            // Match `exit_cond`: if `exit_on_true` it is `cond`, else `xor(exit_cond, true)`.
+            let exit_cond = if exit_on_true {
+                cond
+            } else {
+                let V::Inst(cid) = cond else { continue };
+                match self.insts[cid as usize].op {
+                    Op::Bin(Bin::Xor, a, b_op) if self.int_k(b_op) == Some((1, 1)) => a,
+                    Op::Bin(Bin::Xor, a, b_op) if self.int_k(a) == Some((1, 1)) => b_op,
+                    _ => continue,
+                }
+            };
+
+            let is_hit = |v: V| -> Option<u32> {
+                let V::Inst(hid) = v else { return None };
+                if def_block[hid as usize] != Some(b) {
+                    return None;
+                }
+                match self.insts[hid as usize].op {
+                    Op::Cmp(pred::EQ, x, y)
+                        if (x == V::Inst(rlf_id) && y == idx)
+                            || (y == V::Inst(rlf_id) && x == idx) =>
+                    {
+                        Some(hid)
+                    }
+                    _ => None,
+                }
+            };
+
+            // Match either `hit` directly or `or(hit, iter_next >= K)` with `K >= 64`.
+            let (hit_id, counter_ids): (u32, Option<(u32, u32, u32, u32)>) =
+                if let Some(hid) = is_hit(exit_cond) {
+                    (hid, None)
+                } else {
+                    let V::Inst(or_id) = exit_cond else { continue };
+                    if def_block[or_id as usize] != Some(b) {
+                        continue;
+                    }
+                    let Op::Bin(Bin::Or, a, b_op) = self.insts[or_id as usize].op else {
+                        continue;
+                    };
+                    let (hid, bound_v) = if let Some(hid) = is_hit(a) {
+                        (hid, b_op)
+                    } else if let Some(hid) = is_hit(b_op) {
+                        (hid, a)
+                    } else {
+                        continue;
+                    };
+                    let V::Inst(bound_id) = bound_v else { continue };
+                    if def_block[bound_id as usize] != Some(b) {
+                        continue;
+                    }
+                    let next_id = match self.insts[bound_id as usize].op {
+                        Op::Cmp(pred::IUGE | pred::EQ, V::Inst(nid), k)
+                            if self.int_value(k).is_some_and(|v| v >= 64) =>
+                        {
+                            nid
+                        }
+                        Op::Cmp(pred::IUGT, V::Inst(nid), k)
+                            if self.int_value(k).is_some_and(|v| v >= 63) =>
+                        {
+                            nid
+                        }
+                        Op::Cmp(pred::IULE | pred::EQ, k, V::Inst(nid))
+                            if self.int_value(k).is_some_and(|v| v >= 64) =>
+                        {
+                            nid
+                        }
+                        Op::Cmp(pred::IULT, k, V::Inst(nid))
+                            if self.int_value(k).is_some_and(|v| v >= 63) =>
+                        {
+                            nid
+                        }
+                        _ => continue,
+                    };
+                    if def_block[next_id as usize] != Some(b) {
+                        continue;
+                    }
+                    let iter_phi_id = match self.insts[next_id as usize].op {
+                        Op::Bin(Bin::Add, V::Inst(pid), k) if self.int_value(k) == Some(1) => pid,
+                        Op::Bin(Bin::Add, k, V::Inst(pid)) if self.int_value(k) == Some(1) => pid,
+                        _ => continue,
+                    };
+                    if !self.blocks[b].phis.contains(&iter_phi_id) {
+                        continue;
+                    }
+                    let Op::Phi(ref arms) = self.insts[iter_phi_id as usize].op else {
+                        continue;
+                    };
+                    let iter_ok = arms.iter().all(|&(v, p)| {
+                        if !reachable[p] {
+                            true
+                        } else if p == b {
+                            v == V::Inst(next_id)
+                        } else {
+                            self.int_value(v) == Some(0)
+                        }
+                    });
+                    if !iter_ok {
+                        continue;
+                    }
+                    // Verify none of the counter/exit chain values escape or feed the loop body.
+                    let iter_uses_ok = use_sites[iter_phi_id as usize]
+                        .iter()
+                        .all(|&(ub, u)| ub == b && u == Some(next_id));
+                    let next_uses_ok = use_sites[next_id as usize]
+                        .iter()
+                        .all(|&(ub, u)| ub == b && (u == Some(iter_phi_id) || u == Some(bound_id)));
+                    let bound_uses_ok = use_sites[bound_id as usize]
+                        .iter()
+                        .all(|&(ub, u)| ub == b && u == Some(or_id));
+                    let or_uses_ok = use_sites[or_id as usize].iter().all(|&(ub, u)| {
+                        ub == b && (u.is_none() || (!exit_on_true && Some(V::Inst(u.unwrap())) == Some(cond)))
+                    });
+                    if !(iter_uses_ok && next_uses_ok && bound_uses_ok && or_uses_ok) {
+                        continue;
+                    }
+                    (hid, Some((iter_phi_id, next_id, bound_id, or_id)))
+                };
+
+            // Verify every non-counter PHI in `b` only updates when `hit == true`.
+            let iter_phi_opt = counter_ids.map(|c| c.0);
+            let mut phis_ok = true;
+            for &pid in &self.blocks[b].phis {
+                if Some(pid) == iter_phi_opt {
+                    continue;
+                }
+                let Op::Phi(ref arms) = self.insts[pid as usize].op else {
+                    phis_ok = false;
+                    break;
+                };
+                let Some(&(back_v, _)) = arms.iter().find(|&&(_, p)| p == b) else {
+                    phis_ok = false;
+                    break;
+                };
+                if back_v == V::Inst(pid) {
+                    continue;
+                }
+                let V::Inst(sel_id) = back_v else {
+                    phis_ok = false;
+                    break;
+                };
+                if def_block[sel_id as usize] != Some(b) {
+                    phis_ok = false;
+                    break;
+                }
+                let matches_guarded = match self.insts[sel_id as usize].op {
+                    Op::Select(c, _, f_val) if c == V::Inst(hit_id) && f_val == V::Inst(pid) => {
+                        true
+                    }
+                    Op::Select(c, t_val, _)
+                        if self.is_bool_negation_of(c, V::Inst(hit_id))
+                            && t_val == V::Inst(pid) =>
+                    {
+                        true
+                    }
+                    _ => false,
+                };
+                if !matches_guarded {
+                    phis_ok = false;
+                    break;
+                }
+            }
+            if !phis_ok {
+                continue;
+            }
+
+            // Proof succeeded: collapse self-loop `b` into straight-line code!
+            let mut drop_body: HashSet<u32> = HashSet::new();
+            drop_body.insert(rlf_id);
+            drop_body.insert(hit_id);
+            if let Some((_, next_id, bound_id, or_id)) = counter_ids {
+                drop_body.insert(next_id);
+                drop_body.insert(bound_id);
+                drop_body.insert(or_id);
+            }
+            if !exit_on_true
+                && let V::Inst(cid) = cond
+                && def_block[cid as usize] == Some(b)
+                && use_sites[cid as usize].iter().all(|&(ub, u)| ub == b && u.is_none())
+            {
+                drop_body.insert(cid);
+            }
+            repl.insert(rlf_id, idx);
+            hit_ids.push(hit_id);
+
+            let mut keep_phis = Vec::new();
+            for &pid in &self.blocks[b].phis {
+                if Some(pid) == iter_phi_opt {
+                    continue;
+                }
+                if let Op::Phi(ref mut arms) = self.insts[pid as usize].op {
+                    arms.retain(|&(_, p)| p != b && reachable[p]);
+                    if arms.len() == 1 {
+                        repl.insert(pid, arms[0].0);
+                        continue;
+                    }
+                }
+                keep_phis.push(pid);
+            }
+            self.blocks[b].phis = keep_phis;
+            self.blocks[b].body.retain(|id| !drop_body.contains(id));
+            self.blocks[b].term = Some(Term::Br(exit_blk));
+            folded_any = true;
+        }
+
+        if folded_any {
+            let b_true = self.bool(true);
+            for hid in hit_ids {
+                repl.insert(hid, b_true);
+            }
+            self.apply_value_replacements(&repl);
+            // Simplify `select true, t, f` -> `t` exposed by collapsing `hit -> true`.
+            let mut sel_repl: HashMap<u32, V> = HashMap::new();
+            for (id, inst) in self.insts.iter().enumerate() {
+                if let Op::Select(c, t_val, f_val) = inst.op {
+                    if self.int_k(c) == Some((1, 1)) {
+                        sel_repl.insert(id as u32, t_val);
+                    } else if self.int_k(c) == Some((1, 0)) {
+                        sel_repl.insert(id as u32, f_val);
+                    }
+                }
+            }
+            if !sel_repl.is_empty() {
+                self.apply_value_replacements(&sel_repl);
+                for blk in &mut self.blocks {
+                    blk.body.retain(|id| !sel_repl.contains_key(id));
+                }
+            }
+        }
+        Ok(folded_any)
+    }
+
+    /// Computes `tid`-taint over the reachable CFG, matching `try_lower_mesh_to_corner_vs_inner`.
+    fn compute_tid_taint(
+        &self,
+        threads: [u32; 3],
+        rpo: &[usize],
+        preds: &[Vec<usize>],
+        reachable: &[bool],
+        idom: &[usize],
+    ) -> (Vec<bool>, Vec<Vec<usize>>, Vec<bool>) {
+        let n = self.blocks.len();
+        let inst_n = self.insts.len();
+        let mut selectors = vec![Vec::new(); n];
+        let mut cyclic = vec![false; n];
+        for &b in rpo {
+            if self.blocks[b].phis.is_empty() || preds[b].len() < 2 {
+                continue;
+            }
+            let mut work = preds[b].clone();
+            let mut seen = HashSet::new();
+            while let Some(p) = work.pop() {
+                if !reachable[p] || !seen.insert(p) {
+                    continue;
+                }
+                if let Some(Term::CondBr(V::Inst(c), t, f)) = self.blocks[p].term
+                    && t != f
+                {
+                    selectors[b].push(c as usize);
+                }
+                if p == b {
+                    cyclic[b] = true;
+                    continue;
+                }
+                if p != idom[b] {
+                    work.extend_from_slice(&preds[p]);
+                }
+            }
+        }
+
+        let mut tainted = vec![false; inst_n];
+        for &b in rpo {
+            for &id in &self.blocks[b].body {
+                if let Op::Call(f, ref args) = self.insts[id as usize].op {
+                    let name = self.funcs[f as usize].name.as_str();
+                    if name == "dx.op.flattenedThreadIdInGroup.i32"
+                        || (name == "dx.op.threadIdInGroup.i32"
+                            && match args.get(1).and_then(|&a| self.int_value(a)) {
+                                Some(0) => true,
+                                Some(1) => threads[1] > 1,
+                                Some(2) => threads[2] > 1,
+                                _ => true,
+                            })
+                    {
+                        tainted[id as usize] = true;
+                    }
+                }
+            }
+        }
+        loop {
+            let mut changed = false;
+            for &b in rpo {
+                let split = cyclic[b] || selectors[b].iter().any(|&c| tainted[c]);
+                for &id in self.blocks[b].phis.iter().chain(self.blocks[b].body.iter()) {
+                    if tainted[id as usize] {
+                        continue;
+                    }
+                    let mut hit = split
+                        && matches!(
+                            &self.insts[id as usize].op,
+                            Op::Phi(arms) if arms.windows(2).any(|w| w[0].0 != w[1].0)
+                        );
+                    for_each_operand(&self.insts[id as usize].op, |v| {
+                        if let V::Inst(src) = v
+                            && tainted[src as usize]
+                        {
+                            hit = true;
+                        }
+                    });
+                    if hit {
+                        tainted[id as usize] = true;
+                        changed = true;
+                    }
+                }
+            }
+            if !changed {
+                break;
+            }
+        }
+        (tainted, selectors, cyclic)
+    }
+
+    fn reached_without_edge(&self, skip_from: usize, skip_to: usize) -> Vec<bool> {
+        let mut vis = vec![false; self.blocks.len()];
+        if self.blocks.is_empty() {
+            return vis;
+        }
+        let mut stack = vec![0usize];
+        vis[0] = true;
+        while let Some(b) = stack.pop() {
+            for &s in successors(self.blocks[b].term).iter() {
+                if b == skip_from && s == skip_to {
+                    continue;
+                }
+                if !vis[s] {
+                    vis[s] = true;
+                    stack.push(s);
+                }
+            }
+        }
+        vis
+    }
+
+    /// Folds uniform fast-path guards of the form:
+    ///   `%k0  = waveReadLaneFirst(%k)`
+    ///   `%diff = (%k0 != %k)`   (`icmp ne` or `xor (icmp eq %k0, %k), true`)
+    ///   `%any = waveAnyTrue(%diff)`
+    ///   `br %any, %slow, %fast`
+    /// (or the dual `waveAllTrue(%k0 == %k)`) into `br %fast` with `%k0 -> %k`
+    /// and any proven-uniform inner `waveReadLaneFirst(x) -> x` in `%fast`,
+    /// after structurally proving:
+    /// - Neither `%fast` nor `%slow` performs side effects or mesh outputs.
+    /// - `%k0` is used only in the guard and inside `%fast`'s exclusive region.
+    /// - Any inner `waveReadLaneFirst(x)` in `%fast` depends only on `%k0` and
+    ///   group-uniform values via deterministic/read-only ops.
+    /// - **Pascal Rule 3:** neither `%k0` nor any folded inner `waveReadLaneFirst`
+    ///   flows into any `CreateHandleFromHeap(..., nonUniformIndex=false)` index,
+    ///   any `SamplerDescriptorHeap` handle, or any wave-uniform-required op.
+    fn fold_uniform_fast_path_guards(&mut self, threads: [u32; 3]) -> Result<bool, SkipReason> {
+        let mut folded_any = false;
+        loop {
+            let (rpo, preds) = self.reachable_graph();
+            if rpo.is_empty() || rpo[0] != 0 || !preds[0].is_empty() {
+                break;
+            }
+            let n = self.blocks.len();
+            let inst_n = self.insts.len();
+            let mut reachable = vec![false; n];
+            for &b in &rpo {
+                reachable[b] = true;
+            }
+            let (_, idom) = Self::compute_idom(n, &rpo, &preds);
+            let (tainted, selectors, cyclic) =
+                self.compute_tid_taint(threads, &rpo, &preds, &reachable, &idom);
+
+            let mut def_block: Vec<Option<usize>> = vec![None; inst_n];
+            let mut use_sites: Vec<Vec<(usize, Option<u32>)>> = vec![Vec::new(); inst_n];
+            for &b in &rpo {
+                for &id in self.blocks[b].phis.iter().chain(self.blocks[b].body.iter()) {
+                    def_block[id as usize] = Some(b);
+                }
+            }
+            for &b in &rpo {
+                for &id in self.blocks[b].phis.iter().chain(self.blocks[b].body.iter()) {
+                    for_each_operand(&self.insts[id as usize].op, |v| {
+                        if let V::Inst(src) = v {
+                            use_sites[src as usize].push((b, Some(id)));
+                        }
+                    });
+                }
+                if let Some(Term::CondBr(V::Inst(c), ..)) = self.blocks[b].term {
+                    use_sites[c as usize].push((b, None));
+                }
+            }
+
+            // Locate the first uniform-fast-path guard branch.
+            struct Guard {
+                branch_blk: usize,
+                fast_blk: usize,
+                slow_blk: usize,
+                k0_id: u32,
+                k_val: V,
+                guard_ids: HashSet<u32>,
+            }
+            let mut candidate: Option<Guard> = None;
+
+            for &b in &rpo {
+                let Some(Term::CondBr(V::Inst(cond_id), t_blk, f_blk)) = self.blocks[b].term else {
+                    continue;
+                };
+                if t_blk == f_blk {
+                    continue;
+                }
+                // Unwrap optional boolean negation on the branch condition.
+                let mut guard_ids: HashSet<u32> = HashSet::new();
+                let (wave_id, inverted) = match self.insts[cond_id as usize].op {
+                    Op::Bin(Bin::Xor, V::Inst(inner), k) if self.int_k(k) == Some((1, 1)) => {
+                        guard_ids.insert(cond_id);
+                        (inner, true)
+                    }
+                    Op::Bin(Bin::Xor, k, V::Inst(inner)) if self.int_k(k) == Some((1, 1)) => {
+                        guard_ids.insert(cond_id);
+                        (inner, true)
+                    }
+                    _ => (cond_id, false),
+                };
+                let Op::Call(func_id, ref args) = self.insts[wave_id as usize].op else {
+                    continue;
+                };
+                if args.len() != 2 {
+                    continue;
+                }
+                let wname = self.funcs[func_id as usize].name.as_str();
+                let (want_ne, fast_on_true) = if wname == "dx.op.waveAnyTrue" {
+                    (true, inverted)
+                } else if wname == "dx.op.waveAllTrue" {
+                    (false, !inverted)
+                } else {
+                    continue;
+                };
+                guard_ids.insert(wave_id);
+                let V::Inst(arg_id) = args[1] else { continue };
+                let (cmp_id, cmp_negated) = match self.insts[arg_id as usize].op {
+                    Op::Bin(Bin::Xor, V::Inst(inner), k) if self.int_k(k) == Some((1, 1)) => {
+                        guard_ids.insert(arg_id);
+                        (inner, true)
+                    }
+                    Op::Bin(Bin::Xor, k, V::Inst(inner)) if self.int_k(k) == Some((1, 1)) => {
+                        guard_ids.insert(arg_id);
+                        (inner, true)
+                    }
+                    _ => (arg_id, false),
+                };
+                let Op::Cmp(p, lhs, rhs) = self.insts[cmp_id as usize].op else {
+                    continue;
+                };
+                let is_ne = match (p, cmp_negated) {
+                    (pred::NE, false) | (pred::EQ, true) => true,
+                    (pred::EQ, false) | (pred::NE, true) => false,
+                    _ => continue,
+                };
+                if is_ne != want_ne {
+                    continue;
+                }
+                guard_ids.insert(cmp_id);
+
+                let is_rlf_of = |cand: V, other: V| -> Option<(u32, V)> {
+                    let V::Inst(rlf_id) = cand else { return None };
+                    if let Op::Call(rf, ref rargs) = self.insts[rlf_id as usize].op
+                        && rargs.len() == 2
+                        && self.funcs[rf as usize]
+                            .name
+                            .starts_with("dx.op.waveReadLaneFirst.")
+                        && rargs[1] == other
+                    {
+                        Some((rlf_id, other))
+                    } else {
+                        None
+                    }
+                };
+                let Some((k0_id, k_val)) = is_rlf_of(lhs, rhs).or_else(|| is_rlf_of(rhs, lhs))
+                else {
+                    continue;
+                };
+                let (fast_blk, slow_blk) = if fast_on_true {
+                    (t_blk, f_blk)
+                } else {
+                    (f_blk, t_blk)
+                };
+                candidate = Some(Guard {
+                    branch_blk: b,
+                    fast_blk,
+                    slow_blk,
+                    k0_id,
+                    k_val,
+                    guard_ids,
+                });
+                break;
+            }
+
+            let Some(g) = candidate else {
+                break;
+            };
+
+            // 1. Verify exclusive single-entry fast/slow regions.
+            let reached_no_slow = self.reached_without_edge(g.branch_blk, g.slow_blk);
+            let reached_no_fast = self.reached_without_edge(g.branch_blk, g.fast_blk);
+            let mut fast_only = vec![false; n];
+            let mut slow_only = vec![false; n];
+            for &b in &rpo {
+                fast_only[b] = !reached_no_fast[b];
+                slow_only[b] = !reached_no_slow[b];
+            }
+            if !fast_only[g.fast_blk]
+                || !slow_only[g.slow_blk]
+                || fast_only[g.branch_blk]
+                || slow_only[g.branch_blk]
+            {
+                return Err(SkipReason::UnsafeWaveFold("non-exclusive fast/slow guard region"));
+            }
+
+            // 2. Verify guard condition & k0 do not escape improperly.
+            if use_sites[g.k0_id as usize]
+                .iter()
+                .any(|&(ub, u)| !fast_only[ub] && !slow_only[ub] && !u.is_some_and(|id| g.guard_ids.contains(&id)))
+            {
+                return Err(SkipReason::UnsafeWaveFold("guard waveReadLaneFirst escapes fast path"));
+            }
+            if !use_sites[g.k0_id as usize].iter().any(|&(ub, _)| fast_only[ub]) {
+                return Err(SkipReason::UnsafeWaveFold("guard waveReadLaneFirst unused in fast path"));
+            }
+            for &gid in &g.guard_ids {
+                if use_sites[gid as usize].iter().any(|&(ub, u)| {
+                    if ub == g.branch_blk && u.is_none() {
+                        return false;
+                    }
+                    !u.is_some_and(|uid| g.guard_ids.contains(&uid)) && !slow_only[ub]
+                }) {
+                    return Err(SkipReason::UnsafeWaveFold("waveAnyTrue guard escapes branch"));
+                }
+            }
+
+            // 3. Verify fast_only and slow_only have no side effects / mesh ops,
+            //    fast_only has no Ret and no wave ops except verifiable inner RLFs,
+            //    and fast/slow reconverge cleanly with valid continuation PHIs.
+            let mut inner_rlfs: Vec<(u32, V)> = Vec::new();
+            let mut fast_exits: HashSet<usize> = HashSet::new();
+            let mut slow_exits: HashSet<usize> = HashSet::new();
+            let check_side_effects = |blk: usize| -> Result<(), SkipReason> {
+                for &id in &self.blocks[blk].body {
+                    match &self.insts[id as usize].op {
+                        Op::Store(..) | Op::AtomicRmw(..) | Op::CmpXchg(..) => {
+                            return Err(SkipReason::UnsafeWaveFold("memory write in guard region"));
+                        }
+                        Op::Call(f, _) => {
+                            let name = self.funcs[*f as usize].name.as_str();
+                            if name == "dx.op.setMeshOutputCounts"
+                                || name == "dx.op.emitIndices"
+                                || name.starts_with("dx.op.storeVertexOutput.")
+                                || name.starts_with("dx.op.storePrimitiveOutput.")
+                                || name == "dx.op.barrier"
+                                || name == "dx.op.discard"
+                                || name.starts_with("dx.op.rawBufferStore.")
+                                || name.starts_with("dx.op.bufferStore.")
+                                || name.starts_with("dx.op.textureStore.")
+                                || name.starts_with("dx.op.atomic")
+                                || name.starts_with("dx.op.quad")
+                                || name.starts_with("dx.op.threadId.")
+                            {
+                                return Err(SkipReason::UnsafeWaveFold("side effect in guard region"));
+                            }
+                        }
+                        _ => {}
+                    }
+                }
+                Ok(())
+            };
+
+            for &b in &rpo {
+                if fast_only[b] {
+                    check_side_effects(b)?;
+                    if matches!(self.blocks[b].term, Some(Term::Ret) | None) {
+                        return Err(SkipReason::UnsafeWaveFold("fast path returns directly"));
+                    }
+                    for &s in successors(self.blocks[b].term).iter() {
+                        if !fast_only[s] {
+                            fast_exits.insert(s);
+                        }
+                    }
+                    for &id in &self.blocks[b].body {
+                        if let Op::Call(f, ref args) = self.insts[id as usize].op {
+                            let name = self.funcs[f as usize].name.as_str();
+                            if name.starts_with("dx.op.waveReadLaneFirst.") {
+                                if args.len() != 2 {
+                                    return Err(SkipReason::UnsafeWaveFold("bad inner waveReadLaneFirst"));
+                                }
+                                inner_rlfs.push((id, args[1]));
+                            } else if name.starts_with("dx.op.wave") {
+                                return Err(SkipReason::UnsafeWaveFold("non-RLF wave op in fast path"));
+                            }
+                        }
+                    }
+                } else if slow_only[b] {
+                    check_side_effects(b)?;
+                    for &s in successors(self.blocks[b].term).iter() {
+                        if !slow_only[s] {
+                            slow_exits.insert(s);
+                        }
+                    }
+                }
+            }
+
+            // Reconvergence: fast_only and slow_only must share at least one post-region block
+            // (directly or via reachability from fast_exits without entering slow_only), and
+            // every reachable continuation block must keep >= 1 predecessor in reached_no_slow.
+            let mut from_fast_exits = vec![false; n];
+            let mut stack: Vec<usize> = fast_exits.iter().copied().collect();
+            for &x in &stack {
+                from_fast_exits[x] = true;
+            }
+            while let Some(cur) = stack.pop() {
+                for &s in successors(self.blocks[cur].term).iter() {
+                    if !slow_only[s] && !from_fast_exits[s] {
+                        from_fast_exits[s] = true;
+                        stack.push(s);
+                    }
+                }
+            }
+            if !slow_exits.iter().any(|&x| from_fast_exits[x]) {
+                return Err(SkipReason::UnsafeWaveFold("fast and slow paths do not reconverge"));
+            }
+            for &b in &rpo {
+                if !reached_no_slow[b] || b == 0 {
+                    continue;
+                }
+                if !preds[b].iter().any(|&p| reached_no_slow[p]) {
+                    return Err(SkipReason::UnsafeWaveFold("continuation loses all predecessors"));
+                }
+            }
+
+            // 4. Prove every inner WaveReadLaneFirst(arg) in fast_only stays inside fast_only
+            //    and is uniform assuming k0 is uniform.
+            let mut verified_uniform: HashSet<u32> = HashSet::new();
+            verified_uniform.insert(g.k0_id);
+            for &(rlf_id, arg) in &inner_rlfs {
+                if use_sites[rlf_id as usize]
+                    .iter()
+                    .any(|&(ub, _)| !fast_only[ub] && !slow_only[ub])
+                {
+                    return Err(SkipReason::UnsafeWaveFold(
+                        "inner waveReadLaneFirst escapes fast path",
+                    ));
+                }
+                let mut memo: HashMap<u32, bool> = HashMap::new();
+                let mut visiting: HashSet<u32> = HashSet::new();
+                let ok = self.is_uniform_under_guard_key(
+                    arg,
+                    &tainted,
+                    &fast_only,
+                    &def_block,
+                    &verified_uniform,
+                    &mut memo,
+                    &mut visiting,
+                );
+                if !ok {
+                    return Err(SkipReason::UnsafeWaveFold(
+                        "inner waveReadLaneFirst depends on lane-varying value outside guard key",
+                    ));
+                }
+                verified_uniform.insert(rlf_id);
+            }
+
+            // 5. CRITICAL (Pascal Rule 3 & wave-uniformity safety):
+            //    Trace forward dataflow + control-flow taint from { k0_id } U { inner_rlfs }
+            //    across reached_no_slow. Refuse if ANY newly lane-varying value feeds a
+            //    CreateHandleFromHeap(..., nonUniformIndex=false) index, a sampler handle,
+            //    or any wave-uniform-required op!
+            let inner_rlf_set: HashSet<u32> = inner_rlfs.iter().map(|&(id, _)| id).collect();
+            let mut new_taint = vec![false; inst_n];
+            new_taint[g.k0_id as usize] = true;
+            for &id in &inner_rlf_set {
+                new_taint[id as usize] = true;
+            }
+            loop {
+                let mut changed = false;
+                for &b in &rpo {
+                    if !reached_no_slow[b] {
+                        continue;
+                    }
+                    let split = selectors[b].iter().any(|&c| new_taint[c])
+                        || (cyclic[b]
+                            && preds[b].iter().any(|&p| {
+                                reached_no_slow[p]
+                                    && matches!(
+                                        self.blocks[p].term,
+                                        Some(Term::CondBr(V::Inst(c), ..)) if new_taint[c as usize]
+                                    )
+                            }));
+                    for &id in self.blocks[b].phis.iter().chain(self.blocks[b].body.iter()) {
+                        if new_taint[id as usize] || g.guard_ids.contains(&id) {
+                            continue;
+                        }
+                        let mut hit = split
+                            && matches!(
+                                &self.insts[id as usize].op,
+                                Op::Phi(arms)
+                                    if arms
+                                        .iter()
+                                        .filter(|&&(_, p)| reached_no_slow[p])
+                                        .map(|&(v, _)| v)
+                                        .collect::<HashSet<_>>()
+                                        .len()
+                                        > 1
+                            );
+                        if !hit {
+                            for_each_operand(&self.insts[id as usize].op, |v| {
+                                if let V::Inst(src) = v
+                                    && new_taint[src as usize]
+                                {
+                                    hit = true;
+                                }
+                            });
+                        }
+                        if hit {
+                            new_taint[id as usize] = true;
+                            changed = true;
+                        }
+                    }
+                }
+                if !changed {
+                    break;
+                }
+            }
+
+            // Compute blocks inside a newly-divergent branch introduced by folding k0 -> k
+            // (branches inside fast_only, or branches outside fast_only whose condition was
+            // previously group-uniform and became lane-varying).
+            let mut div_block = vec![false; n];
+            for &b in &rpo {
+                if !reached_no_slow[b] {
+                    continue;
+                }
+                if let Some(Term::CondBr(V::Inst(c), t, f)) = self.blocks[b].term
+                    && t != f
+                    && new_taint[c as usize]
+                    && (fast_only[b] || !tainted[c as usize])
+                    && !g.guard_ids.contains(&c)
+                {
+                    let no_t = self.reached_without_edge(b, t);
+                    let no_f = self.reached_without_edge(b, f);
+                    for &x in &rpo {
+                        if reached_no_slow[x] && (!no_t[x] || !no_f[x]) {
+                            div_block[x] = true;
+                        }
+                    }
+                }
+            }
+
+            for &b in &rpo {
+                if !reached_no_slow[b] {
+                    continue;
+                }
+                for &id in &self.blocks[b].body {
+                    if id == g.k0_id || g.guard_ids.contains(&id) || inner_rlf_set.contains(&id) {
+                        continue;
+                    }
+                    let Op::Call(f, ref args) = self.insts[id as usize].op else {
+                        continue;
+                    };
+                    let name = self.funcs[f as usize].name.as_str();
+                    if name == "dx.op.createHandleFromHeap" {
+                        let idx_tainted = matches!(args.get(1), Some(&V::Inst(src)) if new_taint[src as usize]);
+                        let is_sampler = args.get(2).is_some_and(|&v| self.int_k(v) == Some((1, 1)));
+                        let is_non_uniform =
+                            args.get(3).is_some_and(|&v| self.int_k(v) == Some((1, 1)));
+                        if idx_tainted && (!is_non_uniform || is_sampler) {
+                            return Err(SkipReason::UnsafeWaveFold(
+                                "folded waveReadLaneFirst flows into uniform/sampler CreateHandleFromHeap",
+                            ));
+                        }
+                        if is_sampler && div_block[b] {
+                            return Err(SkipReason::UnsafeWaveFold(
+                                "sampler handle inside newly-divergent folded branch",
+                            ));
+                        }
+                    } else if name == "dx.op.createHandleFromBinding" {
+                        let is_sampler = args.get(1).is_none_or(|&v| self.res_bind_is_sampler(v));
+                        let idx_tainted =
+                            matches!(args.get(2), Some(&V::Inst(src)) if new_taint[src as usize]);
+                        let is_non_uniform =
+                            args.get(3).is_some_and(|&v| self.int_k(v) == Some((1, 1)));
+                        if idx_tainted && (!is_non_uniform || is_sampler) {
+                            return Err(SkipReason::UnsafeWaveFold(
+                                "folded waveReadLaneFirst flows into uniform/sampler CreateHandleFromBinding",
+                            ));
+                        }
+                        if is_sampler && div_block[b] {
+                            return Err(SkipReason::UnsafeWaveFold(
+                                "sampler binding handle inside newly-divergent folded branch",
+                            ));
+                        }
+                    } else if name == "dx.op.createHandle" {
+                        let is_sampler = args
+                            .get(1)
+                            .is_none_or(|&v| self.int_value(v) == Some(3));
+                        let idx_tainted =
+                            matches!(args.get(3), Some(&V::Inst(src)) if new_taint[src as usize]);
+                        let is_non_uniform =
+                            args.get(4).is_some_and(|&v| self.int_k(v) == Some((1, 1)));
+                        if idx_tainted && (!is_non_uniform || is_sampler) {
+                            return Err(SkipReason::UnsafeWaveFold(
+                                "folded waveReadLaneFirst flows into uniform/sampler CreateHandle",
+                            ));
+                        }
+                        if is_sampler && div_block[b] {
+                            return Err(SkipReason::UnsafeWaveFold(
+                                "sampler handle inside newly-divergent folded branch",
+                            ));
+                        }
+                    } else if name == "dx.op.setMeshOutputCounts"
+                        || name == "dx.op.barrier"
+                        || name.starts_with("dx.op.wave")
+                        || name.starts_with("dx.op.quad")
+                    {
+                        let op_tainted = args
+                            .iter()
+                            .any(|&v| matches!(v, V::Inst(src) if new_taint[src as usize]));
+                        if op_tainted || div_block[b] {
+                            return Err(SkipReason::UnsafeWaveFold(
+                                "folded waveReadLaneFirst feeds wave-uniform op",
+                            ));
+                        }
+                    }
+                }
+            }
+
+            // 6. All proofs passed: fold guard -> Br(fast_blk), k0 -> k_val, inner RLFs -> args.
+            let mut repl: HashMap<u32, V> = HashMap::new();
+            repl.insert(g.k0_id, g.k_val);
+            for &(rlf_id, arg) in &inner_rlfs {
+                repl.insert(rlf_id, arg);
+            }
+            self.blocks[g.branch_blk].term = Some(Term::Br(g.fast_blk));
+            self.apply_value_replacements(&repl);
+            let mut drop_ids = g.guard_ids;
+            drop_ids.insert(g.k0_id);
+            drop_ids.extend(inner_rlf_set);
+            for blk in &mut self.blocks {
+                blk.body.retain(|id| !drop_ids.contains(id));
+            }
+            self.prune_unreachable_and_phi_arms();
+            folded_any = true;
+        }
+        Ok(folded_any)
+    }
+
+    #[allow(clippy::too_many_arguments)]
+    fn is_uniform_under_guard_key(
+        &self,
+        v: V,
+        tainted: &[bool],
+        fast_only: &[bool],
+        def_block: &[Option<usize>],
+        verified_uniform: &HashSet<u32>,
+        memo: &mut HashMap<u32, bool>,
+        visiting: &mut HashSet<u32>,
+    ) -> bool {
+        let V::Inst(id) = v else { return true };
+        if verified_uniform.contains(&id) || !tainted[id as usize] {
+            return true;
+        }
+        if let Some(&cached) = memo.get(&id) {
+            return cached;
+        }
+        if !visiting.insert(id) {
+            return false;
+        }
+        let ok = if def_block[id as usize].is_some_and(|b| fast_only[b])
+            && self.is_uniform_read_op(&self.insts[id as usize].op)
+        {
+            let mut all_ok = true;
+            for_each_operand(&self.insts[id as usize].op, |opnd| {
+                if all_ok
+                    && !self.is_uniform_under_guard_key(
+                        opnd,
+                        tainted,
+                        fast_only,
+                        def_block,
+                        verified_uniform,
+                        memo,
+                        visiting,
+                    )
+                {
+                    all_ok = false;
+                }
+            });
+            all_ok
+        } else {
+            false
+        };
+        visiting.remove(&id);
+        memo.insert(id, ok);
+        ok
+    }
+
+    fn try_lower_mesh_to_corner_vs_inner(
         &mut self,
         threads: [u32; 3],
         topology: u8,
@@ -2321,6 +3636,430 @@ mod tests {
                 };
                 assert_eq!(res, Err(expected), "{case}");
             }
+        }
+    }
+
+    #[test]
+    fn folds_pure_movrels_waterfall_self_loop_to_validated_corner_vs() {
+        let build = |poison: &str| {
+            let mut s = Shader::new(false);
+            s.mesh = Some(Mesh {
+                max_vertices: 64,
+                max_primitives: 64,
+                topology: 2,
+            });
+            s.threads = Some([64, 1, 1]);
+            s.outputs.push(SigElement {
+                name: "SV_Position".into(),
+                index: 0,
+                kind: 3,
+                comp: 9,
+                interp: 4,
+                row: Some(0),
+                col: 0,
+                cols: 4,
+                usage: 0b1111,
+                half: false,
+            });
+            let b0 = s.entry;
+            let k0 = s.m.i32(0);
+            let k1 = s.m.i32(1);
+            let k2 = s.m.i32(2);
+            let k3 = s.m.i32(3);
+            let k256 = s.m.i32(256);
+            let k0_8 = s.m.i8(0);
+            let k1_8 = s.m.i8(1);
+            let k2_8 = s.m.i8(2);
+            let k3_8 = s.m.i8(3);
+            let void = s.t.void;
+            let tid = s.op(b0, "flattenedThreadIdInGroup.i32", Attr::ReadNone, s.t.i32, 96, &[]);
+            let idx = s.m.bin(b0, Bin::And, tid, k3);
+            s.op(b0, "setMeshOutputCounts", Attr::NoUnwind, void, 168, &[k3, k1]);
+            let emit_ok = s.m.cmp(b0, pred::IULT, tid, k1);
+            let b_emit = s.m.new_block();
+            let b_after = s.m.new_block();
+            s.m.terminate(b0, Term::CondBr(emit_ok, b_emit, b_after));
+            s.op(b_emit, "emitIndices", Attr::NoUnwind, void, 169, &[tid, k0, k1, k2]);
+            s.m.terminate(b_emit, Term::Br(b_after));
+
+            // Guarded per-vertex block (non-dominating wrt all rets, like 45f08139).
+            let vtx_ok = s.m.cmp(b_after, pred::IULT, tid, k3);
+            let b_pre = s.m.new_block();
+            let b_loop = s.m.new_block();
+            let b_post = s.m.new_block();
+            let b_ret = s.m.new_block();
+            s.m.terminate(b_after, Term::CondBr(vtx_ok, b_pre, b_ret));
+            let init_acc = s.m.bin(b_pre, Bin::Add, tid, k2);
+            s.m.terminate(b_pre, Term::Br(b_loop));
+
+            // Self-loop modeling v_movrels_b32 waterfall (including self-referential acc_phi arm).
+            let iter_phi = s.m.phi(b_loop, s.t.i32);
+            let acc_phi = s.m.phi(b_loop, s.t.i32);
+            let first = s.op(b_loop, "waveReadLaneFirst.i32", Attr::NoUnwind, s.t.i32, 118, &[idx]);
+            let hit = s.m.cmp(b_loop, pred::EQ, first, idx);
+            let is0 = s.m.cmp(b_loop, pred::EQ, first, k0);
+            let s0 = s.m.select(b_loop, is0, k1, k0);
+            let is1 = s.m.cmp(b_loop, pred::EQ, first, k1);
+            // Reference acc_phi inside the select chain (like v43 in 45f08139 L1004).
+            let s1 = s.m.select(b_loop, is1, acc_phi, s0);
+            let acc_next = if poison == "unconditional_phi" {
+                s.m.bin(b_loop, Bin::Add, acc_phi, s1)
+            } else {
+                s.m.select(b_loop, hit, s1, acc_phi)
+            };
+            if poison == "side_effect" {
+                let bf = s.m.bool(false);
+                let _ = s.op(
+                    b_loop,
+                    "createHandleFromHeap",
+                    Attr::ReadNone,
+                    s.t.handle,
+                    218,
+                    &[k0, bf, bf],
+                );
+            }
+            let iter_next = s.m.bin(b_loop, Bin::Add, iter_phi, k1);
+            let at_cap = s.m.cmp(b_loop, pred::IUGE, iter_next, k256);
+            let exit = s.m.bin(b_loop, Bin::Or, hit, at_cap);
+            s.m.set_phi(iter_phi, vec![(k0, b_pre), (iter_next, b_loop)]);
+            s.m.set_phi(acc_phi, vec![(init_acc, b_pre), (acc_next, b_loop)]);
+            s.m.terminate(b_loop, Term::CondBr(exit, b_post, b_loop));
+
+            let out_i = if poison == "escape_iter" { iter_next } else { acc_next };
+            let x = s.m.cast(b_post, super::super::Cast::UiToFp, out_i, s.t.f32);
+            let f1 = s.m.f32(1.0f32.to_bits());
+            s.op(b_post, "storeVertexOutput.f32", Attr::NoUnwind, void, 171, &[k0, k0, k0_8, x, tid]);
+            s.op(b_post, "storeVertexOutput.f32", Attr::NoUnwind, void, 171, &[k0, k0, k1_8, f1, tid]);
+            s.op(b_post, "storeVertexOutput.f32", Attr::NoUnwind, void, 171, &[k0, k0, k2_8, f1, tid]);
+            s.op(b_post, "storeVertexOutput.f32", Attr::NoUnwind, void, 171, &[k0, k0, k3_8, f1, tid]);
+            s.m.terminate(b_post, Term::Br(b_ret));
+            s.m.terminate(b_ret, Term::Ret);
+            s
+        };
+
+        // Positive case: folds cleanly and passes dxil.dll validation.
+        let (mut dxil, verts) = with_native_corner_vs(true, || {
+            with_wave_fold(true, || build("clean").finish_with_corner())
+        });
+        assert_eq!(verts, 64 * 3);
+        let mut validator = Validator::load(Validator::default_path().as_deref()).unwrap();
+        validator
+            .validate(&mut dxil)
+            .expect("folded waterfall corner VS must pass dxil.dll validation");
+
+        // Switch off: must refuse with PartialWaveRead.
+        let mut off_s = build("clean");
+        let off_res = with_wave_fold(false, || {
+            off_s.m.try_lower_mesh_to_corner_vs(
+                [64, 1, 1],
+                2,
+                64,
+                &mut off_s.inputs,
+                &mut off_s.outputs,
+                &off_s.prims,
+            )
+        });
+        assert_eq!(off_res, Err(SkipReason::PartialWaveRead));
+
+        // Poisoned loops must not fold and must refuse cleanly.
+        for poison in ["unconditional_phi", "side_effect", "escape_iter"] {
+            let mut bad = build(poison);
+            let res = with_wave_fold(true, || {
+                bad.m.try_lower_mesh_to_corner_vs(
+                    [64, 1, 1],
+                    2,
+                    64,
+                    &mut bad.inputs,
+                    &mut bad.outputs,
+                    &bad.prims,
+                )
+            });
+            assert_eq!(res, Err(SkipReason::PartialWaveRead), "poison={poison}");
+        }
+    }
+
+    #[test]
+    fn folds_uniform_fast_path_guard_and_enforces_pascal_rule_3() {
+        let build = |mode: &str| {
+            let mut s = Shader::new(false);
+            s.mesh = Some(Mesh {
+                max_vertices: 64,
+                max_primitives: 64,
+                topology: 2,
+            });
+            s.threads = Some([64, 1, 1]);
+            s.outputs.push(SigElement {
+                name: "SV_Position".into(),
+                index: 0,
+                kind: 3,
+                comp: 9,
+                interp: 4,
+                row: Some(0),
+                col: 0,
+                cols: 4,
+                usage: 0b1111,
+                half: false,
+            });
+            let b0 = s.entry;
+            let k0 = s.m.i32(0);
+            let k1 = s.m.i32(1);
+            let k2 = s.m.i32(2);
+            let k3 = s.m.i32(3);
+            let k0_8 = s.m.i8(0);
+            let k1_8 = s.m.i8(1);
+            let k2_8 = s.m.i8(2);
+            let k3_8 = s.m.i8(3);
+            let b_true = s.m.bool(true);
+            let void = s.t.void;
+            let tid = s.op(b0, "flattenedThreadIdInGroup.i32", Attr::ReadNone, s.t.i32, 96, &[]);
+            let gid = s.op(b0, "groupId.i32", Attr::ReadNone, s.t.i32, 94, &[k0]);
+            s.op(b0, "setMeshOutputCounts", Attr::NoUnwind, void, 168, &[k3, k1]);
+            let emit_ok = s.m.cmp(b0, pred::IULT, tid, k1);
+            let b_emit = s.m.new_block();
+            let b_guard = s.m.new_block();
+            s.m.terminate(b0, Term::CondBr(emit_ok, b_emit, b_guard));
+            s.op(b_emit, "emitIndices", Attr::NoUnwind, void, 169, &[tid, k0, k1, k2]);
+            s.m.terminate(b_emit, Term::Br(b_guard));
+
+            // Uniform fast-path guard: %k0 = WaveReadLaneFirst(%k); %any = WaveAnyTrue(%k0 != %k)
+            let k = s.m.bin(b_guard, Bin::Add, tid, gid);
+            let k0_rlf = s.op(b_guard, "waveReadLaneFirst.i32", Attr::NoUnwind, s.t.i32, 118, &[k]);
+            let eq = s.m.cmp(b_guard, pred::EQ, k0_rlf, k);
+            let diff = s.m.bin(b_guard, Bin::Xor, eq, b_true);
+            let any = s.op(b_guard, "waveAnyTrue", Attr::NoUnwind, s.t.i1, 113, &[diff]);
+            let b_fast = s.m.new_block();
+            let b_slow = s.m.new_block();
+            let b_join = s.m.new_block();
+            s.m.terminate(b_guard, Term::CondBr(any, b_slow, b_fast));
+
+            // Fast path: uniform or tainted handle test + inner WaveReadLaneFirst.
+            let handle_idx = if mode == "pascal_rule3_k0" { k0_rlf } else { gid };
+            let h = s.heap_handle(b_fast, handle_idx, false, false, (11, 0));
+            let undef_i32 = s.m.undef(s.t.i32);
+            let k1_8_m = s.m.i8(1);
+            let k4 = s.m.i32(4);
+            let raw_ret = s.op(
+                b_fast,
+                "rawBufferLoad.f32",
+                Attr::ReadOnly,
+                s.t.res_ret,
+                139,
+                &[h, k0_rlf, undef_i32, k1_8_m, k4],
+            );
+            let loaded_f = s.m.extract(b_fast, raw_ret, 0);
+            let loaded = s.m.cast(b_fast, super::super::Cast::Bitcast, loaded_f, s.t.i32);
+            let inner_arg = if mode == "tainted_inner_rlf" {
+                s.m.bin(b_fast, Bin::Add, loaded, tid)
+            } else {
+                loaded
+            };
+            let inner_rlf = s.op(
+                b_fast,
+                "waveReadLaneFirst.i32",
+                Attr::NoUnwind,
+                s.t.i32,
+                118,
+                &[inner_arg],
+            );
+            let fast_val = if mode == "pascal_rule3_inner" {
+                let bad_h = s.heap_handle(b_fast, inner_rlf, false, false, (11, 0));
+                let bad_ret = s.op(
+                    b_fast,
+                    "rawBufferLoad.f32",
+                    Attr::ReadOnly,
+                    s.t.res_ret,
+                    139,
+                    &[bad_h, k0, undef_i32, k1_8_m, k4],
+                );
+                let bad_f = s.m.extract(b_fast, bad_ret, 0);
+                s.m.cast(b_fast, super::super::Cast::Bitcast, bad_f, s.t.i32)
+            } else {
+                s.m.bin(b_fast, Bin::Add, inner_rlf, k1)
+            };
+            s.m.terminate(b_fast, Term::Br(b_join));
+
+            // Slow path: WaveActiveOp(min) waterfall (dead once guard folds to fast).
+            let op_min = s.m.i8(2);
+            let sop_u = s.m.i8(1);
+            let slow_val = s.op(
+                b_slow,
+                "waveActiveOp.i32",
+                Attr::NoUnwind,
+                s.t.i32,
+                119,
+                &[k, op_min, sop_u],
+            );
+            s.m.terminate(b_slow, Term::Br(b_join));
+
+            let joined = s.m.phi(b_join, s.t.i32);
+            s.m.set_phi(joined, vec![(fast_val, b_fast), (slow_val, b_slow)]);
+            let x = s.m.cast(b_join, super::super::Cast::UiToFp, joined, s.t.f32);
+            let f1 = s.m.f32(1.0f32.to_bits());
+            s.op(b_join, "storeVertexOutput.f32", Attr::NoUnwind, void, 171, &[k0, k0, k0_8, x, tid]);
+            s.op(b_join, "storeVertexOutput.f32", Attr::NoUnwind, void, 171, &[k0, k0, k1_8, f1, tid]);
+            s.op(b_join, "storeVertexOutput.f32", Attr::NoUnwind, void, 171, &[k0, k0, k2_8, f1, tid]);
+            s.op(b_join, "storeVertexOutput.f32", Attr::NoUnwind, void, 171, &[k0, k0, k3_8, f1, tid]);
+            s.m.terminate(b_join, Term::Ret);
+            s
+        };
+
+        // Clean uniform fast-path guard lowers and validates cleanly via dxil.dll.
+        let (mut dxil, verts) = with_native_corner_vs(true, || {
+            with_wave_fold(true, || build("clean").finish_with_corner())
+        });
+        assert_eq!(verts, 64 * 3);
+        let mut validator = Validator::load(Validator::default_path().as_deref()).unwrap();
+        validator
+            .validate(&mut dxil)
+            .expect("folded uniform-guard corner VS must pass dxil.dll validation");
+
+        // Switch off: must refuse with UnsupportedOp.
+        let mut off_s = build("clean");
+        let off_res = with_wave_fold(false, || {
+            off_s.m.try_lower_mesh_to_corner_vs(
+                [64, 1, 1],
+                2,
+                64,
+                &mut off_s.inputs,
+                &mut off_s.outputs,
+                &off_s.prims,
+            )
+        });
+        assert_eq!(off_res, Err(SkipReason::UnsupportedOp("wave/quad/threadId op")));
+
+        // Pascal Rule 3 & inner-RLF taint violations MUST refuse with UnsafeWaveFold
+        // and leave the module completely unmutated (including consts/types).
+        for bad_mode in [
+            "pascal_rule3_k0",
+            "pascal_rule3_inner",
+            "pascal_rule3_binding",
+            "pascal_rule3_loop_latch",
+            "tainted_inner_rlf",
+        ] {
+            let mut bad = if bad_mode == "pascal_rule3_binding" || bad_mode == "pascal_rule3_loop_latch" {
+                let mut s = Shader::new(false);
+                s.mesh = Some(Mesh {
+                    max_vertices: 64,
+                    max_primitives: 64,
+                    topology: 2,
+                });
+                s.threads = Some([64, 1, 1]);
+                s.outputs.push(SigElement {
+                    name: "SV_Position".into(),
+                    index: 0,
+                    kind: 3,
+                    comp: 9,
+                    interp: 4,
+                    row: Some(0),
+                    col: 0,
+                    cols: 4,
+                    usage: 0b1111,
+                    half: false,
+                });
+                let b0 = s.entry;
+                let k0 = s.m.i32(0);
+                let k1 = s.m.i32(1);
+                let k2 = s.m.i32(2);
+                let k3 = s.m.i32(3);
+                let k0_8 = s.m.i8(0);
+                let b_false = s.m.bool(false);
+                let b_true = s.m.bool(true);
+                let void = s.t.void;
+                let tid = s.op(b0, "flattenedThreadIdInGroup.i32", Attr::ReadNone, s.t.i32, 96, &[]);
+                let gid = s.op(b0, "groupId.i32", Attr::ReadNone, s.t.i32, 94, &[k0]);
+                s.op(b0, "setMeshOutputCounts", Attr::NoUnwind, void, 168, &[k3, k1]);
+                let emit_ok = s.m.cmp(b0, pred::IULT, tid, k1);
+                let b_emit = s.m.new_block();
+                let b_guard = s.m.new_block();
+                s.m.terminate(b0, Term::CondBr(emit_ok, b_emit, b_guard));
+                s.op(b_emit, "emitIndices", Attr::NoUnwind, void, 169, &[tid, k0, k1, k2]);
+                s.m.terminate(b_emit, Term::Br(b_guard));
+
+                let k = s.m.bin(b_guard, Bin::Add, tid, gid);
+                let k0_rlf = s.op(b_guard, "waveReadLaneFirst.i32", Attr::NoUnwind, s.t.i32, 118, &[k]);
+                let eq = s.m.cmp(b_guard, pred::EQ, k0_rlf, k);
+                let diff = s.m.bin(b_guard, Bin::Xor, eq, b_true);
+                let any = s.op(b_guard, "waveAnyTrue", Attr::NoUnwind, s.t.i1, 113, &[diff]);
+                let b_fast = s.m.new_block();
+                let b_slow = s.m.new_block();
+                let b_join = s.m.new_block();
+                s.m.terminate(b_guard, Term::CondBr(any, b_slow, b_fast));
+
+                let (fast_val, fast_exit) = if bad_mode == "pascal_rule3_binding" {
+                    let bind = s.m.aggregate(s.t.bind, &[k0, k3, k0, k0_8]);
+                    let h = s.op(
+                        b_fast,
+                        "createHandleFromBinding",
+                        Attr::ReadNone,
+                        s.t.handle,
+                        217,
+                        &[bind, k0_rlf, b_false],
+                    );
+                    let undef_i32 = s.m.undef(s.t.i32);
+                    let k1_8_m = s.m.i8(1);
+                    let k4 = s.m.i32(4);
+                    let r = s.op(b_fast, "rawBufferLoad.f32", Attr::ReadOnly, s.t.res_ret, 139, &[h, k0, undef_i32, k1_8_m, k4]);
+                    let f = s.m.extract(b_fast, r, 0);
+                    let v = s.m.cast(b_fast, super::super::Cast::Bitcast, f, s.t.i32);
+                    s.m.terminate(b_fast, Term::Br(b_join));
+                    (v, b_fast)
+                } else {
+                    // Multi-block loop latch whose trip count depends on k0 -> k,
+                    // with loop-carried accumulator feeding uniform CreateHandleFromHeap.
+                    let l_head = s.m.new_block();
+                    let l_tail = s.m.new_block();
+                    let l_after = s.m.new_block();
+                    s.m.terminate(b_fast, Term::Br(l_head));
+                    let acc = s.m.phi(l_head, s.t.i32);
+                    let next = s.m.bin(l_head, Bin::Add, acc, k1);
+                    let cont = s.m.cmp(l_head, pred::IULT, next, k0_rlf);
+                    s.m.terminate(l_head, Term::CondBr(cont, l_tail, l_after));
+                    s.m.terminate(l_tail, Term::Br(l_head));
+                    s.m.set_phi(acc, vec![(k0, b_fast), (next, l_tail)]);
+                    let bad_h = s.heap_handle(l_after, acc, false, false, (11, 0));
+                    let undef_i32 = s.m.undef(s.t.i32);
+                    let k1_8_m = s.m.i8(1);
+                    let k4 = s.m.i32(4);
+                    let r = s.op(l_after, "rawBufferLoad.f32", Attr::ReadOnly, s.t.res_ret, 139, &[bad_h, k0, undef_i32, k1_8_m, k4]);
+                    let f = s.m.extract(l_after, r, 0);
+                    let v = s.m.cast(l_after, super::super::Cast::Bitcast, f, s.t.i32);
+                    s.m.terminate(l_after, Term::Br(b_join));
+                    (v, l_after)
+                };
+
+                let op_min = s.m.i8(2);
+                let sop_u = s.m.i8(1);
+                let slow_val = s.op(b_slow, "waveActiveOp.i32", Attr::NoUnwind, s.t.i32, 119, &[k, op_min, sop_u]);
+                s.m.terminate(b_slow, Term::Br(b_join));
+                let joined = s.m.phi(b_join, s.t.i32);
+                s.m.set_phi(joined, vec![(fast_val, fast_exit), (slow_val, b_slow)]);
+                let x = s.m.cast(b_join, super::super::Cast::UiToFp, joined, s.t.f32);
+                s.op(b_join, "storeVertexOutput.f32", Attr::NoUnwind, void, 171, &[k0, k0, k0_8, x, tid]);
+                s.m.terminate(b_join, Term::Ret);
+                s
+            } else {
+                build(bad_mode)
+            };
+            let orig_blocks_len = bad.m.blocks.len();
+            let orig_insts_len = bad.m.insts.len();
+            let orig_consts_len = bad.m.consts.len();
+            let res = with_wave_fold(true, || {
+                bad.m.try_lower_mesh_to_corner_vs(
+                    [64, 1, 1],
+                    2,
+                    64,
+                    &mut bad.inputs,
+                    &mut bad.outputs,
+                    &bad.prims,
+                )
+            });
+            assert!(
+                matches!(res, Err(SkipReason::UnsafeWaveFold(_))),
+                "mode={bad_mode} got {res:?}"
+            );
+            assert_eq!(bad.m.blocks.len(), orig_blocks_len);
+            assert_eq!(bad.m.insts.len(), orig_insts_len);
+            assert_eq!(bad.m.consts.len(), orig_consts_len);
         }
     }
 

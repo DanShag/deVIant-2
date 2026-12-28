@@ -682,11 +682,18 @@ const GLOBALS: &[(&str, &str, &str, Class)] = &[
     ("emit/bitcode/corner_vs.rs", "env_rule", "RULE", EnvCache("LARP_NATIVE_CORNER_VS")),
     ("emit/bitcode/corner_vs.rs", "tls", "FORCE", ThreadScope),
     ("emit/bitcode/corner_vs.rs", "tls", "FORCE_PHASE0_RLF", ThreadScope),
+    ("emit/bitcode/corner_vs.rs", "tls", "FORCE_WAVE_FOLD", ThreadScope),
     (
         "emit/bitcode/corner_vs.rs",
         "phase0_rlf_enabled",
         "ON",
         EnvCache("LARP_CORNER_VS_PHASE0_RLF"),
+    ),
+    (
+        "emit/bitcode/corner_vs.rs",
+        "wave_fold_enabled",
+        "ON",
+        EnvCache("LARP_CORNER_VS_WAVE_FOLD"),
     ),
     ("emit/bitcode/corner_vs.rs", "skip_reasons_map", "MAP", Diagnostics),
     (
