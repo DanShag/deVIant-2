@@ -396,17 +396,27 @@ fn miss_replaced_cell() -> &'static AtomicBool {
     ON.get_or_init(|| AtomicBool::new(std::env::var_os("LARP_RAYMISS_REPLACED").is_some_and(|v| v == "1")))
 }
 
+/// Pure helper for [`miss_replaced`]: disabled whenever `bound` (`bound_light`)
+/// is active, because `bound_light` early-returns on `has <= 1e-6` and depends
+/// on `CS_RayMiss` writing `was` first; skipping `CS_RayMiss` with `replaced=1`
+/// while `bound_light` is enabled would silently break reflections.
+fn miss_replaced_for(asked: bool, spec: Option<Specular>, bound: bool) -> bool {
+    asked && !bound && matches!(spec, Some(s) if s.sky == 0.0)
+}
+
 /// Whether a kept miss program (`raymiss=1`) of opaque or transparent surfaces
 /// may be left out when the reflections' stand-in records in its place
 /// (`crate::draw`): with no share of the title's sky kept (`specular=<share>`
-/// or `<share>,0`), the stand-in writes every texel but the sky's from its own
-/// estimate (`reflect_light`: `lerp(found, was, 0)`), so the program's ~3 ms a
-/// frame on a GTX 1080 (960x540) bought nothing but the sky's texels, which
-/// keep what the screen-space passes found, as with `raymiss=0`. On unless
-/// `LARP_RAYMISS_REPLACED=0` or `replaced=0` in `LARP_AMBIENT_LIVE`.
+/// or `<share>,0`), the non-bound `reflect_light` stand-in replaces the sky
+/// from its own estimate. Disabled whenever [`bound_asked`] is active because
+/// `bound_light` relies on `CS_RayMiss` writing `was` (`has <= 1e-6` early-out).
 pub(crate) fn miss_replaced() -> bool {
     watch_live();
-    miss_replaced_cell().load(AtomicOrdering::Relaxed) && matches!(specular(), Some(s) if s.sky == 0.0)
+    miss_replaced_for(
+        miss_replaced_cell().load(AtomicOrdering::Relaxed),
+        specular(),
+        bound_asked(),
+    )
 }
 
 /// [`on`] from what it depends on: `any` stand-in set, the diffuse one an
@@ -1797,10 +1807,34 @@ pub(crate) fn around() -> Option<(&'static ID3D12Resource, &'static ID3D12Resour
     Some((&pass.cells, &pass.points, level, constant))
 }
 
-fn uav_barrier(list: &ID3D12GraphicsCommandList) {
-    let barrier = D3D12_RESOURCE_BARRIER { Type: D3D12_RESOURCE_BARRIER_TYPE_UAV, ..Default::default() };
-    // SAFETY: an open list; the barrier names no resource.
+/// Builds a UAV barrier scoped to `resource` when `Some`, or a global UAV
+/// barrier (`pResource = None`) when `None`.
+fn uav_barrier_desc(resource: Option<&ID3D12Resource>) -> D3D12_RESOURCE_BARRIER {
+    D3D12_RESOURCE_BARRIER {
+        Type: D3D12_RESOURCE_BARRIER_TYPE_UAV,
+        Flags: D3D12_RESOURCE_BARRIER_FLAG_NONE,
+        Anonymous: D3D12_RESOURCE_BARRIER_0 {
+            UAV: std::mem::ManuallyDrop::new(D3D12_RESOURCE_UAV_BARRIER {
+                // SAFETY: borrows `resource` for the synchronous `ResourceBarrier`
+                // call only; both `UAV` and `pResource` are `ManuallyDrop`, so
+                // `Release` is never called on the borrowed COM pointer.
+                pResource: std::mem::ManuallyDrop::new(
+                    resource.map(|r| unsafe { std::mem::transmute_copy::<ID3D12Resource, ID3D12Resource>(r) }),
+                ),
+            }),
+        },
+    }
+}
+
+fn uav_barrier_for(list: &ID3D12GraphicsCommandList, resource: Option<&ID3D12Resource>) {
+    let barrier = uav_barrier_desc(resource);
+    // SAFETY: an open list; when `resource` is `Some`, the caller keeps it
+    // alive through `list` reset and for this synchronous `ResourceBarrier` call.
     unsafe { list.ResourceBarrier(&[barrier]) };
+}
+
+fn uav_barrier(list: &ID3D12GraphicsCommandList) {
+    uav_barrier_for(list, None);
 }
 
 fn parse_neutral(value: &str) -> Option<f32> {
@@ -2179,9 +2213,58 @@ fn dot_luma(c: [f32; 3]) -> f32 {
 /// to begin with.
 static KEPT: std::sync::atomic::AtomicBool = std::sync::atomic::AtomicBool::new(false);
 
-/// Whether the points have been gathered once (by either stand-in): what
-/// [`without_depth`] may read of them.
-static GATHERED: std::sync::atomic::AtomicBool = std::sync::atomic::AtomicBool::new(false);
+/// Sentinel stored in [`LAST_GATHER_FRAME`] before any `place`+`gather` has run.
+const NEVER_GATHERED: u64 = u64::MAX;
+
+/// Maximum age in frames before `pass.points` gathered by an earlier
+/// `Role::Resolve` is treated as stale by `bound_light` / `without_depth`.
+/// Covers the normal 1-frame lag (`Role::Miss` runs before `Role::Resolve`)
+/// plus 1 frame of submit-ahead overlap while expiring frozen points within
+/// `<= 2` frames if `Role::Resolve` stops gathering (e.g. live switch to
+/// `neutral=2`, `ambient=0`, `constant:...`, or an F10 preset).
+const MAX_GATHER_AGE: u64 = 2;
+
+/// Monotonic frame stamp when `pass.points` was last updated by `place`+`gather`
+/// ([`NEVER_GATHERED`] until first gather).
+static LAST_GATHER_FRAME: AtomicU64 = AtomicU64::new(NEVER_GATHERED);
+
+/// Monotonic per-frame counter shared by gather recording and freshness checks.
+/// Takes `frame::current().max(queue::presented())` so submit-ahead recording
+/// advances per frame even before `Present`, while tests or paths that only
+/// advance `queue::presented()` still remain monotonic.
+fn gather_frame_now() -> u64 {
+    crate::frame::current().max(crate::queue::presented())
+}
+
+/// Encodes a frame number for [`LAST_GATHER_FRAME`] without ever colliding with
+/// [`NEVER_GATHERED`] (`u64::MAX`).
+fn encode_gather_frame(frame: u64) -> u64 {
+    if frame == NEVER_GATHERED { NEVER_GATHERED - 1 } else { frame }
+}
+
+fn note_gathered_at(cell: &AtomicU64, now: u64) {
+    cell.store(encode_gather_frame(now), AtomicOrdering::Relaxed);
+}
+
+fn note_gathered() {
+    note_gathered_at(&LAST_GATHER_FRAME, gather_frame_now());
+}
+
+/// Whether `pass.points` gathered at `last` is still fresh at `now`.
+/// Uses signed wrapping difference so `now == 0`, `u64::MAX` wraparound, and a
+/// 1-frame concurrent boundary race (`last == now + 1`) are handled cleanly,
+/// while anything older than [`MAX_GATHER_AGE`] expires back to `room_mean`.
+fn points_fresh_at(last: u64, now: u64) -> bool {
+    if last == NEVER_GATHERED {
+        return false;
+    }
+    let delta = now.wrapping_sub(last) as i64;
+    (-1..=MAX_GATHER_AGE as i64).contains(&delta)
+}
+
+fn points_fresh() -> bool {
+    points_fresh_at(LAST_GATHER_FRAME.load(AtomicOrdering::Relaxed), gather_frame_now())
+}
 
 fn parse_bound_asked(value: Option<&str>) -> bool {
     !value.is_some_and(|v| v.trim() == "0")
@@ -2203,9 +2286,12 @@ pub(crate) fn diag_enabled() -> bool {
 }
 
 /// What the passes read and write, as views in the heap the list has set.
-pub(crate) struct Views {
+pub(crate) struct Views<'a> {
     /// The image the title's program just wrote.
     pub(crate) image: D3D12_GPU_DESCRIPTOR_HANDLE,
+    /// Host `ID3D12Resource` backing `image` (when resolved), for targeted UAV
+    /// barriers on `bound_light` instead of global full-GPU UAV flushes.
+    pub(crate) image_res: Option<&'a ID3D12Resource>,
     /// The scene's depth, for [`Role::Resolve`].
     pub(crate) depth: D3D12_GPU_DESCRIPTOR_HANDLE,
     /// Guest resource identity of `depth` (0 if none/unknown), so `Role::Miss`
@@ -2326,7 +2412,7 @@ pub(crate) fn note_miss(note: MissNote) {
 /// that comes next still writes what it found over it, as after [`after`].
 /// Replaces the list's compute root signature and pipeline; false if it
 /// recorded nothing (the switch is off, or no frame's light was kept yet).
-pub(crate) fn without_depth(list: &HostList, views: &Views) -> bool {
+pub(crate) fn without_depth(list: &HostList, views: &Views<'_>) -> bool {
     use std::sync::atomic::Ordering;
     let Some(Specular { share, sky }) = specular() else {
         return false;
@@ -2351,7 +2437,10 @@ pub(crate) fn without_depth(list: &HostList, views: &Views) -> bool {
     });
     list.keep(&pass.cells);
     list.keep(&pass.points);
-    let gathered = if GATHERED.load(Ordering::Relaxed) { 1.0f32 } else { 0.0 };
+    if let Some(res) = views.image_res {
+        list.keep(res);
+    }
+    let gathered = if points_fresh() { 1.0f32 } else { 0.0 };
     let mut words = [0u32; WORDS];
     for (to, v) in words.iter_mut().zip([share, sky, gathered]) {
         *to = v.to_bits();
@@ -2363,11 +2452,14 @@ pub(crate) fn without_depth(list: &HostList, views: &Views) -> bool {
     crate::cardzones::own(list, "layer: ambient (without_depth)");
     let l = &list.list;
     // SAFETY: an open list with the heap of the view set; the title's program
-    // has just written the image through this view, so its texture is in the
-    // state the view needs; the pass reads no depth (the table is given the
-    // image's view, as the keep is: `draw.rs`); buffers the list keeps.
+    // has just written `views.image` through this view, so its texture is in the
+    // UAV state; `bound_light` only reads `pass.cells` and `pass.points`, which
+    // are already synchronized by the trailing UAV barriers of `Role::Radiance`
+    // (`keep`+`mean`) and `Role::Resolve` (`place`+`gather`). Only `views.image`
+    // has UAV RAW/WAW hazards with `CS_RayMiss` before and downstream reflection
+    // passes after, so targeting `views.image_res` avoids global UAV flushes.
     unsafe {
-        uav_barrier(l);
+        uav_barrier_for(l, views.image_res);
         l.SetComputeRootSignature(&pass.root);
         l.SetComputeRoot32BitConstants(0, WORDS as u32, words.as_ptr().cast(), 0);
         l.SetComputeRootDescriptorTable(1, views.image);
@@ -2376,7 +2468,7 @@ pub(crate) fn without_depth(list: &HostList, views: &Views) -> bool {
         l.SetComputeRootUnorderedAccessView(4, pass.points.GetGPUVirtualAddress());
         l.SetPipelineState(bound);
         l.Dispatch(views.size[0].div_ceil(8), views.size[1].div_ceil(8), 1);
-        uav_barrier(l);
+        uav_barrier_for(l, views.image_res);
     }
     true
 }
@@ -2423,7 +2515,7 @@ static LAST_GATHER: Mutex<Option<(u64, u64, [u32; 2])>> = Mutex::new(None);
 /// (`ask`), or (not `ask`) that they now are, whatever was asked. With `ask`,
 /// a no is taken as the gather about to be recorded. Off with
 /// `LARP_AMBIENT_GATHER_ONCE=0`.
-fn gathered_for(views: &Views, ask: bool) -> bool {
+fn gathered_for(views: &Views<'_>, ask: bool) -> bool {
     static ON: OnceLock<bool> = OnceLock::new();
     let on = *ON.get_or_init(|| !std::env::var_os("LARP_AMBIENT_GATHER_ONCE").is_some_and(|v| v == "0"));
     let depth_id = if views.depth_res != 0 { views.depth_res } else { views.depth.ptr };
@@ -2439,7 +2531,7 @@ fn gathered_for(views: &Views, ask: bool) -> bool {
 /// After the title's program of that role, in `list` with the program's view
 /// heap set. Replaces the list's compute root signature and pipeline; false
 /// if it recorded nothing.
-pub(crate) fn after(list: &HostList, role: Role, views: &Views) -> bool {
+pub(crate) fn after(list: &HostList, role: Role, views: &Views<'_>) -> bool {
     use std::sync::atomic::Ordering;
     if exp_ambient_clean() && is_small_secondary_viewport(views.size) {
         return false;
@@ -2482,8 +2574,11 @@ pub(crate) fn after(list: &HostList, role: Role, views: &Views) -> bool {
     list.keep(&pass.points);
     let [strength, radius] = shade();
     let miss_bound = role == Role::Miss && bound_asked() && pass.bound.is_some();
+    if miss_bound && let Some(res) = views.image_res {
+        list.keep(res);
+    }
     let strength_word = if miss_bound {
-        if GATHERED.load(Ordering::Relaxed) { 1.0f32 } else { 0.0 }
+        if points_fresh() { 1.0f32 } else { 0.0 }
     } else {
         strength
     };
@@ -2522,7 +2617,18 @@ pub(crate) fn after(list: &HostList, role: Role, views: &Views) -> bool {
     // program has just used both views, so their textures are in the states
     // these views need; buffers the list keeps.
     unsafe {
-        uav_barrier(l);
+        if miss_bound {
+            // `bound_light` only reads `pass.cells` and `pass.points`, which
+            // are already synchronized by the trailing UAV barriers of
+            // `Role::Radiance` (`keep`+`mean`) and `Role::Resolve`
+            // (`place`+`gather`). Only `views.image` has UAV RAW/WAW hazards
+            // with `CS_RayMiss` before and downstream reflection passes after,
+            // so targeting `views.image_res` saves 4 full-GPU UAV flushes/frame
+            // across `MISS_OPAQUE` and `MISS_ALPHA`.
+            uav_barrier_for(l, views.image_res);
+        } else {
+            uav_barrier(l);
+        }
         l.SetComputeRootSignature(&pass.root);
         l.SetComputeRoot32BitConstants(0, WORDS as u32, words.as_ptr().cast(), 0);
         l.SetComputeRootDescriptorTable(1, views.depth);
@@ -2542,10 +2648,16 @@ pub(crate) fn after(list: &HostList, role: Role, views: &Views) -> bool {
             }
             Role::Air => run(&pass.air, views.size[0].div_ceil(8), views.size[1].div_ceil(8), views.slices.div_ceil(2)),
             Role::Resolve => {
-                if constant == 0.0 && !gathered_for(views, true) {
+                // Always run `place`+`gather` for `Role::Resolve` when using
+                // the estimate (`constant == 0.0`): under submit-ahead, frame
+                // N+1 can record `Role::Resolve` before `Present` increments
+                // `queue::presented()`, so checking `gathered_for(views, true)`
+                // here silently skipped gathering when `depth_res` was reused.
+                if constant == 0.0 {
                     run(&pass.place, 8, 9, 1);
                     run(&pass.gather, if fast_math() { 10 } else { 20 }, 12, 1);
-                    GATHERED.store(true, Ordering::Relaxed);
+                    note_gathered();
+                    gathered_for(views, false);
                 }
                 // What the title's resolve left, before the raise
                 // (diagnostics only): the probe resets the root arguments, so
@@ -2569,14 +2681,17 @@ pub(crate) fn after(list: &HostList, role: Role, views: &Views) -> bool {
                 // scene depth). Running `place`+`gather` on it wasted ~0.4 ms/f
                 // and overwrote `pass.points` with z=1000m garbage. By default
                 // (`LARP_AMBIENT_SPECULAR_BOUND != 0`) run `pass.bound` directly
-                // using `Role::Resolve`'s real `pass.points` + `cells[CELLS]`.
+                // using `Role::Resolve`'s real `pass.points` + `cells[CELLS]`
+                // with targeted UAV barriers on `views.image_res` only.
                 if let Some(bound) = pass.bound.as_ref().filter(|_| miss_bound) {
-                    run(bound, views.size[0].div_ceil(8), views.size[1].div_ceil(8), 1);
+                    l.SetPipelineState(bound);
+                    l.Dispatch(views.size[0].div_ceil(8), views.size[1].div_ceil(8), 1);
+                    uav_barrier_for(l, views.image_res);
                 } else {
                     if !gathered_for(views, true) {
                         run(&pass.place, 8, 9, 1);
                         run(&pass.gather, if fast_math() { 10 } else { 20 }, 12, 1);
-                        GATHERED.store(true, Ordering::Relaxed);
+                        note_gathered();
                     }
                     run(&pass.reflect, views.size[0].div_ceil(8), views.size[1].div_ceil(8), 1);
                 }
@@ -2762,5 +2877,118 @@ mod tests {
         assert!(parse_bound_asked(Some("1")));
         assert!(!parse_bound_asked(Some("0")));
         assert!(!parse_bound_asked(Some(" 0 ")));
+    }
+
+    #[test]
+    fn last_gather_frame_expires_stale_points_and_handles_edges() {
+        // Never gathered: stale for every frame, including frame 0 and u64::MAX.
+        for now in [0u64, 1, 2, 100, u64::MAX - 1, u64::MAX] {
+            assert!(!points_fresh_at(NEVER_GATHERED, now));
+        }
+
+        // Gather at frame 0 (before first origin wait / in tests) works and expires after 2 frames.
+        let cell = AtomicU64::new(NEVER_GATHERED);
+        assert!(!points_fresh_at(cell.load(AtomicOrdering::Relaxed), 0));
+        note_gathered_at(&cell, 0);
+        let at0 = cell.load(AtomicOrdering::Relaxed);
+        assert!(points_fresh_at(at0, 0));
+        assert!(points_fresh_at(at0, 1));
+        assert!(points_fresh_at(at0, 2));
+        assert!(!points_fresh_at(at0, 3));
+        assert!(!points_fresh_at(at0, 10));
+
+        // Normal gameplay frame: handles 1-frame concurrent boundary race (-1),
+        // same frame (0), next frame (1), submit-ahead overlap (2), and expires at +3.
+        note_gathered_at(&cell, 100);
+        let at100 = cell.load(AtomicOrdering::Relaxed);
+        assert!(!points_fresh_at(at100, 98));
+        assert!(points_fresh_at(at100, 99));
+        assert!(points_fresh_at(at100, 100));
+        assert!(points_fresh_at(at100, 101));
+        assert!(points_fresh_at(at100, 102));
+        assert!(!points_fresh_at(at100, 103));
+        assert!(!points_fresh_at(at100, 500));
+
+        // Wraparound near u64::MAX never collides with NEVER_GATHERED and expires cleanly.
+        note_gathered_at(&cell, u64::MAX);
+        let at_max = cell.load(AtomicOrdering::Relaxed);
+        assert_ne!(at_max, NEVER_GATHERED);
+        assert!(points_fresh_at(at_max, u64::MAX));
+        assert!(points_fresh_at(at_max, 0));
+        assert!(!points_fresh_at(at_max, 1));
+    }
+
+    #[test]
+    fn miss_replaced_is_disabled_when_bound_asked() {
+        let zero_sky = Some(Specular { share: 1.0, sky: 0.0 });
+        let blend_sky = Some(Specular { share: 1.0, sky: 0.2 });
+        // bound_light relies on CS_RayMiss writing `was` (early-returns on has <= 1e-6).
+        assert!(!miss_replaced_for(true, zero_sky, true));
+        assert!(!miss_replaced_for(true, blend_sky, true));
+        assert!(!miss_replaced_for(false, zero_sky, true));
+        // Only allowed when explicitly asked, bound_light is disabled, and sky == 0.0.
+        assert!(miss_replaced_for(true, zero_sky, false));
+        assert!(!miss_replaced_for(true, blend_sky, false));
+        assert!(!miss_replaced_for(false, zero_sky, false));
+        assert!(!miss_replaced_for(true, None, false));
+    }
+
+    #[test]
+    fn uav_barrier_desc_targets_resource_or_falls_back_to_global() {
+        use windows::Win32::Graphics::Direct3D::D3D_FEATURE_LEVEL_11_0;
+        use windows::Win32::Graphics::Dxgi::Common::{DXGI_FORMAT_UNKNOWN, DXGI_SAMPLE_DESC};
+        use windows::Win32::Graphics::Dxgi::{CreateDXGIFactory2, DXGI_CREATE_FACTORY_FLAGS, IDXGIAdapter, IDXGIFactory4};
+        use windows::core::Interface;
+
+        let global = uav_barrier_desc(None);
+        assert_eq!(global.Type, D3D12_RESOURCE_BARRIER_TYPE_UAV);
+        assert_eq!(global.Flags, D3D12_RESOURCE_BARRIER_FLAG_NONE);
+        // SAFETY: `global` is a UAV barrier just built by `uav_barrier_desc`.
+        assert!(unsafe { global.Anonymous.UAV.pResource.is_none() });
+
+        // SAFETY: standalone WARP device and committed UAV buffer for barrier inspection.
+        let res: Option<ID3D12Resource> = unsafe {
+            let factory = CreateDXGIFactory2::<IDXGIFactory4>(DXGI_CREATE_FACTORY_FLAGS(0)).ok();
+            let adapter: Option<IDXGIAdapter> = factory.and_then(|f| f.EnumWarpAdapter().ok());
+            let mut device: Option<ID3D12Device> = None;
+            if let Some(adapter) = adapter {
+                let _ = D3D12CreateDevice(&adapter, D3D_FEATURE_LEVEL_11_0, &mut device);
+            }
+            device.and_then(|dev| {
+                let mut r: Option<ID3D12Resource> = None;
+                dev.CreateCommittedResource(
+                    &D3D12_HEAP_PROPERTIES { Type: D3D12_HEAP_TYPE_DEFAULT, ..Default::default() },
+                    D3D12_HEAP_FLAG_NONE,
+                    &D3D12_RESOURCE_DESC {
+                        Dimension: D3D12_RESOURCE_DIMENSION_BUFFER,
+                        Width: 256,
+                        Height: 1,
+                        DepthOrArraySize: 1,
+                        MipLevels: 1,
+                        Format: DXGI_FORMAT_UNKNOWN,
+                        SampleDesc: DXGI_SAMPLE_DESC { Count: 1, Quality: 0 },
+                        Layout: D3D12_TEXTURE_LAYOUT_ROW_MAJOR,
+                        Flags: D3D12_RESOURCE_FLAG_ALLOW_UNORDERED_ACCESS,
+                        ..Default::default()
+                    },
+                    D3D12_RESOURCE_STATE_COMMON,
+                    None,
+                    &mut r,
+                )
+                .ok()?;
+                r
+            })
+        };
+        let Some(res) = res else { return };
+        {
+            let targeted = uav_barrier_desc(Some(&res));
+            assert_eq!(targeted.Type, D3D12_RESOURCE_BARRIER_TYPE_UAV);
+            assert_eq!(targeted.Flags, D3D12_RESOURCE_BARRIER_FLAG_NONE);
+            // SAFETY: `targeted` is a UAV barrier borrowing `res` without AddRef/Release.
+            let raw = unsafe { targeted.Anonymous.UAV.pResource.as_ref().map(Interface::as_raw) };
+            assert_eq!(raw, Some(res.as_raw()));
+        }
+        // SAFETY: leaving the scope above must not Release `res`.
+        assert_eq!(unsafe { res.GetDesc() }.Width, 256);
     }
 }
