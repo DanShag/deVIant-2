@@ -101,8 +101,23 @@ PSOutput main(PSInput input)
 
     float lodFade = f16tof32(input.tc0.y >> 16u);
     // Keep helper lanes alive through all implicit LOD samples and normal derivatives.
-    bool killed = false;
-    killed = killed || ign > lodFade * lodFade;
+    bool killed = ign > lodFade * lodFade;
+
+    // 2. Material CBV (tabC + 0) + depth fade dither #2 before any texture fetches.
+    uint cbCBase;
+    ByteAddressBuffer cbC = open_cbv(tabC, 0u, cbCBase);
+    uint depthFadeEnabled = cbC.Load(min(cbCBase + 200u, RAW_MAX_OFFSET));
+    if (depthFadeEnabled != 0u)
+    {
+        float2 df = asfloat(frameBuf.Load2(raw_off(frameBase, 1512u)));
+        float fade2 = saturate((input.pos.w - df.x) * df.y);
+        killed = killed || ign > fade2;
+    }
+
+    // Clip entire rejected 2x2 quads before texture fetches, leaving mixed quads intact.
+    uint reject1 = uint(killed | IsHelperLane());
+    uint rowRej1 = reject1 & QuadReadAcrossX(reject1);
+    clip(-int(rowRej1 & QuadReadAcrossY(rowRej1)));
 
     // Finish motion here so tc4, tc7 and position can die before sampling.
     uint dimBase;
@@ -110,12 +125,7 @@ PSOutput main(PSInput input)
     float2 halfScreen = asfloat(dimBuf.Load2(raw_off(dimBase, 68u))) * 0.5f;
     float2 motionVec  = (input.tc4 * rcp(input.tc7) - input.pos.xy) + halfScreen;
 
-    // 2. Material CBV (tabC + 0) + depth fade dither #2.
-    uint cbCBase;
-    ByteAddressBuffer cbC = open_cbv(tabC, 0u, cbCBase);
-    uint depthFadeEnabled = cbC.Load(min(cbCBase + 200u, RAW_MAX_OFFSET));
-
-    // Choose the alpha test using the albedo texture LOD.
+    // 3. Choose the alpha test using albedo texture LOD and sample albedo first.
     uint matBase;
     ByteAddressBuffer matBuf = open_raw(tabA, 2752u, matBase);
     uint3 texSlots = matBuf.Load3(raw_off(matBase, matOff));
@@ -124,39 +134,14 @@ PSOutput main(PSInput input)
     SamplerState samp82 = SamplerDescriptorHeap[82];
     float lod = albedoTex.CalculateLevelOfDetail(samp82, input.tc5);
     bool lodLeZero = (lod <= 0.0f);
+    float4 albedo = albedoTex.Sample(samp82, input.tc5);
 
-    if (depthFadeEnabled != 0u)
-    {
-        float2 df = asfloat(frameBuf.Load2(raw_off(frameBase, 1512u)));
-        float fade2 = saturate((input.pos.w - df.x) * df.y);
-        killed = killed || ign > fade2;
-    }
-
-    // Consume the last tabB lookup before expanding the material samples.
-    uint cbB288Base;
-    ByteAddressBuffer cbB288 = open_cbv(tabB, 288u, cbB288Base);
-    float3 camOffset = asfloat(cbB288.Load3(min(cbB288Base + 192u, RAW_MAX_OFFSET)));
-    float3 viewDir = normalize(input.tc6 + camOffset);
-
-    // 3. Sample albedo, normal map, and spec/roughness/metalness textures.
-    Texture2D<float4> specTex = ResourceDescriptorHeap[min(texSlots.y & 0x07ffffffu, TITLE_LIMIT)];
-    Texture2D<float4> normTex = ResourceDescriptorHeap[min(texSlots.z & 0x07ffffffu, TITLE_LIMIT)];
-    SamplerState samp67 = SamplerDescriptorHeap[67];
-
-    float4 albedo     = albedoTex.Sample(samp82, input.tc5);
-    float2 normSample = normTex.Sample(samp67, input.tc5).xy;
-    float3 specSample = specTex.Sample(samp67, input.tc5).xyz;
-
-    // 4. Load material and alpha parameters.
-    float  normalScale       = asfloat(cbC.Load(min(cbCBase + 44u, RAW_MAX_OFFSET)));
-    float4 cbC176            = asfloat(cbC.Load4(min(cbCBase + 176u, RAW_MAX_OFFSET)));
-    float  grazingRoughBoost = asfloat(cbC.Load(min(cbCBase + 256u, RAW_MAX_OFFSET)));
-
+    // 4. Alpha test / alpha-to-coverage dither #3; clip all-dead foliage quads before norm/spec/TBN.
+    float4 cbC176 = asfloat(cbC.Load4(min(cbCBase + 176u, RAW_MAX_OFFSET)));
     uint alphaBase;
     ByteAddressBuffer alphaBuf = open_raw(tabA, 1600u, alphaBase);
     float globalAlpha = asfloat(alphaBuf.Load(raw_off(alphaBase, 628u)));
 
-    // 5. Alpha test / alpha-to-coverage dither #3 (evaluated early before normal/lighting work).
     float alpha = saturate(cbC176.z * albedo.a * globalAlpha);
     if (lodLeZero)
     {
@@ -167,6 +152,26 @@ PSOutput main(PSInput input)
         float alphaRef = asfloat(alphaBuf.Load(raw_off(alphaBase, 12u)));
         killed = killed || alpha < alphaRef;
     }
+
+    uint reject2 = uint(killed | IsHelperLane());
+    uint rowRej2 = reject2 & QuadReadAcrossX(reject2);
+    clip(-int(rowRej2 & QuadReadAcrossY(rowRej2)));
+
+    // 5. Consume the last tabB lookup and sample normal + spec/roughness/metalness maps.
+    uint cbB288Base;
+    ByteAddressBuffer cbB288 = open_cbv(tabB, 288u, cbB288Base);
+    float3 camOffset = asfloat(cbB288.Load3(min(cbB288Base + 192u, RAW_MAX_OFFSET)));
+    float3 viewDir = normalize(input.tc6 + camOffset);
+
+    Texture2D<float4> specTex = ResourceDescriptorHeap[min(texSlots.y & 0x07ffffffu, TITLE_LIMIT)];
+    Texture2D<float4> normTex = ResourceDescriptorHeap[min(texSlots.z & 0x07ffffffu, TITLE_LIMIT)];
+    SamplerState samp67 = SamplerDescriptorHeap[67];
+
+    float2 normSample = normTex.Sample(samp67, input.tc5).xy;
+    float3 specSample = specTex.Sample(samp67, input.tc5).xyz;
+
+    float normalScale       = asfloat(cbC.Load(min(cbCBase + 44u, RAW_MAX_OFFSET)));
+    float grazingRoughBoost = asfloat(cbC.Load(min(cbCBase + 256u, RAW_MAX_OFFSET)));
 
     // 6. Decode octahedral vertex normal from tc0.z.
     float2 vtxOct = float2(f16tof32(input.tc0.z), f16tof32(input.tc0.z >> 16u)) * 2.0f - 1.0f;

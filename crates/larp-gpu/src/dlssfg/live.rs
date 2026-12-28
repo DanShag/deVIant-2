@@ -59,6 +59,12 @@ impl Observed {
         self.0.store(if rate < 2 { 0 } else { (backend as u32) << 8 | rate }, Relaxed);
     }
 
+    // Serialized by PRESENTING. A queued frame is not yet a successful Present.
+    pub(super) fn accepted(&self, backend: Backend, index: usize) {
+        let prior = self.get().filter(|(b, _)| *b == backend && index != 0);
+        self.shown(backend, prior.map_or(2, |(_, n)| n + 1));
+    }
+
     /// Nothing is generated: off, paused, failed, or about to be resized.
     pub(crate) fn clear(&self) {
         self.0.store(0, Relaxed);
@@ -418,5 +424,14 @@ mod tests {
             assert_eq!(backend.setting(), value);
         }
         assert_eq!(Backend::from_setting(0.0), None);
+    }
+}
+
+#[test]
+fn queued_generations_do_not_count_until_accepted() {
+    let seen = Observed::new();
+    for (index, rate) in [(0, 2), (1, 3), (2, 4), (0, 2), (2, 3)] {
+        seen.accepted(Backend::Mvfg, index);
+        assert_eq!(seen.get(), Some((Backend::Mvfg, rate)));
     }
 }

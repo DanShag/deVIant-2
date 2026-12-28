@@ -1087,6 +1087,7 @@ pub const SETTINGS: &[Setting] = &[
         choices: &[
             c("native", 1.0),
             c("ultra quality", 0.77),
+            c("0.7", 0.7),
             c("quality", 2.0 / 3.0),
             c("balanced", 0.58),
             c("performance", 0.5),
@@ -1107,6 +1108,7 @@ pub const SETTINGS: &[Setting] = &[
             c("off", 0.0),
             c("0.1", 0.1),
             c("0.2", 0.2),
+            c("0.25", 0.25),
             c("0.3", 0.3),
             c("0.4", 0.4),
             c("0.5", 0.5),
@@ -3046,6 +3048,9 @@ mod tests {
         }
         assert!(mode.choices.iter().any(|c| c.text == "native" && c.value == 1.0));
         assert!(mode.choices.iter().any(|c| c.text == "quality" && c.value == 2.0 / 3.0));
+        assert!(mode.choices.iter().any(|c| c.text == "0.7" && c.value == 0.7));
+        let sharp = SETTINGS.iter().find(|s| s.key == "upscaler_sharpening").unwrap();
+        assert!(sharp.choices.iter().any(|c| c.text == "0.25" && c.value == 0.25));
         assert!(mode.choices.iter().any(|c| c.text == "performance" && c.value == 0.5));
     }
 

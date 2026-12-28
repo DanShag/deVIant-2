@@ -58,6 +58,14 @@ float meters(float rz)
     const float finite = n * f / (n + max(rz, 0.0) * (f - n));
     return rz <= 0.0 ? 1e5 : ((f > 1e6 || f <= n) ? far_inf : finite);
 }
+#ifdef MVFG_FAST
+float meters_hoisted(float rz, float n, float nf, float fn, bool is_inf)
+{
+    if (rz <= 0.0)
+        return 1e5;
+    return is_inf ? (n * rcp(max(rz, 1e-9))) : (nf * rcp(n + rz * fn));
+}
+#endif
 float2 mv_of(Texture2D<float4> tex, int2 q, float2 s)
 {
     const float2 m = tex.Load(int3(q, 0)).xy * s;
@@ -144,6 +152,49 @@ groupshared float3 tile[12][12]; // xy = mB(q), z = rzB(q)
                 fm = s.xy;
             }
         }
+        // For any 0 < fd <= bd and 0 < n < f (finite or infinite), meters(fd)/meters(bd) <= bd/fd;
+        // thus fd >= bd * (1/1.2) guarantees zf <= 1.2 * zn < 1.2 * zn + 0.1 without calling meters().
+#ifdef MVFG_FAST
+        if (fd <= 0.0 || fd < bd * 0.8333334)
+        {
+            const float n = min(nearp, farp), f = max(nearp, farp);
+            const bool is_inf = (f > 1e6 || f <= n);
+            const float nf = n * f, fn = f - n;
+            const float zn = meters_hoisted(bd, n, nf, fn, is_inf);
+            const float zf = meters_hoisted(fd, n, nf, fn, is_inf);
+            if (zf > zn * 1.2 + 0.1)
+            {
+                const float dmin = bd * 0.9;
+                float best = -1.0;
+                const float3 s0 = tile[c.y][c.x];
+                if (s0.z > dmin)
+                {
+                    const float2 dm = s0.xy - fm;
+                    const float e = dot(dm, dm);
+                    if (e > best)
+                    {
+                        best = e;
+                        bm = s0.xy;
+                    }
+                }
+                [unroll]
+                for (int j = 0; j < 16; ++j)
+                {
+                    const float3 s = tile[c.y + OFF16[j].y][c.x + OFF16[j].x];
+                    if (s.z > dmin)
+                    {
+                        const float2 dm = s.xy - fm;
+                        const float e = dot(dm, dm);
+                        if (e > best)
+                        {
+                            best = e;
+                            bm = s.xy;
+                        }
+                    }
+                }
+            }
+        }
+#else
         const float zn = meters(bd), zf = meters(fd);
         if (zf > zn * 1.2 + 0.1)
         {
@@ -176,6 +227,7 @@ groupshared float3 tile[12][12]; // xy = mB(q), z = rzB(q)
                 }
             }
         }
+#endif
     }
     dil[o] = float4(bm, max(bd, 0.0), 1.0);
 }
@@ -269,6 +321,7 @@ void splat(float2 pos, uint key, float4 v)
 #elif PASS == 6 // ---------------- resolve: the generated frame at time t ----------------
 // Colors are worked on in "8-bit units", 0..255 of a display encoding (as stored for the title's 8-bit pictures, PQ
 // for a linear HDR one), so every threshold means what it meant on the PS5.
+#if !defined(MVFG_FAST) || (defined(MVFG_HDR) && MVFG_HDR != 0)
 float3 pq_encode(float3 lin)
 {
     const float3 y = pow(max(lin * (80.0 / 10000.0), 0.0), 0.1593017578);
@@ -279,9 +332,42 @@ float3 pq_decode(float3 e)
     const float3 p = pow(max(e, 0.0), 1.0 / 78.84375);
     return pow(max(p - 0.8359375, 0.0) / (18.8515625 - 18.6875 * p), 1.0 / 0.1593017578) * (10000.0 / 80.0);
 }
+#endif
+#if defined(MVFG_FAST) && (!defined(MVFG_HDR) || MVFG_HDR == 0)
+float4 enc(float4 c) { return c * 255.0; }
+float4 out_of(float3 c, float a) { return float4(saturate(c * (1.0 / 255.0)), a * (1.0 / 255.0)); }
+#elif defined(MVFG_FAST)
+float4 enc(float4 c) { return float4(pq_encode(c.rgb) * 255.0, c.a); }
+float4 out_of(float3 c, float a) { return float4(pq_decode(c * (1.0 / 255.0)), a); }
+#else
 float4 enc(float4 c) { return (flags & F_HDR) != 0u ? float4(pq_encode(c.rgb) * 255.0, c.a) : c * 255.0; }
+float4 out_of(float3 c, float a)
+{
+    if ((flags & F_HDR) != 0u)
+        return float4(pq_decode(c / 255.0), a);
+    return float4(saturate(c / 255.0), a / 255.0);
+}
+#endif
 float4 fetch(Texture2D<float4> s, int2 q) { return enc(s.Load(int3(clamp(q, int2(0, 0), int2(osz) - 1), 0))); }
+#ifdef MVFG_FAST
+float4 bilinear_fast(Texture2D<float4> s, float2 q, float2 inv_osz) { return enc(s.SampleLevel(linearClamp, q * inv_osz, 0.0)); }
+bool near_edge_rz_fast(Texture2D<float4> tex, int2 q, float2 inv_dim, float rz_cut, out float center_rz)
+{
+    // Two GatherRed calls fetch all 4 cardinal neighbors (left/up in g0.xz, down/right in g1.xz)
+    // plus center depth in g0.y with hardware CLAMP addressing.
+    const float4 g0 = tex.GatherRed(linearClamp, float2(q) * inv_dim);
+    const float4 g1 = tex.GatherRed(linearClamp, (float2(q) + 1.0) * inv_dim);
+    if ((flags & F_DEPTH_INVERTED) != 0u)
+    {
+        center_rz = g0.y;
+        return max(max(g0.x, g0.z), max(g1.x, g1.z)) > rz_cut;
+    }
+    center_rz = 1.0 - g0.y;
+    return (1.0 - min(min(g0.x, g0.z), min(g1.x, g1.z))) > rz_cut;
+}
+#else
 float4 bilinear(Texture2D<float4> s, float2 q) { return enc(s.SampleLevel(linearClamp, q / float2(osz), 0.0)); }
+#endif
 float3 lp5(Texture2D<float4> s, float2 q)
 {
     const int2 c = int2(q);
@@ -291,13 +377,7 @@ float3 lp5(Texture2D<float4> s, float2 q)
         const int2 off = k == 0 ? int2(0, 0) : int2((k & 1) != 0 ? 8 : -8, k > 2 ? 8 : -8);
         a += fetch(s, c + off).rgb;
     }
-    return a / 5.0;
-}
-float4 out_of(float3 c, float a)
-{
-    if ((flags & F_HDR) != 0u)
-        return float4(pq_decode(c / 255.0), a);
-    return float4(saturate(c / 255.0), a / 255.0);
+    return a * 0.2;
 }
 // is a texel next to this one clearly nearer than zP? (a background sample taken right beside something nearer
 // carries its color: soft edges)
@@ -333,8 +413,21 @@ bool near_edge_rz(bool inA_, int2 q, float rz_cut)
         outImg[p] = frameB.Load(int3(p, 0));
         return;
     }
+#ifdef MVFG_FAST
+    const float2 inv_osz = rcp(float2(osz));
+    const float2 inv_rsz = rcp(float2(rsz));
+    const float2 inv_rszA = rcp(float2(rszA));
+    const float2 sc = float2(osz) * inv_rsz;
+    const float2 scA = float2(osz) * inv_rszA;
+    const float2 inv_sc = float2(rsz) * inv_osz;
+    const float2 inv_scA = float2(rszA) * inv_osz;
+    const float plane_n = min(nearp, farp), plane_f = max(nearp, farp);
+    const bool plane_inf = (plane_f > 1e6 || plane_f <= plane_n);
+    const float plane_nf = plane_n * plane_f, plane_fn = plane_f - plane_n;
+#else
     const float2 sc = float2(osz) / float2(rsz);
     const float2 scA = float2(osz) / float2(rszA);
+#endif
     const int2 r = clamp(int2(float2(p) / sc), int2(0, 0), int2(rsz) - 1);
     float4 v = lvl[0][r];
     // no motion found at any pyramid level (a band wider than the coarsest cell where the scene enters the frame while
@@ -412,8 +505,13 @@ bool near_edge_rz(bool inA_, int2 q, float rz_cut)
     const float2 c = float2(p) + 0.5;
     const float2 qA = c + t * m;
     const float2 qB = c - (1.0 - t) * m;
+#ifdef MVFG_FAST
+    const float4 cA = bilinear_fast(frameA, qA, inv_osz);
+    const float4 cB = bilinear_fast(frameB, qB, inv_osz);
+#else
     const float4 cA = bilinear(frameA, qA);
     const float4 cB = bilinear(frameB, qB);
+#endif
     const float2 lim = float2(osz);
     const bool inA = all(qA >= float2(0.0, 0.0)) && all(qA < lim);
     const bool inB = all(qB >= float2(0.0, 0.0)) && all(qB < lim);
@@ -421,16 +519,30 @@ bool near_edge_rz(bool inA_, int2 q, float rz_cut)
     float softA = 1.0; // A's share, lowered step by step as A's own motion disagrees (a hard switch showed as outlines)
     float2 mA_land = float2(1e4, 1e4); // A's own motion where the A sample lands (unknown: huge)
     float zP = 0.0;
+    int2 ra = int2(0, 0);
+#ifdef MVFG_FAST
+    float dA_ra = 0.0;
+    int2 qb_saved = int2(-1, -1);
+    float dB_qb = 0.0;
+#endif
     const bool visB0 = !hole && inB;
     if (visA)
     {
         // is the point hidden in A by something nearer, or did A show something much farther there?
-        const int2 ra = clamp(int2(qA / scA), int2(0, 0), int2(rszA) - 1);
+#ifdef MVFG_FAST
+        ra = clamp(int2(qA * inv_scA), int2(0, 0), int2(rszA) - 1);
+        mA_land = mA(ra);
+        dA_ra = rzA(ra);
+        const float zA = meters_hoisted(dA_ra, plane_n, plane_nf, plane_fn, plane_inf);
+        zP = meters_hoisted(v.z, plane_n, plane_nf, plane_fn, plane_inf);
+#else
+        ra = clamp(int2(qA / scA), int2(0, 0), int2(rszA) - 1);
         mA_land = mA(ra);
         const float zA = meters(rzA(ra));
         zP = meters(v.z);
+#endif
         // the far limit grows with the motion: a road rushing at the camera is 2-3 m farther in A than in B
-        const float far_k = (flags & F_NOCORE) == 0u ? length(m) / 150.0 : 0.0;
+        const float far_k = (flags & F_NOCORE) == 0u ? length(m) * (1.0 / 150.0) : 0.0;
         visA = zA > zP * 0.97 - 0.05 && zA < zP * (1.3 + far_k) + 1.0;
         // a car's bumper and the road under it are almost equally far: compare A's own motion there too
         if (visA && visB0)
@@ -450,12 +562,23 @@ bool near_edge_rz(bool inA_, int2 q, float rz_cut)
             bool eA, eB;
             if (z_thresh <= 1e5)
             {
+#ifdef MVFG_FAST
+                const float rz_cut = max(
+                    plane_inf ? (plane_n * rcp(z_thresh)) : ((plane_nf * rcp(z_thresh) - plane_n) * rcp(plane_fn)),
+                    0.0);
+                const int2 qb = clamp(int2(qB * inv_sc), int2(0, 0), int2(rsz) - 1);
+                float unused_a_rz;
+                eA = near_edge_rz_fast(depthA, ra, inv_rszA, rz_cut, unused_a_rz);
+                eB = near_edge_rz_fast(depthB, qb, inv_rsz, rz_cut, dB_qb);
+                qb_saved = qb;
+#else
                 const float n = min(nearp, farp), f = max(nearp, farp);
                 const float rz_cut = max(
                     (f > 1e6 || f <= n) ? (n / z_thresh) : ((n * f / z_thresh - n) / (f - n)),
                     0.0);
                 eA = near_edge_rz(true, int2(qA / scA), rz_cut);
                 eB = near_edge_rz(false, int2(qB / sc), rz_cut);
+#endif
             }
             else
             {
@@ -478,7 +601,11 @@ bool near_edge_rz(bool inA_, int2 q, float rz_cut)
     const float wNone = inA != inB ? (inA ? 1.0 : 0.0) : 1.0 - t;
     const float wA = (shA + shB) > 0.0 ? shA / (shA + shB) : wNone;
     float4 o = cA * wA + cB * (1.0 - wA);
+#ifdef MVFG_FAST
+    const float4 a0 = enc(frameA.Load(int3(p, 0))), b0 = enc(frameB.Load(int3(p, 0)));
+#else
     const float4 a0 = fetch(frameA, p), b0 = fetch(frameB, p);
+#endif
     const float3 dd = abs(a0.rgb - b0.rgb);
     const float du = max(dd.r, max(dd.g, dd.b));
     // Shading that stays in place on screen while the ground under it moves (the car's shadow, its contact strip): the
@@ -536,14 +663,26 @@ bool near_edge_rz(bool inA_, int2 q, float rz_cut)
     bool thin = false;
     if (visA && visB)
     {
+#ifdef MVFG_FAST
+        const int2 rA0 = clamp(int2(float2(p) * inv_scA), int2(0, 0), int2(rszA) - 1);
+        const float dA0 = all(rA0 == ra) ? dA_ra : rzA(rA0);
+        const float dB0 = all(qb_saved == r) ? dB_qb : rzB(r);
+        const float dmax = max(dA0, dB0);
+        const float z0 = meters_hoisted(dmax, plane_n, plane_nf, plane_fn, plane_inf);
+#else
         const float dA0 = rzA(int2(float2(p) / scA));
         const float z0 = min(meters(dA0), meters(rzB(r)));
+#endif
         thin = z0 > 15.0 && zP < z0 * 0.9;
     }
     // text that is not in the title's interface plane (subtitles): the place and at least three of its four neighbors
     // 2 px away unchanged between A and B
     bool text_here = false;
+#ifdef MVFG_FAST
+    if (du < 2.5 && dot(m, m) > 4.0 && !thin)
+#else
     if (du < 2.5 && length(m) > 2.0 && !thin)
+#endif
     {
         int ns = 0;
         for (int k = 0; k < 4; ++k)
@@ -580,10 +719,95 @@ bool near_edge_rz(bool inA_, int2 q, float rz_cut)
     const float3 bare = frameB.Load(int3(p, 0)).rgb;
     const float3 d = abs(shown.rgb - bare);
     float w = max(d.r, max(d.g, d.b));
+#if !defined(MVFG_FAST) || (defined(MVFG_HDR) && MVFG_HDR != 0)
     if ((flags & F_HDR) != 0u)
         w /= max(1.0, max(max(shown.r, max(shown.g, shown.b)), max(bare.r, max(bare.g, bare.b))));
+#endif
     w = saturate(w * 64.0);
     if (w > 0.0)
         outImg[p] = float4(lerp(outImg[p].rgb, shown.rgb, w), 1.0);
+}
+#elif PASS == 8 // ---------------- fused 2-level pyramid down (level -> level+1 -> level+2) ----------------
+groupshared float4 mid_down[8][8];
+
+[numthreads(8, 8, 1)] void main(uint3 id : SV_DispatchThreadID, uint3 gtid : SV_GroupThreadID)
+{
+    uint sw, sh, dw1, dh1, dw2, dh2;
+    lvl[level].GetDimensions(sw, sh);
+    lvl[level + 1].GetDimensions(dw1, dh1);
+    lvl[level + 2].GetDimensions(dw2, dh2);
+    const int2 o = int2(id.xy);
+    float4 best = float4(0.0, 0.0, 0.0, 0.0);
+    if (o.x < int(dw1) && o.y < int(dh1))
+    {
+        float bd = 1e30;
+        [unroll]
+        for (int j = 0; j < 4; ++j)
+        {
+            const int2 q = o * 2 + int2(j & 1, j >> 1);
+            if (q.x >= int(sw) || q.y >= int(sh))
+                continue;
+            const float4 v = lvl[level][q];
+            if (v.w > 0.5 && v.z < bd)
+            {
+                bd = v.z;
+                best = v;
+            }
+        }
+        lvl[level + 1][o] = best;
+    }
+    mid_down[gtid.y][gtid.x] = best;
+    GroupMemoryBarrierWithGroupSync();
+    if (((gtid.x | gtid.y) & 1u) == 0u)
+    {
+        const int2 o2 = o >> 1;
+        if (o2.x < int(dw2) && o2.y < int(dh2))
+        {
+            float4 best2 = float4(0.0, 0.0, 0.0, 0.0);
+            float bd2 = 1e30;
+            [unroll]
+            for (int j = 0; j < 4; ++j)
+            {
+                const float4 v = mid_down[gtid.y + (j >> 1)][gtid.x + (j & 1)];
+                if (v.w > 0.5 && v.z < bd2)
+                {
+                    bd2 = v.z;
+                    best2 = v;
+                }
+            }
+            lvl[level + 2][o2] = best2;
+        }
+    }
+}
+#elif PASS == 9 // ---------------- fused 2-level pyramid up (level+2 -> level+1 in LDS -> level) ----------------
+groupshared float4 mid_up[4][4];
+
+[numthreads(8, 8, 1)] void main(uint3 id : SV_DispatchThreadID, uint3 gid : SV_GroupID, uint3 gtid : SV_GroupThreadID)
+{
+    uint fw0, fh0, mw, mh, pw, ph;
+    lvl[level].GetDimensions(fw0, fh0);
+    lvl[level + 1].GetDimensions(mw, mh);
+    lvl[level + 2].GetDimensions(pw, ph);
+    if (gtid.x < 4u && gtid.y < 4u)
+    {
+        const int2 q1 = min(int2(gid.xy) * 4 + int2(gtid.xy), int2(mw, mh) - 1);
+        float4 v1 = lvl[level + 1][q1];
+        if (v1.w <= 0.5)
+        {
+            const float4 p2 = lvl[level + 2][min(q1 / 2, int2(pw, ph) - 1)];
+            if (p2.w > 0.5)
+                v1 = float4(p2.xyz, 1.0);
+        }
+        mid_up[gtid.y][gtid.x] = v1;
+    }
+    GroupMemoryBarrierWithGroupSync();
+    const int2 o = int2(id.xy);
+    if (o.x >= int(fw0) || o.y >= int(fh0))
+        return;
+    if (lvl[level][o].w > 0.5)
+        return;
+    const float4 p1 = mid_up[gtid.y >> 1][gtid.x >> 1];
+    if (p1.w > 0.5)
+        lvl[level][o] = float4(p1.xyz, 1.0);
 }
 #endif

@@ -1522,3 +1522,20 @@ mod wide_tiles_audit {
         super::super::lower::with_lane_pairs(check);
     }
 }
+
+#[test]
+fn phone_daylight_preserves_stock_floor_on_both_paths() {
+    let mut paths = Vec::new();
+    for rule in PHONE_EMISSIVE {
+        assert_eq!((rule.len, rule.fnv), (7040, 0x9d88_3fda_e7bb_eed0));
+        for pair in rule.words.windows(2).filter(|w| w[0] == 0x8086_FF06) {
+            paths.push(rule.from);
+            for (lux, expected) in [(1.0_f32, 1.0), (16.0, 0.0625), (64.0, 0.015625), (256.0, 0.0625)] {
+                let b = lux.to_bits();
+                let ramp = (b + (b >> 1)).saturating_sub(pair[1]);
+                assert_eq!(f32::from_bits(ramp.max(lux.recip().to_bits())), expected);
+            }
+        }
+    }
+    assert_eq!(paths, [0x1638, 0x176c]);
+}

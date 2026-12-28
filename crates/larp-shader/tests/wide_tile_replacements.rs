@@ -9,7 +9,7 @@ use std::path::Path;
 const WRITER: &str = "b8f3f7979d6bbc50.compute.hlsl";
 
 /// The replacement shaders that access the tile list.
-const SHADERS: [&str; 16] = [
+const SHADERS: [&str; 19] = [
     "1250dc0656b3c091.compute.hlsl",
     "17829ac71aab4e8d.compute.hlsl",
     "191ecaed66eea3b1.compute.hlsl",
@@ -19,17 +19,20 @@ const SHADERS: [&str; 16] = [
     "693d1d787d4a22eb.compute.hlsl",
     "7ec122fc9eedf367.compute.hlsl",
     "813783478ebb80e6.compute.hlsl",
+    "922e1d0ee1e19a85.compute.hlsl",
     "a1b20bc47e3c9597.compute.hlsl",
     "a41f0b553a07e79d.compute.hlsl",
+    "ab5455fc6abb804f.compute.hlsl",
     "afeea48bbb9913ad.compute.hlsl",
     WRITER,
+    "be6ce5d849d51127.compute.hlsl",
     "e8c962358d862e3f.compute.hlsl",
     "fb515ca95d694c18.compute.hlsl",
     "ffd9788ba9fec033.compute.hlsl",
 ];
 
 /// Every line the port changed: (file, pre-port line, post-port line).
-/// 46 sites - three decode lines per reader, one pack line for the writer.
+/// 55 sites - three decode lines per reader, one pack line for the writer.
 const SITES: &[(&str, &str, &str)] = &[
     ("1250dc0656b3c091.compute.hlsl",
         "_236 = (_225 >> 16u) & 65535u;",
@@ -112,6 +115,15 @@ const SITES: &[(&str, &str, &str)] = &[
     ("813783478ebb80e6.compute.hlsl",
         "_233 = (_220 & 255u) << 4u;",
         "_233 = (_220 & 511u) << 4u;"),
+    ("922e1d0ee1e19a85.compute.hlsl",
+        "s8 = ubfe(s7, 0x00080000u & 31u, (0x00080000u >> 16u) & 0x7fu);",
+        "s8 = s7 & 0x1ffu;"),
+    ("922e1d0ee1e19a85.compute.hlsl",
+        "s10 = ubfe(s7, 0x00080008u & 31u, (0x00080008u >> 16u) & 0x7fu);",
+        "s10 = (s7 >> 9u) & 0xffu;"),
+    ("922e1d0ee1e19a85.compute.hlsl",
+        "s9 = ubfe(s7, 0x00100010u & 31u, (0x00100010u >> 16u) & 0x7fu);",
+        "s9 = (s7 >> 16u) | 1u;"),
     ("a1b20bc47e3c9597.compute.hlsl",
         "_203 = (_192 >> 16u) & 65535u;",
         "_203 = ((_192 >> 16u) & 65535u) | 1u;"),
@@ -130,6 +142,15 @@ const SITES: &[(&str, &str, &str)] = &[
     ("a41f0b553a07e79d.compute.hlsl",
         "_242 = (_229 & 255u) << 4u;",
         "_242 = (_229 & 511u) << 4u;"),
+    ("ab5455fc6abb804f.compute.hlsl",
+        "tile_x = (tile & 0xffu) << 4u;",
+        "tile_x = (tile & 0x1ffu) << 4u;"),
+    ("ab5455fc6abb804f.compute.hlsl",
+        "tile_y = ((tile >> 8u) & 0xffu) << 4u;",
+        "tile_y = ((tile >> 9u) & 0xffu) << 4u;"),
+    ("ab5455fc6abb804f.compute.hlsl",
+        "tile_flags = tile >> 16u;",
+        "tile_flags = (tile >> 16u) | 1u;"),
     ("afeea48bbb9913ad.compute.hlsl",
         "uint _242 = ((_236 & 255u) << 4u) | (12u & (((_91 & 1u) | (6u & _111)) << 2u));",
         "uint _242 = ((_236 & 511u) << 4u) | (12u & (((_91 & 1u) | (6u & _111)) << 2u));"),
@@ -142,6 +163,15 @@ const SITES: &[(&str, &str, &str)] = &[
     ("b8f3f7979d6bbc50.compute.hlsl",
         "uint value = (y << 8u) | x | (word << 16u);",
         "uint value = x | (y << 9u) | ((word << 16u) & 0xfffe0000u);"),
+    ("be6ce5d849d51127.compute.hlsl",
+        "s8 = ubfe(s7, 0x00080000u & 31u, (0x00080000u >> 16u) & 0x7fu);",
+        "s8 = s7 & 0x1ffu;"),
+    ("be6ce5d849d51127.compute.hlsl",
+        "s10 = ubfe(s7, 0x00080008u & 31u, (0x00080008u >> 16u) & 0x7fu);",
+        "s10 = (s7 >> 9u) & 0xffu;"),
+    ("be6ce5d849d51127.compute.hlsl",
+        "s9 = ubfe(s7, 0x00100010u & 31u, (0x00100010u >> 16u) & 0x7fu);",
+        "s9 = (s7 >> 16u) | 1u;"),
     ("e8c962358d862e3f.compute.hlsl",
         "_205 = (_194 >> 16u) & 65535u;",
         "_205 = ((_194 >> 16u) & 65535u) | 1u;"),
@@ -181,10 +211,10 @@ fn trimmed_lines(name: &str) -> Vec<String> {
 }
 
 #[test]
-fn the_pins_cover_one_writer_and_fifteen_readers() {
+fn the_pins_cover_one_writer_and_eighteen_readers() {
     let names: std::collections::HashSet<_> = SHADERS.into_iter().collect();
-    assert_eq!(names.len(), 16);
-    assert_eq!(SITES.len(), 46);
+    assert_eq!(names.len(), 19);
+    assert_eq!(SITES.len(), 55);
     for name in SHADERS {
         let count = SITES.iter().filter(|(file, _, _)| *file == name).count();
         assert_eq!(count, if name == WRITER { 1 } else { 3 }, "{name}");

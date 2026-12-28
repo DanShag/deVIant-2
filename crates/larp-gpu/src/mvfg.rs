@@ -68,7 +68,24 @@ const DOWN: usize = 4;
 const UP: usize = 5;
 const RESOLVE: usize = 6;
 const INTERFACE: usize = 7;
+const DOWN2: usize = 8;
+const UP2: usize = 9;
 const PASSES: usize = 8;
+
+/// Fast MVFG compute path (`LARP_MVFG_FAST`, default on): SDR/HDR shader specialization,
+/// `GatherRed` depth edge check, `PREP`+`CLEAR` overlap, and fused 2-level pyramid passes.
+fn parse_fast_mvfg(raw: Option<&str>) -> bool {
+    !raw.is_some_and(|v| matches!(v.trim().to_ascii_lowercase().as_str(), "0" | "off" | "false" | "no"))
+}
+
+fn fast_mvfg() -> bool {
+    static ON: OnceLock<bool> = OnceLock::new();
+    *ON.get_or_init(|| {
+        let on = parse_fast_mvfg(std::env::var("LARP_MVFG_FAST").ok().as_deref());
+        tracing::info!(on, "MVFG fast compute path (LARP_MVFG_FAST)");
+        on
+    })
+}
 
 // The shader's flags.
 const F_DEPTH_INVERTED: u32 = 1;
@@ -155,6 +172,11 @@ pub(crate) struct Frame<'a> {
 struct Shared {
     root: ID3D12RootSignature,
     pipelines: Vec<ID3D12PipelineState>,
+    fast: bool,
+    down2: Option<ID3D12PipelineState>,
+    up2: Option<ID3D12PipelineState>,
+    resolve_hdr: Option<ID3D12PipelineState>,
+    interface_hdr: Option<ID3D12PipelineState>,
     views: ID3D12DescriptorHeap,
     cpu: usize,
     gpu: u64,
@@ -239,23 +261,41 @@ impl Shared {
             (root, views)
         };
         let started = std::time::Instant::now();
-        let mut pipelines = Vec::with_capacity(PASSES);
-        for pass in 0..PASSES {
-            let source = format!("#define PASS {pass}\n{SOURCE}");
+        let fast = fast_mvfg();
+        let compile_pso = |label: &str, defines: &str| -> Result<ID3D12PipelineState, String> {
+            let source = format!("{defines}{SOURCE}");
             let code = crate::host::compile(&source, windows::core::s!("main"), windows::core::s!("cs_5_1"))
-                .map_err(|e| format!("its pass {pass} did not compile ({e})"))?;
+                .map_err(|e| format!("{label} did not compile ({e})"))?;
             // SAFETY: the description points at the live code and root signature through the call.
-            let pso = unsafe {
+            unsafe {
                 device.CreateComputePipelineState(&D3D12_COMPUTE_PIPELINE_STATE_DESC {
                     pRootSignature: std::mem::transmute_copy(&root),
                     CS: D3D12_SHADER_BYTECODE { pShaderBytecode: code.as_ptr().cast(), BytecodeLength: code.len() },
                     ..Default::default()
                 })
             }
-            .map_err(|e| format!("its pass {pass}'s pipeline ({e})"))?;
-            pipelines.push(pso);
+            .map_err(|e| format!("{label}'s pipeline ({e})"))
+        };
+        let mut pipelines = Vec::with_capacity(PASSES);
+        for pass in 0..PASSES {
+            let defines = if fast {
+                format!("#define PASS {pass}\n#define MVFG_FAST 1\n#define MVFG_HDR 0\n")
+            } else {
+                format!("#define PASS {pass}\n")
+            };
+            pipelines.push(compile_pso(&format!("its pass {pass}"), &defines)?);
         }
-        tracing::info!(ms = started.elapsed().as_millis() as u64, "MVFG frame generation: {PASSES} passes compiled");
+        let (down2, up2, resolve_hdr, interface_hdr) = if fast {
+            (
+                Some(compile_pso("its fused down2 pass", "#define PASS 8\n#define MVFG_FAST 1\n")?),
+                Some(compile_pso("its fused up2 pass", "#define PASS 9\n#define MVFG_FAST 1\n")?),
+                Some(compile_pso("its resolve HDR pass", "#define PASS 6\n#define MVFG_FAST 1\n#define MVFG_HDR 1\n")?),
+                Some(compile_pso("its interface HDR pass", "#define PASS 7\n#define MVFG_FAST 1\n#define MVFG_HDR 1\n")?),
+            )
+        } else {
+            (None, None, None, None)
+        };
+        tracing::info!(ms = started.elapsed().as_millis() as u64, fast, "MVFG frame generation: {PASSES} passes compiled");
         // SAFETY: plain queries of a live heap and device.
         unsafe {
             Ok(Shared {
@@ -265,6 +305,11 @@ impl Shared {
                 views,
                 root,
                 pipelines,
+                fast,
+                down2,
+                up2,
+                resolve_hdr,
+                interface_hdr,
                 next: AtomicU32::new(0),
             })
         }
@@ -385,6 +430,15 @@ fn write_format(format: DXGI_FORMAT) -> DXGI_FORMAT {
     }
 }
 
+pub(crate) struct Generation {
+    pub retired: Option<Box<dyn Any + Send>>,
+    pub history_only: bool,
+}
+
+fn needs_history(valid: bool, inputs: bool, picture: bool, reset: bool) -> bool {
+    reset || !(valid && inputs && picture)
+}
+
 impl Context {
     /// A context for pictures of `size` and `format`, from inputs of `render` at most.
     pub(crate) fn make(size: [u32; 2], format: DXGI_FORMAT, render: [u32; 2]) -> Result<Context, String> {
@@ -447,7 +501,7 @@ impl Context {
         &self,
         list: &ID3D12GraphicsCommandList,
         f: &Frame,
-    ) -> Result<Option<Box<dyn Any + Send>>, String> {
+    ) -> Result<Generation, String> {
         let host = crate::host::host().ok_or("no host device")?;
         let device = &host.device;
         let shared = shared(device)?;
@@ -459,7 +513,7 @@ impl Context {
         }
         let count = f.outputs.len().min(MOST as usize);
         if count == 0 {
-            return Ok(None);
+            return Err("MVFG requires at least one output".into());
         }
         let mut history = self.history.lock().unwrap_or_else(|e| e.into_inner());
         let zero_copy_inputs = f.inputs_hold.is_some();
@@ -531,7 +585,7 @@ impl Context {
             };
             (pic, None, history.valid)
         };
-        let show_b = !history.valid || !has_inputs_a || !has_picture_a || f.reset;
+        let show_b = needs_history(history.valid, has_inputs_a, has_picture_a, f.reset);
         let mut flags = switches();
         if f.depth_inverted {
             flags |= F_DEPTH_INVERTED;
@@ -624,12 +678,23 @@ impl Context {
         }
 
         let groups = |s: [u32; 2]| (s[0].div_ceil(8), s[1].div_ceil(8));
+        let is_hdr = (flags & F_HDR) != 0;
         // SAFETY: an open list; our heap, root signature and pipelines, live for the run; tables written above;
         // resources that live at least as long as the list (the context's, kept by the caller until its lists have
         // run; the caller's inputs and pictures, likewise).
         unsafe {
             let dispatch = |pass: usize, table: D3D12_GPU_DESCRIPTOR_HANDLE, c: &Constants, size: [u32; 2]| {
-                list.SetPipelineState(&shared.pipelines[pass]);
+                let pso = match pass {
+                    DOWN2 => shared.down2.as_ref().expect("DOWN2 pipeline missing"),
+                    UP2 => shared.up2.as_ref().expect("UP2 pipeline missing"),
+                    RESOLVE => shared
+                        .resolve_hdr
+                        .as_ref()
+                        .filter(|_| is_hdr)
+                        .unwrap_or(&shared.pipelines[RESOLVE]),
+                    p => &shared.pipelines[p],
+                };
+                list.SetPipelineState(pso);
                 list.SetComputeRoot32BitConstants(0, CONSTANTS, (c as *const Constants).cast(), 0);
                 list.SetComputeRootDescriptorTable(1, table);
                 let (x, y) = groups(size);
@@ -640,7 +705,7 @@ impl Context {
             }
             list.SetDescriptorHeaps(&[Some(shared.views.clone())]);
             list.SetComputeRootSignature(&shared.root);
-            for_each_generate_step(show_b, count, |step| {
+            for_each_generate_step_mode(show_b, count, shared.fast, |step| {
                 let mut c = base;
                 if let Some(k) = step.frame_index {
                     c.t = (k + 1) as f32 / (count + 1) as f32;
@@ -701,7 +766,7 @@ impl Context {
         history.render = f.render;
         history.vectors_scale = f.vectors_scale;
         history.valid = true;
-        Ok(retired)
+        Ok(Generation { retired, history_only: show_b })
     }
 }
 
@@ -731,7 +796,12 @@ struct DispatchStep {
     post_barriers: smallvec::SmallVec<[UavTarget; 8]>,
 }
 
-fn for_each_generate_step(show_b: bool, count: usize, mut emit: impl FnMut(DispatchStep)) {
+#[cfg(test)]
+fn for_each_generate_step(show_b: bool, count: usize, emit: impl FnMut(DispatchStep)) {
+    for_each_generate_step_mode(show_b, count, false, emit);
+}
+
+fn for_each_generate_step_mode(show_b: bool, count: usize, fast: bool, mut emit: impl FnMut(DispatchStep)) {
     if !show_b {
         emit(DispatchStep {
             pass: PREP,
@@ -741,7 +811,8 @@ fn for_each_generate_step(show_b: bool, count: usize, mut emit: impl FnMut(Dispa
             size_kind: SizeKind::Render,
             // Close frame N's KEYS/SCATTER UAV reads of `dilated` before frame N+1's PREP writes it.
             pre_barriers: smallvec::smallvec![UavTarget::Dilated],
-            post_barriers: smallvec::smallvec![UavTarget::Dilated],
+            // Under fast mode, defer Dilated's post-barrier to KEYS(k=0) so PREP overlaps with CLEAR(k=0).
+            post_barriers: if fast { smallvec::SmallVec::new() } else { smallvec::smallvec![UavTarget::Dilated] },
         });
     }
     for k in 0..count {
@@ -755,13 +826,18 @@ fn for_each_generate_step(show_b: bool, count: usize, mut emit: impl FnMut(Dispa
                 pre_barriers: smallvec::SmallVec::new(),
                 post_barriers: smallvec::smallvec![UavTarget::Keys, UavTarget::Level(0)],
             });
+            let keys_pre = if fast && k == 0 {
+                smallvec::smallvec![UavTarget::Dilated]
+            } else {
+                smallvec::SmallVec::new()
+            };
             emit(DispatchStep {
                 pass: KEYS,
                 table_index: k,
                 frame_index: Some(k),
                 level: 0,
                 size_kind: SizeKind::Render,
-                pre_barriers: smallvec::SmallVec::new(),
+                pre_barriers: keys_pre,
                 post_barriers: smallvec::smallvec![UavTarget::Keys],
             });
             emit(DispatchStep {
@@ -773,37 +849,73 @@ fn for_each_generate_step(show_b: bool, count: usize, mut emit: impl FnMut(Dispa
                 pre_barriers: smallvec::SmallVec::new(),
                 post_barriers: smallvec::smallvec![UavTarget::Level(0)],
             });
-            for l in 0..LEVELS {
-                let mut pre_barriers = smallvec::SmallVec::new();
-                if l == 0 {
-                    // Close previous iteration / previous frame UP reads before DOWN writes `levels[1..=LEVELS]`.
-                    pre_barriers.extend((1..=LEVELS).map(UavTarget::Level));
+            if fast {
+                debug_assert_eq!(LEVELS % 2, 0);
+                for l in (0..LEVELS).step_by(2) {
+                    let mut pre_barriers = smallvec::SmallVec::new();
+                    if l == 0 {
+                        // Close previous iteration / previous frame UP2 reads before DOWN2 writes `levels[1..=LEVELS]`.
+                        pre_barriers.extend((1..=LEVELS).map(UavTarget::Level));
+                    }
+                    emit(DispatchStep {
+                        pass: DOWN2,
+                        table_index: k,
+                        frame_index: Some(k),
+                        level: l,
+                        size_kind: SizeKind::Level(l + 1),
+                        pre_barriers,
+                        post_barriers: smallvec::smallvec![UavTarget::Level(l + 1), UavTarget::Level(l + 2)],
+                    });
                 }
-                emit(DispatchStep {
-                    pass: DOWN,
-                    table_index: k,
-                    frame_index: Some(k),
-                    level: l,
-                    size_kind: SizeKind::Level(l + 1),
-                    pre_barriers,
-                    post_barriers: smallvec::smallvec![UavTarget::Level(l + 1)],
-                });
-            }
-            for l in (0..LEVELS).rev() {
-                let mut pre_barriers = smallvec::SmallVec::new();
-                if l == LEVELS - 1 {
-                    // Close DOWN's UAV reads of `levels[0..LEVELS]` before UP writes them.
-                    pre_barriers.extend((0..LEVELS).map(UavTarget::Level));
+                for l in (0..LEVELS).step_by(2).rev() {
+                    let mut pre_barriers = smallvec::SmallVec::new();
+                    if l == LEVELS - 2 {
+                        // Close DOWN2's UAV reads of even levels `0, 2, 4` before UP2 writes them.
+                        pre_barriers.extend((0..LEVELS).step_by(2).map(UavTarget::Level));
+                    }
+                    emit(DispatchStep {
+                        pass: UP2,
+                        table_index: k,
+                        frame_index: Some(k),
+                        level: l,
+                        size_kind: SizeKind::Level(l),
+                        pre_barriers,
+                        post_barriers: smallvec::smallvec![UavTarget::Level(l)],
+                    });
                 }
-                emit(DispatchStep {
-                    pass: UP,
-                    table_index: k,
-                    frame_index: Some(k),
-                    level: l,
-                    size_kind: SizeKind::Level(l),
-                    pre_barriers,
-                    post_barriers: smallvec::smallvec![UavTarget::Level(l)],
-                });
+            } else {
+                for l in 0..LEVELS {
+                    let mut pre_barriers = smallvec::SmallVec::new();
+                    if l == 0 {
+                        // Close previous iteration / previous frame UP reads before DOWN writes `levels[1..=LEVELS]`.
+                        pre_barriers.extend((1..=LEVELS).map(UavTarget::Level));
+                    }
+                    emit(DispatchStep {
+                        pass: DOWN,
+                        table_index: k,
+                        frame_index: Some(k),
+                        level: l,
+                        size_kind: SizeKind::Level(l + 1),
+                        pre_barriers,
+                        post_barriers: smallvec::smallvec![UavTarget::Level(l + 1)],
+                    });
+                }
+                for l in (0..LEVELS).rev() {
+                    let mut pre_barriers = smallvec::SmallVec::new();
+                    if l == LEVELS - 1 {
+                        // Close DOWN's UAV reads of `levels[0..LEVELS]` before UP writes them.
+                        pre_barriers.extend((0..LEVELS).map(UavTarget::Level));
+                    }
+                    emit(DispatchStep {
+                        pass: UP,
+                        table_index: k,
+                        frame_index: Some(k),
+                        level: l,
+                        size_kind: SizeKind::Level(l),
+                        pre_barriers,
+                        post_barriers: smallvec::smallvec![UavTarget::Level(l)],
+                    });
+                }
             }
         }
         let mut post_barriers = smallvec::smallvec![UavTarget::Output(k)];
@@ -863,8 +975,10 @@ pub(crate) fn interface_ready() -> bool {
 /// where `picture` (the title's) and `hudless` (the same before the interface was drawn, [`crate::hudless`]) differ,
 /// `picture`'s, unmoved, so the interface does not move with the scene. `picture` and `hudless` of `size` and
 /// `format`, in the state of a shader's read outside the pixel stage; the outputs in that of unordered access; each
-/// left as it was. Err: what failed.
-pub(crate) fn interface(
+/// left as it was. Called immediately after [`Context::generate`] (which already closed `outputs`' UAV writes) and
+/// immediately before transitioning `outputs` out of `UNORDERED_ACCESS`, avoiding two redundant UAV flushes under
+/// `LARP_MVFG_FAST=1`. Err: what failed.
+pub(crate) fn interface_after_generate(
     list: &ID3D12GraphicsCommandList,
     picture: &ID3D12Resource,
     hudless: &ID3D12Resource,
@@ -872,6 +986,7 @@ pub(crate) fn interface(
     size: [u32; 2],
     format: DXGI_FORMAT,
 ) -> Result<(), String> {
+    let emit_barriers = !fast_mvfg();
     let host = crate::host::host().ok_or("no host device")?;
     let device = &host.device;
     let shared = shared(device)?;
@@ -918,28 +1033,47 @@ pub(crate) fn interface(
         }
         tables.push(D3D12_GPU_DESCRIPTOR_HANDLE { ptr: shared.gpu + u64::from(slot * shared.step) });
     }
-    let barriers: smallvec::SmallVec<[D3D12_RESOURCE_BARRIER; 8]> =
-        interface_barrier_outputs(outputs.len()).map(|k| crate::host::uav_barrier_for(&outputs[k])).collect();
+    let barriers: smallvec::SmallVec<[D3D12_RESOURCE_BARRIER; 8]> = if emit_barriers {
+        interface_barrier_outputs(outputs.len()).map(|k| crate::host::uav_barrier_for(&outputs[k])).collect()
+    } else {
+        smallvec::SmallVec::new()
+    };
+    let interface_pso = shared
+        .interface_hdr
+        .as_ref()
+        .filter(|_| (flags & F_HDR) != 0)
+        .unwrap_or(&shared.pipelines[INTERFACE]);
     // SAFETY: an open list; our heap, root signature and pipeline, live for the run; tables written above; the
     // caller's resources live until the list has run.
     unsafe {
-        // (the generator's writes to the frames finished before they are read here)
-        list.ResourceBarrier(&barriers);
+        if !barriers.is_empty() {
+            // (the generator's writes to the frames finished before they are read here)
+            list.ResourceBarrier(&barriers);
+        }
         list.SetDescriptorHeaps(&[Some(shared.views.clone())]);
         list.SetComputeRootSignature(&shared.root);
-        list.SetPipelineState(&shared.pipelines[INTERFACE]);
+        list.SetPipelineState(interface_pso);
         list.SetComputeRoot32BitConstants(0, CONSTANTS, (&constants as *const Constants).cast(), 0);
         for table in tables {
             list.SetComputeRootDescriptorTable(1, table);
             list.Dispatch(size[0].div_ceil(8), size[1].div_ceil(8), 1);
         }
-        list.ResourceBarrier(&barriers);
+        if !barriers.is_empty() {
+            list.ResourceBarrier(&barriers);
+        }
     }
     Ok(())
 }
 
 #[cfg(test)]
 mod tests {
+    #[test]
+    fn only_a_complete_unbroken_pair_can_interpolate() {
+        for mask in 0..16 {
+            assert_eq!(super::needs_history(mask & 1 != 0, mask & 2 != 0, mask & 4 != 0, mask & 8 != 0), mask != 7);
+        }
+    }
+
     use std::collections::{HashMap, HashSet};
 
     use super::*;
@@ -958,6 +1092,14 @@ mod tests {
             SCATTER => (vec![UavTarget::Dilated, UavTarget::Keys], vec![UavTarget::Level(0)]),
             DOWN => (vec![UavTarget::Level(step.level)], vec![UavTarget::Level(step.level + 1)]),
             UP => (vec![UavTarget::Level(step.level), UavTarget::Level(step.level + 1)], vec![UavTarget::Level(step.level)]),
+            DOWN2 => (
+                vec![UavTarget::Level(step.level)],
+                vec![UavTarget::Level(step.level + 1), UavTarget::Level(step.level + 2)],
+            ),
+            UP2 => (
+                vec![UavTarget::Level(step.level), UavTarget::Level(step.level + 1), UavTarget::Level(step.level + 2)],
+                vec![UavTarget::Level(step.level)],
+            ),
             RESOLVE => {
                 let k = step.frame_index.expect("RESOLVE must carry frame_index");
                 let reads = if show_b { vec![] } else { vec![UavTarget::Keys, UavTarget::Level(0)] };
@@ -967,11 +1109,11 @@ mod tests {
         }
     }
 
-    fn simulate_generate_frames(frames: &[(bool, usize)]) {
+    fn simulate_generate_frames_mode(frames: &[(bool, usize)], fast: bool) {
         let mut state: HashMap<UavTarget, AccessState> = HashMap::new();
         for &(show_b, count) in frames {
             let mut steps = Vec::new();
-            for_each_generate_step(show_b, count, |step| steps.push(step));
+            for_each_generate_step_mode(show_b, count, fast, |step| steps.push(step));
 
             for step in &steps {
                 let mut unique_pre = HashSet::new();
@@ -1020,13 +1162,26 @@ mod tests {
 
     #[test]
     fn mvfg_targeted_barriers_close_all_intra_and_cross_frame_hazards() {
-        // count == 1: !show_b and show_b
-        simulate_generate_frames(&[(false, 1), (false, 1)]);
-        simulate_generate_frames(&[(true, 1), (true, 1)]);
-        // count > 1: !show_b across multiple frames and across a show_b reset
-        simulate_generate_frames(&[(false, 3), (false, 3)]);
-        simulate_generate_frames(&[(false, 3), (true, 3), (false, 3)]);
-        simulate_generate_frames(&[(false, MOST as usize), (false, MOST as usize)]);
+        for fast in [false, true] {
+            // count == 1: !show_b and show_b
+            simulate_generate_frames_mode(&[(false, 1), (false, 1)], fast);
+            simulate_generate_frames_mode(&[(true, 1), (true, 1)], fast);
+            // count > 1: !show_b across multiple frames and across a show_b reset
+            simulate_generate_frames_mode(&[(false, 3), (false, 3)], fast);
+            simulate_generate_frames_mode(&[(false, 3), (true, 3), (false, 3)], fast);
+            simulate_generate_frames_mode(&[(false, MOST as usize), (false, MOST as usize)], fast);
+        }
+    }
+
+    #[test]
+    fn fast_mvfg_setting_parses() {
+        assert!(parse_fast_mvfg(None));
+        assert!(parse_fast_mvfg(Some("1")));
+        assert!(parse_fast_mvfg(Some("true")));
+        assert!(!parse_fast_mvfg(Some("0")));
+        assert!(!parse_fast_mvfg(Some("off")));
+        assert!(!parse_fast_mvfg(Some("FALSE")));
+        assert!(!parse_fast_mvfg(Some("no")));
     }
 
     #[test]
@@ -1114,6 +1269,23 @@ mod tests {
             let code = crate::host::compile(&source, windows::core::s!("main"), windows::core::s!("cs_5_1"))
                 .unwrap_or_else(|e| panic!("mvfg.hlsl PASS {pass} failed to compile: {e}"));
             assert!(!code.is_empty(), "mvfg.hlsl PASS {pass} produced empty bytecode");
+        }
+        for (label, defines) in [
+            ("fast pass 0", "#define PASS 0\n#define MVFG_FAST 1\n"),
+            ("fast pass 1", "#define PASS 1\n#define MVFG_FAST 1\n"),
+            ("fast pass 2", "#define PASS 2\n#define MVFG_FAST 1\n"),
+            ("fast pass 3", "#define PASS 3\n#define MVFG_FAST 1\n"),
+            ("fast pass 6 SDR", "#define PASS 6\n#define MVFG_FAST 1\n#define MVFG_HDR 0\n"),
+            ("fast pass 6 HDR", "#define PASS 6\n#define MVFG_FAST 1\n#define MVFG_HDR 1\n"),
+            ("fast pass 7 SDR", "#define PASS 7\n#define MVFG_FAST 1\n#define MVFG_HDR 0\n"),
+            ("fast pass 7 HDR", "#define PASS 7\n#define MVFG_FAST 1\n#define MVFG_HDR 1\n"),
+            ("fast pass 8 DOWN2", "#define PASS 8\n#define MVFG_FAST 1\n"),
+            ("fast pass 9 UP2", "#define PASS 9\n#define MVFG_FAST 1\n"),
+        ] {
+            let source = format!("{defines}{SOURCE}");
+            let code = crate::host::compile(&source, windows::core::s!("main"), windows::core::s!("cs_5_1"))
+                .unwrap_or_else(|e| panic!("mvfg.hlsl {label} failed to compile: {e}"));
+            assert!(!code.is_empty(), "mvfg.hlsl {label} produced empty bytecode");
         }
     }
 

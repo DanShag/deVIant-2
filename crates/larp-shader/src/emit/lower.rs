@@ -4108,6 +4108,7 @@ impl<'a> Lower<'a> {
             }
             s.prims = x.prims.clone();
             s.threads = Some([ms.threads, 1, 1]);
+            s.m.mesh_wave_lanes = Some(if x.native.wave64 { 64 } else { 32 });
             s.lds_dwords = ms.lds_bytes.div_ceil(4);
             s.mesh = Some(super::shader::Mesh {
                 max_vertices: ms.max_vertices,

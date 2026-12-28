@@ -1570,6 +1570,17 @@ impl HostPipeline {
             None => build()?,
         };
         // Derive bind-only metadata after all root-budget and fallback retries.
+        if crate::host::bench::track_pipelines() {
+            for stage in &built.stages {
+                crate::host::bench::final_stage(
+                    &stage.shader.hash,
+                    stage.translated().replaced,
+                    stage.fallback,
+                    stage.plan.memory,
+                    stage.plan.structures,
+                );
+            }
+        }
         for stage in &built.stages {
             stage.plan.promoted_slots.get_or_init(|| {
                 promoted_slots(
@@ -1801,7 +1812,7 @@ impl HostPipeline {
                             tracing::info!(
                                 mesh = %first.hash,
                                 pixel = %pixel.hash,
-                                "phone screen: daylight emissive boost applied to this pipeline only"
+                                "phone screen: daylight emissive /65536 applied to this pipeline only"
                             );
                             Some(Arc::from(h.dxil))
                         }

@@ -894,6 +894,9 @@ pub(crate) fn report() {
     let mut last_stage: std::collections::HashMap<String, f64> = Default::default();
     // Per queue, by the waits put on it: how its submissions stood.
     let mut stood: Vec<String> = Vec::new();
+    // Whole draw stretches, not isolated pixel-stage time. Keep these out
+    // of the top-N cutoff so a quiet window isn't lost from the average.
+    let mut tracked = [("2af15279e972b948", 0.0, 0_u64), ("19acd330dacc8f32", 0.0, 0_u64)];
     for queue in 0..2 {
         let hz = crate::host::host().and_then(|h| h.queue_clock(queue)).map(|(_, hz)| hz).filter(|&hz| hz != 0);
         let gaps = between(queue, hz.map_or(0, |hz| hz * SENT_LATE_MS / 1000));
@@ -914,6 +917,12 @@ pub(crate) fn report() {
             if let Some(programs) = name.strip_prefix(DRAWS) {
                 let last = programs.rsplit(" + ").next().unwrap_or(programs);
                 *last_stage.entry(last.to_owned()).or_default() += ms(s.ticks) / frames;
+                for (hash, total_ms, stretches) in &mut tracked {
+                    if pixel_group(last, hash) {
+                        *total_ms += ms(s.ticks);
+                        *stretches += s.stretches;
+                    }
+                }
             }
         }
         all.extend(
@@ -961,6 +970,10 @@ pub(crate) fn report() {
             }
         }
     }
+    let missed = FULL.swap(0, Ordering::Relaxed);
+    for (pixel, total_ms, stretches) in tracked {
+        tracing::info!(pixel, total_ms, stretches, frames, missed, "profile draw group");
+    }
     all.sort_by(|a, b| b.0.total_cmp(&a.0));
     let heaviest: Vec<String> =
         all.iter().take(40).map(|(ms, n, longest, name)| format!("{name} {ms:.3} ({n:.1}, {longest:.3})")).collect();
@@ -976,7 +989,7 @@ pub(crate) fn report() {
         queues[0].1,
         queues[1].0,
         queues[1].1,
-        FULL.swap(0, Ordering::Relaxed) as f64 / frames,
+        missed as f64 / frames,
         heaviest.join("; "),
         last_stage.len(),
         draws.join("; ")
@@ -996,6 +1009,19 @@ pub(crate) fn report() {
 /// What the name of a graphics pipeline's work starts with ([`pipeline`];
 /// [`report`] finds the draws by it).
 const DRAWS: &str = "draws: ";
+
+fn pixel_group(last: &str, hash: &str) -> bool {
+    last.trim_end_matches(']').rsplit_once(' ')
+        .is_some_and(|(prefix, id)| prefix.ends_with("pixel") && id == hash)
+}
+
+#[test]
+fn pixel_group_matches_named_and_unnamed_draws() {
+    assert!(pixel_group("pixel abc", "abc"));
+    assert!(pixel_group("named program [pixel abc]", "abc"));
+    assert!(!pixel_group("mesh abc", "abc"));
+    assert!(!pixel_group("pixel abcd", "abc"));
+}
 
 /// Build a single permanent label per pipeline. Look up borrowed hashes
 /// and append directly, without a temporary vector or per-stage strings.

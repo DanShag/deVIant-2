@@ -1,3 +1,5 @@
+// LARP_RT_MISS keeps each walk's entry values, zero candidate counts and false hit.
+// Run the rest of the dispatch so the reflection buffers and bin lists are updated.
 // 41d9434155880e8a, compute: RaytraceVBuffer_RayBinning_ShaderBinning_Mixed, the reflections' trace: the
 // V-buffer of traced hits (instance, primitive, barycentrics, record index) that the per-material shading
 // reads. Wave32, the console's 64-bit walk (image_bvh64_intersect_ray), three sites.
@@ -1248,6 +1250,7 @@ void comp_main()
                                     // The pass count and the cap flag the stop in the loop below leaves (0 when the query runs no candidate).
                                     _5685 = 0u;
                                     _6063 = 0u;
+#ifndef LARP_RT_MISS
                                     {
                                         float3 rq_o = float3(asfloat(_5623), asfloat(_5664), asfloat(_5662));
                                         float3 rq_d = float3(asfloat(_835), asfloat(_827), asfloat(_831));
@@ -1996,6 +1999,7 @@ void comp_main()
                                             }
                                         }
                                     }
+#endif
                                     // At X: the committed hit (t, barycentrics, hit kind, the pointers as status 1), or the
                                     // values at E; the body's records as it left them; the cap flag _6063 as the stop left it (the pass count _5685 is not read).
                                     _5689 = _5688;
@@ -4060,6 +4064,7 @@ void comp_main()
                                     // The pass count and the cap flag the stop in the loop below leaves (0 when the query runs no candidate).
                                     _1259 = 0u;
                                     _1644 = 0u;
+#ifndef LARP_RT_MISS
                                     {
                                         float3 rq_o = float3(asfloat(_1191), asfloat(_1240), asfloat(_1238));
                                         float3 rq_d = float3(asfloat(_835), asfloat(_827), asfloat(_831));
@@ -4736,6 +4741,7 @@ void comp_main()
                                             }
                                         }
                                     }
+#endif
                                     // At X: the committed hit (t, barycentrics, hit kind, the pointers as status 1), or the
                                     // values at E; the body's records as it left them; the cap flag _1644 as the stop left it (the pass count _1259 is not read).
                                     _1264 = _1262;
@@ -7779,6 +7785,7 @@ void comp_main()
                                         // The pass count and the cap flag the stop in the loop below leaves (0 when the query runs no candidate).
                                         _12462 = 0u;
                                         _12815 = 0u;
+#ifndef LARP_RT_MISS
                                         {
                                             float3 rq_o = float3(asfloat(_853), asfloat(_857), asfloat(_849));
                                             float3 rq_d = float3(asfloat(_835), asfloat(_827), asfloat(_831));
@@ -7818,6 +7825,7 @@ void comp_main()
                                                 }
                                             }
                                         }
+#endif
                                         _12482 = _12481;  // walk state, not read (dead in the compiled program)
                                         _12470 = rq3_hit ? 1u : _12469;
                                         _12466 = _12465;

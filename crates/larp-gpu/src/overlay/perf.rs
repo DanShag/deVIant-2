@@ -630,7 +630,7 @@ mod sampler {
     impl FrameGen {
         fn now() -> Self {
             Self {
-                each: crate::dlssfg::generated_each(),
+                each: crate::dlssfg::observed_each(),
                 xess: crate::xefg::status().map(|(_, shown_each)| shown_each),
                 running: crate::dlssfg::running(),
             }

@@ -991,7 +991,7 @@ mod tests {
         assert_eq!(steps("texture_detail"), ["Quarter", "Half", "Full"]);
         assert_eq!(steps("texture_sharpness"), ["Off", "Soft", "Sharp"]);
         assert_eq!(steps("upscaler_mode"), [
-            "Ultra performance", "0.4", "0.45", "Performance", "Balanced", "Quality", "Ultra quality", "Native",
+            "Ultra performance", "0.4", "0.45", "Performance", "Balanced", "Quality", "0.7", "Ultra quality", "Native",
         ]);
         assert_eq!(steps("neural_rendering_scale"), ["25%", "50%", "75%", "100%"]);
         assert_eq!(steps("neural_rendering_passes"), ["1x", "2x", "3x"]);

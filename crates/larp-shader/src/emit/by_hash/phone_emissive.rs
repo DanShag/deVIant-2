@@ -12,15 +12,12 @@
     // (L 10.7, exposure 0.205), a thousand times darker at noon (L 256, exposure 1.97e-4),
     // black under its reflection.
     //
-    // The replacement takes max(1/L, L^1.5/2048) in place of 1/L, in both of the program's
-    // ways to the emissive (0x1638 and 0x172c): unchanged up to L = 21 (night, true evening),
-    // 2 in place of 1/256 at L = 256. At noon (L 256, exposure 1.97e-4) the screen is then its
-    // colour times 2 * 256 * 1.97e-4 = 0.10 linear (sRGB ~0.35), a fourth of the pack's /512
-    // ramp and half of 0.9.1/0.9.2's /1024 value. The /1024 value over-exposed bright phone
-    // screens for players on the title's default exposure/gamma (#72); /2048 keeps the phone
-    // readable in daylight without clipping even with default exposure, while staying above
-    // PR #36's 1/64 cap (which left it nearly black). L^1.5/2048 is taken on the bits:
-    // b + b/2 less 0x25400000 (exact at powers of two, within 8% between them; 0 if that
+    // Use max(1/L, L^1.5/65536) on both paths. The original floor still wins at night
+    // and indoors (up to L ~ 84.4). Both /2048 and /8192 washed out the phone in bright
+    // daylight on GTX 1070. At L=256 this sets the factor to 0.0625 (1/16, 16x stock
+    // 1/256, 8x dimmer than /8192) without changing other emissive materials.
+    // Subtract three more exponent steps from the /8192 bit approximation:
+    // b + b/2 less 0x27C00000 (exact at powers of four; 0 if that
     // borrows). Both dwords are loaded into s[6:7],
     // s9 holds b/2: none of the three is read again after 0x1638 (the only branch from there
     // goes forward). The lux values are positive, so the unsigned maximum of their bits is
@@ -39,8 +36,8 @@
             0xBF8C_C07F, // s_waitcnt lgkmcnt(0)
             0x9009_8106, // s_lshr_b32 s9, s6, 1
             0x8006_0906, // s_add_u32 s6, s6, s9
-            0x8086_FF06, // s_sub_u32 s6, s6, lit(0x25400000): L^1.5/2048
-            0x2540_0000,
+            0x8086_FF06, // s_sub_u32 s6, s6, lit(0x27C00000): L^1.5/65536
+            0x27C0_0000,
             0x8506_0680, // s_cselect_b32 s6, 0, s6
             0x8486_0706, // s_max_u32 s6, s6, s7
             0x0E20_2606, // v_mul_legacy_f32 v16, s6, v19
@@ -72,8 +69,8 @@
             0xBF8C_C07F, // s_waitcnt lgkmcnt(0)
             0x9009_8106, // s_lshr_b32 s9, s6, 1
             0x8006_0906, // s_add_u32 s6, s6, s9
-            0x8086_FF06, // s_sub_u32 s6, s6, lit(0x25400000): L^1.5/2048
-            0x2540_0000,
+            0x8086_FF06, // s_sub_u32 s6, s6, lit(0x27C00000): L^1.5/65536
+            0x27C0_0000,
             0x8506_0680, // s_cselect_b32 s6, 0, s6
             0x8486_0706, // s_max_u32 s6, s6, s7
             0x0E26_2606, // v_mul_legacy_f32 v19, s6, v19

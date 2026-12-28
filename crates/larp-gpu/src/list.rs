@@ -3082,6 +3082,8 @@ fn execute_indirect_back(
     let source = buffer(arguments, offset);
     let counter = buffer(count, count_offset);
     let mut ran = false;
+    let missing_list = back.is_none();
+    let mut attempted = false;
     if let [[kind, ..]] = args {
         const DISPATCH: u32 = 2;
         const DISPATCH_SINGLE: u32 = 105;
@@ -3105,6 +3107,7 @@ fn execute_indirect_back(
         }
         if let Some(back) = back {
             with_back_state(back, |list, s| {
+                attempted = records.is_some();
                 ran = records.is_some_and(|r| s.execute_indirect(list, spec, r, rr_frame));
                 if kind != DISPATCH {
                     s.queried(list, ran);
@@ -3113,6 +3116,14 @@ fn execute_indirect_back(
         }
     }
     if !ran {
+        if !attempted {
+            let reason = match args {
+                [[_, ..]] if missing_list => "no-list",
+                [[_, ..]] => "invalid-records",
+                _ => "signature",
+            };
+            crate::draw::indirect_failure(args.first().map_or(u32::MAX, |a| a[0]), stride, reason, None);
+        }
         indirect_dropped(signature, stride, args, max, source, offset, !count.is_null());
     }
 }

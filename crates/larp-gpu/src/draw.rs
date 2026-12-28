@@ -9227,6 +9227,7 @@ impl State {
             // the console's structures, which nothing builds: the dispatch is dropped
             // (`LARP_DROP_UNBUILT_RT=0` runs it).
             if plan.memory && !plan.structures && !crate::rt::walks_unbuilt(&stage.shader.hash) {
+                INDIRECT_FAILURE.set("unbuilt-rt");
                 return false;
             }
             STORES.set(t.writes_buffers());
@@ -16524,13 +16525,17 @@ impl State {
         rr_frame: u64,
     ) -> bool {
         // Skip before the argument clamp can mutate the indirect buffer.
-        if crate::pipeline::is_skipped(self.pipeline as This) {
+        if let Some((reason, hashes)) = crate::pipeline::skip_info(self.pipeline as This) {
             #[cfg(feature = "diagnostics")]
             crate::pipeline::note_drop(self.pipeline as This);
-            return false;
+            let label = match reason {
+                crate::pipeline::SkipReason::PascalHang => "pascal-hang",
+                crate::pipeline::SkipReason::Configured => "skipped-pipeline",
+            };
+            return indirect_failure_hashes(kind, stride, label, hashes);
         }
         if crate::pipeline::is_builder(self.pipeline as This) {
-            return false;
+            return indirect_failure(kind, stride, "rt-builder", None);
         }
         const DRAW: u32 = 0;
         const INDEXED: u32 = 1;
@@ -16555,7 +16560,7 @@ impl State {
                 my_counter_shard().failed(PrepPath::Indirect, PrepFailure::Pipeline);
                 crate::pipeline::note_drop(self.pipeline as This);
             }
-            return false;
+            return indirect_failure(kind, stride, "no-pipeline", None);
         };
         // Indirect rectangles (the title's tiled lighting, 256
         // indirect draws a frame, makes their corners from the vertex
@@ -16591,11 +16596,11 @@ impl State {
                 "pipeline mismatch (compute {}, mesh {}, topology {})",
                 p.compute, p.mesh, self.topology
             ));
-            return false;
+            return indirect_failure(kind, stride, "mismatch", Some(p));
         }
         if kind == DISPATCH && self.sky_miss_left_out(p) {
             once!("reflections' miss program left out for opaque and transparent surfaces (raymiss=1 in LARP_AMBIENT_LIVE runs it)");
-            return false;
+            return indirect_failure(kind, stride, "sky-miss", Some(p));
         }
         if kind == DISPATCH && p.indirect.hair_resolve {
             self.note_hair_tables();
@@ -16603,7 +16608,7 @@ impl State {
         let (arguments, len, count) = (records.address, records.bytes, records.counter);
         let Some(args) = self.memo.take_indirect(&mut self.indirect_args_pin, arguments, len, Asker::Indirect) else {
             setup_failed("arguments outside title buffers");
-            return false;
+            return indirect_failure(kind, stride, "arguments", Some(p));
         };
         let counter = match count {
             Some(at) => match self.memo.take_indirect(&mut self.indirect_count_pin, at, 4, Asker::Indirect) {
@@ -16613,11 +16618,12 @@ impl State {
                         self.indirect_args_pin = Some(pin);
                     }
                     setup_failed("count outside title buffers");
-                    return false;
+                    return indirect_failure(kind, stride, "counter", Some(p));
                 }
             },
             None => None,
         };
+        INDIRECT_FAILURE.set("prepare");
         let ok = self.execute_indirect_resolved(
             list,
             p,
@@ -16634,7 +16640,7 @@ impl State {
         if let Some((IndirectShadow::Pinned(pin), _)) = counter {
             self.indirect_count_pin = Some(pin);
         }
-        ok
+        ok || indirect_failure(kind, stride, INDIRECT_FAILURE.get(), Some(p))
     }
 
     #[allow(clippy::too_many_arguments)]
@@ -16657,7 +16663,8 @@ impl State {
         let why = |what: &str| crate::pipeline::note_why(format!("indirect kind {kind}: {what}"));
         #[cfg(not(feature = "diagnostics"))]
         let why = |_: &str| {};
-        let setup_failed = |what: &str| {
+        let setup_failed = |what: &'static str| {
+            INDIRECT_FAILURE.set(what);
             #[cfg(feature = "diagnostics")]
             my_counter_shard().failed(PrepPath::Indirect, PrepFailure::Setup);
             why(what);
@@ -23779,4 +23786,51 @@ mod promoted_stage_cache_tests {
         assert_eq!(promoted_stage_shape(&stage, ResourceType::Uav, 0, rad_entry), None);
         assert_eq!(promoted_stage_shape(&stage, ResourceType::Uav, rad_slot, rad_entry + 1), None);
     }
+}
+
+// Only a failed command allocates or locks. Keep the actual guard that fired,
+// not a guess based on a shader sharing a dispatch signature.
+thread_local! {
+    static INDIRECT_FAILURE: std::cell::Cell<&'static str> = const { std::cell::Cell::new("prepare") };
+}
+
+type DropKey = (u32, u32, &'static str, Vec<String>);
+type DropCounts = std::collections::BTreeMap<DropKey, u64>;
+static INDIRECT_FAILURES: std::sync::Mutex<DropCounts> = std::sync::Mutex::new(DropCounts::new());
+
+fn count_failure(counts: &mut DropCounts, key: DropKey) {
+    let overflow = counts.len() >= 64 && !counts.contains_key(&key);
+    *counts.entry(if overflow { (0, 0, "overflow", Vec::new()) } else { key }).or_default() += 1;
+}
+
+fn indirect_failure_hashes(kind: u32, stride: u32, reason: &'static str, hashes: Vec<String>) -> bool {
+    let mut counts = INDIRECT_FAILURES.lock().unwrap_or_else(|e| e.into_inner());
+    count_failure(&mut counts, (kind, stride, reason, hashes));
+    false
+}
+
+pub(crate) fn indirect_failure(kind: u32, stride: u32, reason: &'static str, pipeline: Option<&HostPipeline>) -> bool {
+    let hashes = pipeline.map(|p| p.stages.iter().map(|s| s.shader.hash.to_string()).collect()).unwrap_or_default();
+    indirect_failure_hashes(kind, stride, reason, hashes)
+}
+
+pub(crate) fn report_indirect_failures() {
+    let counts = std::mem::take(&mut *INDIRECT_FAILURES.lock().unwrap_or_else(|e| e.into_inner()));
+    for ((kind, stride, reason, hashes), count) in counts {
+        tracing::info!(kind, stride, reason, ?hashes, count, "indirect skips (5s)");
+    }
+}
+
+#[test]
+fn indirect_failure_keys_keep_reasons_separate_and_bound_cardinality() {
+    let mut counts = DropCounts::new();
+    for reason in ["unbuilt-rt", "prepare", "prepare"] {
+        count_failure(&mut counts, (2, 12, reason, vec!["same".into()]));
+    }
+    assert_eq!(counts[&(2, 12, "prepare", vec!["same".into()])], 2);
+    for kind in 0..100 {
+        count_failure(&mut counts, (kind, 12, "arguments", Vec::new()));
+    }
+    assert_eq!(counts.len(), 65);
+    assert_eq!(counts.values().sum::<u64>(), 103);
 }

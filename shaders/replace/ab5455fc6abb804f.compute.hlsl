@@ -647,9 +647,9 @@ void main(uint3 group_id : SV_GroupID, uint gi : SV_GroupIndex)
         uint2 list = table_1_view(0xc0u);
         uint k = (heap_bab(list.x).Load(list.y) & 31u) << 3u;
         uint tile = tiles[min(view_dword(raw_const(e_1_20, sh_1_20, k), 0u) + group, MAX_INDEX)];
-        tile_x = (tile & 0xffu) << 4u;
-        tile_y = ((tile >> 8u) & 0xffu) << 4u;
-        tile_flags = tile >> 16u;
+        tile_x = (tile & 0x1ffu) << 4u;
+        tile_y = ((tile >> 9u) & 0xffu) << 4u;
+        tile_flags = (tile >> 16u) | 1u;
     }
 
     // Clear the console waves' flags for both paths before Barrier 1.

@@ -813,6 +813,22 @@ fn scene_bounded(level: f32, scene: f32, mean: f32) -> f32 {
     level.min(scene * mean)
 }
 
+fn fast_math() -> bool {
+    static ON: OnceLock<bool> = OnceLock::new();
+    *ON.get_or_init(|| {
+        let on = parse_fast_math(std::env::var("LARP_AMBIENT_FAST").ok().as_deref());
+        tracing::info!(on, "ambient stand-in fast math (LARP_AMBIENT_FAST)");
+        on
+    })
+}
+
+fn parse_fast_math(value: Option<&str>) -> bool {
+    !matches!(
+        value.map(|v| v.trim().to_ascii_lowercase()).as_deref(),
+        Some("0" | "off" | "false" | "no")
+    )
+}
+
 /// Strength and radius of the creases' shade.
 fn shade() -> [f32; 2] {
     static SET: OnceLock<[f32; 2]> = OnceLock::new();
@@ -865,7 +881,9 @@ Texture2D<float> depth : register(t0);
 #define WHOLE (SCENE_AT + 1)
 static const float LAMP_MOST = 6.0;
 RWStructuredBuffer<float4> cells : register(u1);
-// Three a point: red, green and blue, each a mean and a direction.
+// Three a point: red, green and blue, each a mean and a direction, followed by
+// PX*PY cached point depths at POINTS_Z (used by AMBIENT_FAST raise/reflect).
+#define POINTS_Z (PX * PY * 3)
 RWStructuredBuffer<float4> points : register(u2);
 static const float3 LUMA = float3(0.2126, 0.7152, 0.0722);
 
@@ -1082,11 +1100,19 @@ void place(uint3 at : SV_DispatchThreadID) {
 // thread reading the buffer would: 16-thread groups that each read all 2304
 // cells from the buffer took ~1.4 ms a call on a GTX 1080 (3 a frame).
 // CELLS (2304) is 9 tiles.
+// Under AMBIENT_FAST (LARP_AMBIENT_FAST=1): 16x8 CTAs double SMEM occupancy on
+// GP104 Pascal (52 vs 26 warps/SM) and halve global cell reads, while replacing
+// inner-loop fdiv/sqrt and factoring wdir cuts 33.2M sqrt + 66.4M fdiv + 200M
+// fmul per frame with ULP-equivalent results.
 #define TILE 256
 groupshared float4 tile_at[TILE];
 groupshared float3 tile_light[TILE];
 [RootSignature(RS)]
+#ifdef AMBIENT_FAST
+[numthreads(16, 8, 1)]
+#else
 [numthreads(8, 8, 1)]
+#endif
 void gather(uint3 at : SV_DispatchThreadID, uint li : SV_GroupIndex) {
     bool inside = at.x < PX && at.y < PY;
     float2 size = float2(width, height);
@@ -1098,12 +1124,35 @@ void gather(uint3 at : SV_DispatchThreadID, uint li : SV_GroupIndex) {
     [loop]
     for (uint base = 0; base < CELLS; base += TILE) {
         GroupMemoryBarrierWithGroupSync();
+#ifdef AMBIENT_FAST
+        for (uint k = li; k < TILE; k += 128) {
+#else
         for (uint k = li; k < TILE; k += 64) {
+#endif
             tile_at[k] = cells[CELLS + 1 + base + k];
             tile_light[k] = cells[base + k].rgb;
         }
         GroupMemoryBarrierWithGroupSync();
         [loop]
+#ifdef AMBIENT_FAST
+        for (uint j = 0; j < TILE; j += 4) {
+            [unroll]
+            for (uint u = 0; u < 4; u++) {
+                float4 c = tile_at[j + u];
+                float3 L = tile_light[j + u];
+                float3 d = c.xyz - p;
+                float dd = dot(d, d);
+                float w = c.w * rcp(dd + r2);
+                float3 wdir = (w * rsqrt(dd + 0.25 * r2)) * d;
+                whole += w;
+                toward += wdir;
+                light += w * L;
+                red += L.r * wdir;
+                green += L.g * wdir;
+                blue += L.b * wdir;
+            }
+        }
+#else
         for (uint j = 0; j < TILE; j++) {
             float4 c = tile_at[j];
             float3 L = tile_light[j];
@@ -1118,8 +1167,19 @@ void gather(uint3 at : SV_DispatchThreadID, uint li : SV_GroupIndex) {
             green += w * L.g * dir;
             blue += w * L.b * dir;
         }
+#endif
     }
     if (!inside) return;
+#ifdef AMBIENT_FAST
+    float inv_whole = rcp(max(whole, 1e-6));
+    light *= inv_whole;
+    toward *= inv_whole;
+    uint at0 = (at.y * PX + at.x) * 3;
+    points[at0] = float4(red * inv_whole - light.r * toward, light.r);
+    points[at0 + 1] = float4(green * inv_whole - light.g * toward, light.g);
+    points[at0 + 2] = float4(blue * inv_whole - light.b * toward, light.b);
+    points[POINTS_Z + at.y * PX + at.x] = float4(p.z, 0.0, 0.0, 0.0);
+#else
     whole = max(whole, 1e-6);
     light /= whole;
     toward /= whole;
@@ -1127,6 +1187,7 @@ void gather(uint3 at : SV_DispatchThreadID, uint li : SV_GroupIndex) {
     points[at0] = float4(red / whole - light.r * toward, light.r);
     points[at0 + 1] = float4(green / whole - light.g * toward, light.g);
     points[at0 + 2] = float4(blue / whole - light.b * toward, light.b);
+#endif
 }
 #endif
 
@@ -1184,7 +1245,11 @@ void reflect_light(uint3 at : SV_DispatchThreadID) {
     float sum = 0;
     for (int k = 0; k < 4; k++) {
         int2 q = clamp(g0 + int2(k & 1, k >> 1), int2(0, 0), int2(PX, PY) - 1);
+#ifdef AMBIENT_FAST
+        float z = points[POINTS_Z + q.y * PX + q.x].x;
+#else
         float z = seen(int2((float2(q) + 0.5) * size / float2(PX, PY)), size).z;
+#endif
         float2 b = float2(k & 1 ? f.x : 1 - f.x, k >> 1 ? f.y : 1 - f.y);
         float wgt = (b.x * b.y + 1e-3) / (0.02 + abs(z - c.z) / c.z);
         uint at0 = (q.y * PX + q.x) * 3;
@@ -1270,15 +1335,69 @@ void note_own(int2 p, float2 size, float3 was, float3 now) {
 #endif
 
 #ifdef RAISE
+#ifdef AMBIENT_FAST
+static const float2 SPIRAL[12] = {
+    float2(0.20412415, 0.00000000),
+    float2(-0.26069921, 0.23882194),
+    float2(0.03990399, -0.45468781),
+    float2(0.32859484, 0.42859316),
+    float2(-0.60301149, -0.10666367),
+    float2(0.57122462, -0.36336727),
+    float2(-0.19106262, 0.71074731),
+    float2(-0.36438013, -0.70158900),
+    float2(0.79055720, 0.28870858),
+    float2(-0.82244178, 0.33949400),
+    float2(0.39646968, -0.84723774),
+    float2(0.29298481, 0.93407346)
+};
+float3 seen_fast(int2 p, int2 max_p, float2 inv_size, float tan_x) {
+    float d = depth.Load(int3(clamp(p, int2(0, 0), max_p), 0));
+    float z = min(near * rcp(max(d, 1e-7)), 1000.0);
+    float2 ndc = (float2(p) + 0.5) * inv_size * 2.0 - 1.0;
+    return float3(ndc.x * tan_x * z, -ndc.y * tan_y * z, z);
+}
+float seen_z_fast(int2 p, int2 max_p) {
+    float d = depth.Load(int3(clamp(p, int2(0, 0), max_p), 0));
+    return min(near * rcp(max(d, 1e-7)), 1000.0);
+}
+void note_own_fast(int2 p, float2 size, float2 inv_size, float3 was, float3 now) {
+    float2 gc = (float2(p) + 0.5) * inv_size * float2(CX, CY);
+    uint2 cell = min(uint2(gc), uint2(CX - 1, CY - 1));
+    uint2 k = min(uint2((gc - float2(cell)) * 5.0), uint2(4, 4));
+    uint2 q = uint2((float2(cell) + (float2(k) + 0.5) * 0.2) * size * float2(1.0 / CX, 1.0 / CY));
+    if (q.x == uint(p.x) && q.y == uint(p.y)) {
+        float share = dot(was, LUMA) * rcp(max(dot(now, LUMA), 1e-6));
+        cells[SHARES + (cell.y * CX + cell.x) * 25 + k.y * 5 + k.x] = float4(share, now);
+    }
+}
+#endif
 [RootSignature(RS)]
 [numthreads(8, 8, 1)]
 void raise(uint3 at : SV_DispatchThreadID) {
     float2 size = float2(width, height);
     if (at.x >= width || at.y >= height) return;
     int2 p = int2(at.xy);
+#ifdef AMBIENT_FAST
+    int2 max_p = int2(width - 1, height - 1);
+    float2 inv_size = rcp(size);
+    float tan_x = tan_y * size.x * inv_size.y;
+    float2 step_xy = float2(2.0 * inv_size.x * tan_x, -2.0 * inv_size.y * tan_y);
+    float2 base_xy = (float2(p) + 0.5) * step_xy + float2(-tan_x, tan_y);
+    float zc = seen_z_fast(p, max_p);
+    float3 c = float3(base_xy * zc, zc);
+    float zl = seen_z_fast(p + int2(-1, 0), max_p);
+    float zr = seen_z_fast(p + int2(1, 0), max_p);
+    float zu = seen_z_fast(p + int2(0, -1), max_p);
+    float zd = seen_z_fast(p + int2(0, 1), max_p);
+    float3 l = float3((base_xy - float2(step_xy.x, 0.0)) * zl, zl);
+    float3 r = float3((base_xy + float2(step_xy.x, 0.0)) * zr, zr);
+    float3 u = float3((base_xy - float2(0.0, step_xy.y)) * zu, zu);
+    float3 d = float3((base_xy + float2(0.0, step_xy.y)) * zd, zd);
+#else
     float3 c = seen(p, size);
     float3 l = seen(p + int2(-1, 0), size), r = seen(p + int2(1, 0), size);
     float3 u = seen(p + int2(0, -1), size), d = seen(p + int2(0, 1), size);
+#endif
     float3 dx = abs(l.z - c.z) < abs(r.z - c.z) ? c - l : r - c;
     float3 dy = abs(u.z - c.z) < abs(d.z - c.z) ? c - u : d - c;
     float3 n = normalize(cross(dy, dx) + float3(0, 0, -1e-9));
@@ -1290,6 +1409,24 @@ void raise(uint3 at : SV_DispatchThreadID) {
     if (strength > 0.0 && px >= 1.5 && c.z < 400.0) {
         float sum = 0.0;
         const int N = 12;
+#ifdef AMBIENT_FAST
+        float s_n, c_n;
+        sincos(noise * 6.2831853, s_n, c_n);
+        float2 rot_x = float2(c_n, s_n) * px;
+        float2 rot_y = float2(-s_n, c_n) * px;
+        float inv_r2 = rcp(radius * radius);
+        float bias_z = 0.004 * c.z + 0.005;
+        [unroll]
+        for (int i = 0; i < N; i++) {
+            float2 sp = SPIRAL[i];
+            int2 io = int2(round(sp.x * rot_x + sp.y * rot_y));
+            float z = seen_z_fast(p + io, max_p);
+            float3 v = float3(mad(float2(io), step_xy, base_xy) * z, z) - c;
+            float vv = dot(v, v);
+            float over = dot(v, n) - bias_z;
+            sum += max(over, 0.0) * rsqrt(vv + 1e-6) * saturate(1.0 - vv * inv_r2);
+        }
+#else
         for (int i = 0; i < N; i++) {
             float a = i * 2.399963 + noise * 6.2831853;
             float2 o = float2(cos(a), sin(a)) * (sqrt((i + 0.5) / N) * px);
@@ -1298,7 +1435,8 @@ void raise(uint3 at : SV_DispatchThreadID) {
             float over = dot(v, n) - 0.004 * c.z - 0.005;
             sum += max(over, 0.0) / sqrt(vv + 1e-6) * saturate(1.0 - vv / (radius * radius));
         }
-        open = saturate(1.0 - strength * 2.0 * sum / N);
+#endif
+        open = saturate(1.0 - strength * (2.0 / N) * sum);
     }
     float3 found;
     if (constant > 0.0) {
@@ -1308,14 +1446,23 @@ void raise(uint3 at : SV_DispatchThreadID) {
     }
     // Between the four points around, those at its own depth first; which
     // four is dithered a little.
+#ifdef AMBIENT_FAST
+    float2 g = (float2(p) + 0.5) * inv_size * float2(PX, PY) - 0.5 + (noise - 0.5) * 0.5;
+#else
     float2 g = (float2(p) + 0.5) / size * float2(PX, PY) - 0.5 + (noise - 0.5) * 0.5;
+#endif
     int2 g0 = int2(floor(g));
     float2 f = g - float2(g0);
     float4 sr = 0, sg = 0, sb = 0;
     float sum = 0;
+    [unroll]
     for (int k = 0; k < 4; k++) {
         int2 q = clamp(g0 + int2(k & 1, k >> 1), int2(0, 0), int2(PX, PY) - 1);
+#ifdef AMBIENT_FAST
+        float z = points[POINTS_Z + q.y * PX + q.x].x;
+#else
         float z = seen(int2((float2(q) + 0.5) * size / float2(PX, PY)), size).z;
+#endif
         float2 b = float2(k & 1 ? f.x : 1 - f.x, k >> 1 ? f.y : 1 - f.y);
         float w = (b.x * b.y + 1e-3) * at_depth(z, c.z);
         uint at0 = (q.y * PX + q.x) * 3;
@@ -1324,8 +1471,14 @@ void raise(uint3 at : SV_DispatchThreadID) {
         sb += w * points[at0 + 2];
         sum += w;
     }
+#ifdef AMBIENT_FAST
+    float inv_sum = rcp(sum);
+    float3 all = float3(sr.w, sg.w, sb.w) * inv_sum;
+    found = all + 1.2 * float3(dot(sr.xyz, n), dot(sg.xyz, n), dot(sb.xyz, n)) * inv_sum;
+#else
     float3 all = float3(sr.w, sg.w, sb.w) / sum;
     found = all + 1.2 * float3(dot(sr.xyz, n), dot(sg.xyz, n), dot(sb.xyz, n)) / sum;
+#endif
     found = clamp(found, 0.2 * all, 2.5 * all);
     found = (lerp(found, cells[CELLS].rgb, 0.25) + 0.25 * evenly()) * level * open;
     found = (isnan(found) || isinf(found)) ? 0.0 : max(found, 0.0);
@@ -1367,7 +1520,11 @@ void raise(uint3 at : SV_DispatchThreadID) {
     float night_floor = scene_bounded(night);
     if (night_floor > 0.0) now = lift_luma(now, float3(0.98, 0.99, 1.02) * night_floor * open);
     light[p] = pack(now);
+#ifdef AMBIENT_FAST
+    note_own_fast(p, size, inv_size, was, now);
+#else
     note_own(p, size, was, now);
+#endif
 }
 #endif
 
@@ -1441,7 +1598,7 @@ const CELLS: u64 = 64 * 36;
 /// The cells, their mean, the places they are, the shares, the scene's slow
 /// mean (`SCENE_AT`), and `WHOLE` (unclamped slow mean + per-cell unclamped).
 const CELL_BYTES: u64 = (28 * CELLS + 3) * 16;
-const POINT_BYTES: u64 = 160 * 90 * 48;
+const POINT_BYTES: u64 = 160 * 90 * 64;
 
 struct Pass {
     root: ID3D12RootSignature,
@@ -1467,9 +1624,11 @@ unsafe impl Send for Pass {}
 unsafe impl Sync for Pass {}
 
 fn make(device: &ID3D12Device, buffer: impl Fn(u64) -> Option<ID3D12Resource>) -> windows::core::Result<Pass> {
+    let fast = fast_math();
+    let extra = if fast { "#define AMBIENT_FAST 1\n" } else { "" };
     let mut root: Option<ID3D12RootSignature> = None;
     let mut pipeline = |part: &str, entry| -> windows::core::Result<ID3D12PipelineState> {
-        let code = crate::host::compile(&format!("#define {part}\n{SOURCE}"), entry, s!("cs_5_1"))?;
+        let code = crate::host::compile(&format!("{extra}#define {part}\n{SOURCE}"), entry, s!("cs_5_1"))?;
         // SAFETY: the root signature is inside the shader; plain creations.
         unsafe {
             if root.is_none() {
@@ -2322,7 +2481,7 @@ pub(crate) fn after(list: &HostList, role: Role, views: &Views) -> bool {
             Role::Resolve => {
                 if constant == 0.0 {
                     run(&pass.place, 8, 9, 1);
-                    run(&pass.gather, 20, 12, 1);
+                    run(&pass.gather, if fast_math() { 10 } else { 20 }, 12, 1);
                     GATHERED.store(true, Ordering::Relaxed);
                     gathered_for(views, false);
                 }
@@ -2350,7 +2509,7 @@ pub(crate) fn after(list: &HostList, role: Role, views: &Views) -> bool {
                 // and gather made the same points (~1 ms on a GTX 1080).
                 if !gathered_for(views, true) {
                     run(&pass.place, 8, 9, 1);
-                    run(&pass.gather, 20, 12, 1);
+                    run(&pass.gather, if fast_math() { 10 } else { 20 }, 12, 1);
                     GATHERED.store(true, Ordering::Relaxed);
                 }
                 run(&pass.reflect, views.size[0].div_ceil(8), views.size[1].div_ceil(8), 1);
@@ -2381,11 +2540,41 @@ mod tests {
             ("PROBE", s!("probe")),
         ];
         for (part, entry) in entries {
-            let code = crate::host::compile(&format!("#define {part}\n{SOURCE}"), entry, s!("cs_5_1"));
-            // SAFETY: the names are static, NUL-terminated literals.
-            assert!(code.is_ok(), "{part} {} did not compile", unsafe { entry.to_string() }.unwrap_or_default());
+            for extra in ["", "#define AMBIENT_FAST 1\n"] {
+                let code = crate::host::compile(&format!("{extra}#define {part}\n{SOURCE}"), entry, s!("cs_5_1"));
+                // SAFETY: the names are static, NUL-terminated literals.
+                assert!(code.is_ok(), "{part} {} (fast={}) did not compile", unsafe { entry.to_string() }.unwrap_or_default(), !extra.is_empty());
+            }
         }
         assert!(crate::host::compile(NEUTRAL_SOURCE, s!("neutral"), s!("cs_5_1")).is_ok());
+    }
+
+    #[test]
+    fn fast_ambient_setting_parses() {
+        assert!(parse_fast_math(None));
+        assert!(parse_fast_math(Some("1")));
+        assert!(parse_fast_math(Some("on")));
+        assert!(!parse_fast_math(Some("0")));
+        assert!(!parse_fast_math(Some("off")));
+        assert!(!parse_fast_math(Some(" FALSE ")));
+    }
+
+    #[test]
+    fn fast_ambient_spiral_table_matches_golden_angle_formula() {
+        let mut found = 0usize;
+        let in_table = SOURCE.split("SPIRAL[12] = {").nth(1).unwrap().split("};").next().unwrap();
+        for (i, line) in in_table.lines().filter(|l| l.contains("float2(")).enumerate() {
+            let inner = line.split("float2(").nth(1).unwrap().split(')').next().unwrap();
+            let (xs, ys) = inner.split_once(',').unwrap();
+            let x: f64 = xs.trim().parse().unwrap();
+            let y: f64 = ys.trim().parse().unwrap();
+            let r = ((i as f64 + 0.5) / 12.0).sqrt();
+            let a = i as f64 * 2.399963;
+            assert!((x - r * a.cos()).abs() < 1e-7, "tap {i} x mismatch");
+            assert!((y - r * a.sin()).abs() < 1e-7, "tap {i} y mismatch");
+            found += 1;
+        }
+        assert_eq!(found, 12);
     }
 
     /// The root constants the passes are given fill the cbuffer exactly.

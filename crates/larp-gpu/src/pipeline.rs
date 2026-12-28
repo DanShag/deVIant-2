@@ -2576,8 +2576,14 @@ pub(crate) fn set_live_skips(value: &str) {
     tracing::info!(n, "pipelines skipped live (skip= in LARP_AMBIENT_LIVE): updated");
 }
 
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub(crate) enum SkipReason {
+    Configured,
+    PascalHang,
+}
+
 #[inline(always)]
-fn skipped_shader(shaders: &[Arc<Shader>]) -> Option<&str> {
+fn skipped_shader_with_reason(shaders: &[Arc<Shader>]) -> Option<(&str, SkipReason)> {
     static HAS_SKIPPED_SHADERS: AtomicU8 = AtomicU8::new(0);
     static HASHES: OnceLock<Vec<String>> = OnceLock::new();
     // This byte only answers "empty" for the static env list; Pascal hang
@@ -2599,19 +2605,27 @@ fn skipped_shader(shaders: &[Arc<Shader>]) -> Option<&str> {
             hashes
         });
         if let Some(hit) = find_skipped(shaders, hashes) {
-            return Some(hit);
+            return Some((hit, SkipReason::Configured));
         }
     }
     // Pack GTX10: compute programs that hang a GTX 10 card under the mesh
     // shader patch (TEX LAYOUT, DEVICE_HUNG); `LARP_PASCAL_HANGS=1` keeps them.
     if let Some(shader) = shaders.iter().find(|shader| crate::meshemu::pascal_left_out(&shader.hash)) {
-        return Some(shader.hash.as_str());
+        return Some((shader.hash.as_str(), SkipReason::PascalHang));
     }
     if LIVE_SKIPS_ON.load(Ordering::Relaxed) {
         let live = LIVE_SKIPS.read().unwrap_or_else(|e| e.into_inner());
-        return shaders.iter().find(|shader| live.contains(&shader.hash)).map(|shader| shader.hash.as_str());
+        return shaders
+            .iter()
+            .find(|shader| live.contains(&shader.hash))
+            .map(|shader| (shader.hash.as_str(), SkipReason::Configured));
     }
     None
+}
+
+#[inline(always)]
+fn skipped_shader(shaders: &[Arc<Shader>]) -> Option<&str> {
+    skipped_shader_with_reason(shaders).map(|(hash, _)| hash)
 }
 
 fn find_skipped<'a>(shaders: &'a [Arc<Shader>], hashes: &[String]) -> Option<&'a str> {
@@ -2644,6 +2658,16 @@ fn hot_flags_follow_the_runtime_switch_and_preserve_terminal_results() {
 
 pub(crate) fn is_skipped(this: This) -> bool {
     !this.is_null() && skipped_shader(&pipeline(this).shaders).is_some()
+}
+
+pub(crate) fn skip_info(this: This) -> Option<(SkipReason, Vec<String>)> {
+    if this.is_null() {
+        return None;
+    }
+    let shaders = &pipeline(this).shaders;
+    let (_, reason) = skipped_shader_with_reason(shaders)?;
+    let hashes = shaders.iter().map(|s| s.hash.clone()).collect();
+    Some((reason, hashes))
 }
 
 /// Counts a draw or dispatch of `this` intentionally skipped or dropped

@@ -706,7 +706,7 @@ impl Replacements {
                 hash.update(&[u8::from(v.positions)]);
             }
             if let Some(m) = &file.miss {
-                hash.update(b"miss");
+                hash.update(b"miss-without-unused-walker-v1");
                 hash.update(&(m.bytes.len() as u64).to_le_bytes());
                 hash.update(&m.bytes);
             }
@@ -2056,6 +2056,23 @@ pub fn apply(hash: &str, stage: &str, host: &mut HostShader) -> Option<&'static 
     apply_with_stores(hash, stage, host).map(|a| a.path)
 }
 
+// A miss DXIL can replace a translated software walker. Leaving its unused
+// directory in Plan would still make draw drop the dispatch as unbuilt RT.
+// Keep the pair if either resource is used, and preserve user-data offsets.
+fn strip_unused_walker(host: &mut HostShader, bindings: &[Binding]) {
+    use larp_shader::emit::{SLOT_FAULTS, SLOT_MEMORY};
+    if bindings.iter().any(|b| {
+        let range = b.lower..=b.upper;
+        b.space == ROOT_CBV_SPACE
+            && (matches!(b.kind, 3..=5) && range.contains(&u32::from(SLOT_MEMORY))
+                || matches!(b.kind, 6..=9) && range.contains(&u32::from(SLOT_FAULTS)))
+    }) {
+        return;
+    }
+    host.root_srvs.retain(|&s| s != SLOT_MEMORY);
+    host.root_uavs.retain(|&s| s != SLOT_FAULTS);
+}
+
 /// As [`apply`], also returning the replacement DXIL's fail-closed
 /// `(writes_buffers, writes_images)` classification.
 pub(crate) fn apply_with_stores(hash: &str, stage: &str, host: &mut HostShader) -> Option<Applied> {
@@ -2105,6 +2122,9 @@ pub(crate) fn apply_with_stores(hash: &str, stage: &str, host: &mut HostShader) 
             return None;
         }
     };
+    if miss.is_some() {
+        strip_unused_walker(&mut with, bindings);
+    }
     // Hand-written replacements read table CBVs/SRVs through `t252` (`SLOT_TABLES`)
     // and view shifts through `t253` (`SLOT_SHIFTS`), not promoted root CBVs/SRVs or
     // packed shifts. Normalize `with` BEFORE validating replacement bindings so
@@ -3024,10 +3044,8 @@ mod tests {
         assert_eq!(file.tsrv_bundle(true), 0);
     }
 
-    #[test]
-    fn a_typed_uav_binds_only_at_a_declared_table_uav() {
-        use larp_shader::emit::{HostShader, PROMOTED_TABLE_SRV_SPACE};
-        let host = HostShader {
+    fn table_host() -> super::HostShader {
+        super::HostShader {
             stage: larp_shader::HwStage::Cs,
             dxil: Vec::new(),
             user_data: Vec::new(),
@@ -3051,7 +3069,32 @@ mod tests {
             raw_uav_shift_base: 0,
             packed_shifts: false,
             corner_vertices: 0,
-        };
+        }
+    }
+
+    #[test]
+    fn miss_drops_only_an_unused_walker_pair() {
+        use larp_shader::emit::{SLOT_FAULTS, SLOT_MEMORY, SLOT_SHIFTS, SLOT_TABLES};
+        let mut host = table_host();
+        host.root_srvs = vec![SLOT_TABLES, SLOT_SHIFTS, SLOT_MEMORY];
+        host.root_uavs.push(SLOT_FAULTS);
+        for (kind, upper) in [(4, SLOT_MEMORY), (7, SLOT_FAULTS), (4, SLOT_SHIFTS)] {
+            let b = super::Binding {
+                kind, space: super::ROOT_CBV_SPACE, lower: 252, upper: upper.into(), resource_kind: None,
+            };
+            super::strip_unused_walker(&mut host, &[b]);
+            let keep = upper == SLOT_MEMORY || kind == 7;
+            assert_eq!(host.root_srvs.contains(&SLOT_MEMORY), keep);
+            assert_eq!(host.root_uavs.contains(&SLOT_FAULTS), keep);
+        }
+        assert_eq!(host.root_srvs, [SLOT_TABLES, SLOT_SHIFTS]);
+        assert_eq!(host.root_uavs, [5]);
+    }
+
+    #[test]
+    fn a_typed_uav_binds_only_at_a_declared_table_uav() {
+        use larp_shader::emit::PROMOTED_TABLE_SRV_SPACE;
+        let host = table_host();
         let binding = |kind, space| super::Binding { kind, space, lower: 0, upper: 0, resource_kind: Some(2) };
         let typed_uav = binding(6, PROMOTED_TABLE_SRV_SPACE);
         assert!(super::declared(&host, &typed_uav, 0));
