@@ -1,5 +1,32 @@
 # Changelog
 
+## deVIant-2 v0.4.0rc
+
+Major Pascal (`sm_61` / GTX 10) throughput, shader-compiler, latency, VRAM-stability, and lighting-quality release candidate on **VODKA 0.9.2** — preserving full console-grade visuals (`neutral=0`, 16× AF, full Series S LOD/cull/shadows/volumetrics/SSRO, working headlights/glass, `0` dropped meshes).
+
+### Native Corner VS, Pascal compiler passes & shader optimizations
+- **Phase-0 `WaveReadLaneFirst` & Phase-A multi-instance lowering (`larp-shader`):** Lowered **394 additional multi-instance mesh shaders** directly to native `vs_6_6` Corner VS (`unique_skipped` meshes dropped from `469` to `23`; `meshemu_corner_indirect` calls cut from `1.9M` to `65,536`, **`-96.6%`**; cold warmup reduced from `10m50s` to `7m53s`). Added telemetry splitting native Corner VS vs `meshemu` counts, `link_mesh` guard, and per-hash `SkipReason` reporting.
+- **Phase-A ADCE (`LARP_PHASEA_ADCE=1`):** Strips dead control dependencies and vertex-unpacking chains left behind in Phase A after vertex-store removal.
+- **Native foliage Corner VS overrides (`LARP_CORNER_REPLACE=1`):** Replaced the top three open-world foliage mesh shaders (`89a62261`, `adc5c689`, `a6a6702e`) with hand-optimized native `corner_vs` HLSL overrides (with strict Pascal `NonUniformResourceIndex` sampler pairing and `ISG1`/`OSG1` signature verification).
+- **Unified Pascal volumetric cloud compute shaders (`8bbcbda6`, `776d835d`):** Unified both cloud march passes onto `shaders/replace/cloud_march_common.hlsli` (`-2,380` net HLSL lines, zero in-loop global loads, static-CBV early-exit layers/cascades, batched 5× `Texture3D` lookups, clear-sky skips, NaN/Inf guards). GPU profiler: `776d835d` **`-24.4%`** (Pier `-35.3%`), `8bbcbda6` **`-9.3%`**, combined **`-0.356 ms` (`-16.3%`)**.
+- **Ported Pascal GP104 compiler passes & SM 6.6 shader pack from [recompdev/tequila](https://github.com/recompdev/tequila) (`2dc2158`):** `FLM3`, bounded loop guard stripping, 32-thread compute widening, LDS preload, reuse optimization, `tsrv_bundle` + raw/buf `.tuavs`, and **89 SM 6.6 replacement shaders** (preserving VODKA 0.9.2 wide-tile `(y << 9u)` packing in `b8f3f7979d6bbc50`).
+
+### Latency, pacing, VRAM stability & crash hardening
+- **~50% lower `tick→card` input/frame latency:** Ported `tickhold.rs`, `bubbles.rs`, and MVFG ping-pong `kept[2]` from `recompdev/tequila` (`2dc2158`), cutting `tick→card` latency from `~130 ms` down to **`~65–68 ms`** with steady frame pacing.
+- **Anti-stutter, VRAM & OOM protection (ported from `recompdev/tequila` `2dc2158`):** Added background VRAM trimmer (`LARP_VRAM_TRIM`), OOM commit give-back, 48 MiB/frame mip-upload pacing, standing copy slabs (`copyslab` with `Drop` cleanup), `cardawake`, `depthmem` (`LARP_DEPTH_MEMORY_AHEAD`), and fence-tagged `poolheap` retirement.
+- **Stability & artifact fixes:** Ported `crashguard` null-vtable child-entity guard and NaN/Inf input sanitizer wired into FSR 3.1 from `recompdev/tequila` (`2dc2158`); fixed `mvfg.hlsl` opaque `alpha = 1.0` to eliminate white sparkles/holes around HUD and red objects; added full `RUNTIME_ONLY` warm-manifest coverage for 19 runtime toggles.
+- **Ambient green-tint & distant pop-in fix (`ambient.rs` + `ambient-live.txt`):** Added soft highlight knee (`knee=0.55`), exposure-softening (`evsoft=1`), tighter clamps (`self=0.85`, `calm=0.75`, `most=8`, `night=0.18`, `scene=4.0`), and `LARP_EXP_AMBIENT_CLEAN=1`.
+
+### Measured on GTX 1070 8 GB OC (`1920×1080`, FSR `0.7` / `soft` / `0.25`, MVFG `2×`, Clean `LARP_CARD_TIMES=0`, warm cache)
+- **Night Station reference scene:** **`44.39–44.97 ms` (`22.2–22.5` real FPS, `20.25` real 1% low, ~`45` FPS MVFG 2×)** — **`-1.38 ms`** from Phase-A ADCE + native foliage Corner VS (`SSIM 0.9969–0.9980`).
+- **Daytime open-world walk (foliage/houses/pier):** **`50.1–53.9 ms` (`18.5–19.9` real FPS, ~`37–40` FPS MVFG 2×)** — **`-2.39 ms`** from Phase-A ADCE + foliage Corner VS (`56.33 → 53.94 ms`), plus **`-0.20 ms` (Houses) / `-0.76 ms` (Leaves)** from unified cloud compute shaders.
+- **Indoor garages & shops (live 35-min playtest):** **`23–28` real FPS** (`35.8–44.4 ms`, `45–55+` FPS MVFG 2×), `0` crashes, `0` `DEVICE_HUNG`, `usable=163 refused=0`.
+
+### Known issue in `v0.4.0rc`
+- **Overbright reflections on indoor glass & glossy surfaces:** Under `LARP_RT_MISS=1`, missed ray-traced specular reflections currently fall back to an unoccluded daytime sky/environment probe indoors, making shop glass display cases and car clearcoat/windows inside garages appear overly bright or pale blue-white. Tracked for the next release.
+
+> **Upgrading from `v0.3.0`:** Extract `v0.4.0rc` into a clean folder (do not overwrite old `v0.3.0` files) and keep your `data\` folder (saves/settings). Because `v0.4.0rc` enables 394 newly lowered native Corner VS shaders, `LARP_PHASEA_ADCE=1`, `LARP_CORNER_REPLACE=1`, and updated replacement shaders, the first launch runs a one-time shader/PSO warmup (~8–15 min depending on CPU).
+
 ## deVIant-2 v0.3.0
 
 Major performance, frame-pacing, VRAM stability, and image-quality release for **NVIDIA Pascal (GTX 10)** on **VODKA 0.9.2** — preserving full console-grade visuals (`neutral=0`, 16× AF, native Series S LOD/cull/shadows/volumetrics/SSRO, `0` dropped meshes).

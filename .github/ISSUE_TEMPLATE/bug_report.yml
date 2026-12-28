@@ -13,7 +13,7 @@ body:
     attributes:
       label: deVIant-2 version / commit
       description: Release tag or output of `vodka.exe --version`.
-      placeholder: v0.3.0
+      placeholder: v0.4.0rc
     validations:
       required: true
 
@@ -54,7 +54,7 @@ body:
     attributes:
       label: Resolution, upscaler, and MVFG settings
       description: Include any edits made to `Run-Pascal.cmd` or `ambient-live.txt`.
-      placeholder: 1920x1080 borderless, FSR 3.1.6 (0.7 / 0.5), MVFG 2x, default ambient-live.txt
+      placeholder: 1920x1080 fullscreen, FSR 3.1.6 (0.7 / 0.25), MVFG 2x, default ambient-live.txt
     validations:
       required: true
 
