@@ -1,0 +1,7 @@
+# 1-DWORD descriptor-table UAVs for 5cf00dc39042edaf (u_reg table_root_slot entry shape)
+# Raw UAVs u0..u1 follow raw table SRVs t0..t6 (raw_uav_shift_base = 7 -> shift fields 8..7 of ud[1].w).
+0 1 8 raw
+1 1 9 raw
+2 1 12 tex2d
+3 1 13 tex2d
+4 1 14 tex2d
