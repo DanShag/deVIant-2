@@ -1,0 +1,8 @@
+# Native root CBVs for 20b78ee12ecdb57d (b_reg table_root_slot entry)
+# Table 1 entries 6 (b135) and 8 (b130) are read through t252 and the view heap (64 DWORDs).
+128 1 9
+129 1 7
+131 0 66
+132 0 67
+133 0 68
+134 0 69

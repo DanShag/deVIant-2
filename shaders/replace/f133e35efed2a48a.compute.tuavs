@@ -1,0 +1,5 @@
+# 1-DWORD descriptor-table UAVs for f133e35efed2a48a (u_reg table_root_slot entry shape)
+# Bundled into one descriptor table (1 DWORD) by pipeline::host; u0 is typed RWBuffer<uint> (`bufu`).
+0 0 60 bufu
+1 0 62 tex2d
+2 0 63 tex2d
