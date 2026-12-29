@@ -209,6 +209,9 @@ pub(crate) fn shed_dxil() {
             freed += bytes;
         }
     }
+    let (pruned_count, pruned_bytes) = host::clear_prune_cache();
+    count += pruned_count;
+    freed += pruned_bytes;
     if count > 0 {
         tracing::info!(count, freed_mb = format_args!("{:.1}", freed as f64 / (1024.0 * 1024.0)), "shader translations: shed DXIL blobs after warmup (reloaded from shader cache on demand)");
     }
@@ -1723,6 +1726,29 @@ impl Translated {
     /// Returns the shared binding plan computed once for this translation.
     pub(crate) fn plan(&self) -> Arc<host::Plan> {
         Arc::clone(self.plan.get_or_init(|| Arc::new(host::Plan::of(self))))
+    }
+
+    /// Builds a per-PSO `Translated` override carrying a pruned `HostShader`
+    /// (from `link_mesh_depth_only` or `link_mesh_pruned`) without mutating
+    /// the shared `Shader`. Leaves the sheddable `dxil` slot empty and gives
+    /// the override a fresh `Plan` matching `host`.
+    pub(crate) fn with_host(
+        original: &Translated,
+        mut host: larp_shader::emit::HostShader,
+    ) -> Self {
+        host.dxil.clear();
+        Self {
+            host,
+            used: original.used.clone(),
+            stores: original.stores,
+            stores_by_address: original.stores_by_address,
+            stores_images: original.stores_images,
+            threads: original.threads,
+            replaced: false,
+            replaced_stores: None,
+            dxil: Mutex::new(None),
+            plan: OnceLock::new(),
+        }
     }
 }
 

@@ -681,6 +681,34 @@ fn select(
     Err(failure)
 }
 
+fn needs_output_prune(
+    first_container: &[u8],
+    first_dxil: &[u8],
+    pixel_dxil: Option<&[u8]>,
+    depth_only_on: bool,
+    prune_threshold: u32,
+) -> Result<bool, Reason> {
+    if first_container.is_empty() {
+        return Ok(false);
+    }
+    match pixel_dxil {
+        None => {
+            if !depth_only_on {
+                return Ok(false);
+            }
+            let dead = emit::dead_output_scalars(first_container, None).map_err(|_| Reason::Link)?;
+            Ok(dead > 0)
+        }
+        Some(ps) => {
+            if prune_threshold == 0 {
+                return Ok(false);
+            }
+            let dead = emit::dead_output_scalars(first_dxil, Some(ps)).map_err(|_| Reason::Link)?;
+            Ok(dead >= prune_threshold)
+        }
+    }
+}
+
 fn graphics_stages(shaders: &[Arc<Shader>]) -> Result<Vec<Arc<Shader>>, Reason> {
     static VARIANTS: std::sync::LazyLock<Variants> = std::sync::LazyLock::new(Default::default);
     let first = shaders
@@ -742,6 +770,15 @@ fn graphics_stages(shaders: &[Arc<Shader>]) -> Result<Vec<Arc<Shader>>, Reason> 
             .map_err(|_| Reason::Link)?
             .is_some()
     {
+        return Err(Reason::Link);
+    }
+    if needs_output_prune(
+        &first.container,
+        &dxils[0],
+        pixel.is_some().then(|| dxils[1].as_ref()),
+        emit::depth_only_prune_enabled(),
+        emit::link_mesh_prune_threshold(),
+    )? {
         return Err(Reason::Link);
     }
     let mut identities = [None, None];
@@ -1141,7 +1178,13 @@ mod tests {
                         assert!(stage.dxil_bytes(false, false).unwrap().as_ref() == out.dxil, "{hash}");
                         None
                     });
-                    assert!(failed.is_none() && attempts == 1 && !trying_pair());
+                    let expect_pruned = emit::depth_only_prune_enabled()
+                        && emit::dead_output_scalars(bytes, None).unwrap_or(0) > 0;
+                    assert!(
+                        failed.is_none()
+                            && attempts == usize::from(!expect_pruned)
+                            && !trying_pair()
+                    );
                     assert!(live.translated().unwrap().plan().inline.is_none());
                     assert!(live.dxil_bytes(false, false).unwrap().as_ref() == s.dxil, "{hash}");
                 }
@@ -1171,5 +1214,99 @@ mod tests {
         println!("wave64={wave64} CS PS MS VS {seen:?} validated={n} mixed={mixed} {counts:?} {shapes:?}");
         assert!(n > 0);
         assert!(!counts.keys().any(|(_, r)| *r == Reason::Validation));
+    }
+
+    #[test]
+    fn output_prune_guard_matches_depth_and_color_thresholds() {
+        let make_dxbc = |fourcc: [u8; 4], elems: &[(&[u8], u32, u32, u8, u8)]| -> Vec<u8> {
+            let base = 8u32;
+            let strings_off = base + 32 * elems.len() as u32;
+            let mut sig = Vec::new();
+            sig.extend_from_slice(&(elems.len() as u32).to_le_bytes());
+            sig.extend_from_slice(&base.to_le_bytes());
+            let mut strings = Vec::new();
+            for (i, &(name, index, sys_val, mask, rw_mask)) in elems.iter().enumerate() {
+                let name_at = strings_off + strings.len() as u32;
+                strings.extend_from_slice(name);
+                strings.push(0);
+                sig.extend_from_slice(&0u32.to_le_bytes());
+                sig.extend_from_slice(&name_at.to_le_bytes());
+                sig.extend_from_slice(&index.to_le_bytes());
+                sig.extend_from_slice(&sys_val.to_le_bytes());
+                sig.extend_from_slice(&3u32.to_le_bytes());
+                sig.extend_from_slice(&(i as u32).to_le_bytes());
+                sig.push(mask);
+                sig.push(rw_mask);
+                sig.extend_from_slice(&[0u8; 2]);
+                sig.extend_from_slice(&0u32.to_le_bytes());
+            }
+            sig.extend_from_slice(&strings);
+            let header_len = 36u32;
+            let total = header_len + 8 + sig.len() as u32;
+            let mut out = Vec::with_capacity(total as usize);
+            out.extend_from_slice(b"DXBC");
+            out.extend_from_slice(&[0u8; 16]);
+            out.extend_from_slice(&1u32.to_le_bytes());
+            out.extend_from_slice(&total.to_le_bytes());
+            out.extend_from_slice(&1u32.to_le_bytes());
+            out.extend_from_slice(&header_len.to_le_bytes());
+            out.extend_from_slice(&fourcc);
+            out.extend_from_slice(&(sig.len() as u32).to_le_bytes());
+            out.extend_from_slice(&sig);
+            out
+        };
+        // OSG1: rw_mask is "never writes", so 0 = all components written.
+        let stage_with_attrs = make_dxbc(
+            *b"OSG1",
+            &[
+                (b"SV_Position", 0, 1, 0xf, 0),
+                (b"TEXCOORD", 0, 0, 0xf, 0),
+                (b"TEXCOORD", 1, 0, 0xf, 0),
+            ],
+        );
+        let stage_pos_only = make_dxbc(*b"OSG1", &[(b"SV_Position", 0, 1, 0xf, 0)]);
+        // ISG1: rw_mask is "components read".
+        // 3 dead scalars (TEXCOORD0.zw + TEXCOORD1.w) -> below threshold 4.
+        let ps_3_dead = make_dxbc(
+            *b"ISG1",
+            &[
+                (b"SV_Position", 0, 1, 0xf, 0xf),
+                (b"TEXCOORD", 0, 0, 0xf, 0b0011),
+                (b"TEXCOORD", 1, 0, 0xf, 0b0111),
+            ],
+        );
+        // 6 dead scalars (TEXCOORD0.zw + TEXCOORD1.xyzw) -> >= threshold 4.
+        let ps_6_dead = make_dxbc(
+            *b"ISG1",
+            &[
+                (b"SV_Position", 0, 1, 0xf, 0xf),
+                (b"TEXCOORD", 0, 0, 0xf, 0b0011),
+            ],
+        );
+
+        // Empty container never refuses.
+        assert_eq!(needs_output_prune(&[], &stage_with_attrs, None, true, 4), Ok(false));
+        assert_eq!(needs_output_prune(&[], &stage_with_attrs, Some(&ps_6_dead), true, 4), Ok(false));
+        // Depth-only: refuses iff enabled and dead > 0.
+        assert_eq!(needs_output_prune(&stage_with_attrs, &stage_with_attrs, None, true, 4), Ok(true));
+        assert_eq!(needs_output_prune(&stage_with_attrs, &stage_with_attrs, None, false, 4), Ok(false));
+        assert_eq!(needs_output_prune(&stage_pos_only, &stage_pos_only, None, true, 4), Ok(false));
+        // Color-linked: refuses iff threshold > 0 and dead >= threshold.
+        assert_eq!(
+            needs_output_prune(&stage_with_attrs, &stage_with_attrs, Some(&ps_3_dead), true, 4),
+            Ok(false)
+        );
+        assert_eq!(
+            needs_output_prune(&stage_with_attrs, &stage_with_attrs, Some(&ps_3_dead), true, 3),
+            Ok(true)
+        );
+        assert_eq!(
+            needs_output_prune(&stage_with_attrs, &stage_with_attrs, Some(&ps_6_dead), true, 4),
+            Ok(true)
+        );
+        assert_eq!(
+            needs_output_prune(&stage_with_attrs, &stage_with_attrs, Some(&ps_6_dead), true, 0),
+            Ok(false)
+        );
     }
 }

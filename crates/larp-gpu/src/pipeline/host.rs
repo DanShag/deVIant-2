@@ -614,6 +614,10 @@ pub(crate) struct Stage {
     /// replacement (`Shader::unpromoted_translated`) for the sun-tile
     /// guard or a pipeline layout fallback.
     pub(crate) lean: bool,
+    /// Per-PSO pruned translation override (`link_mesh_depth_only` /
+    /// `link_mesh_pruned`), kept private to this pipeline so the shared
+    /// `Shader` stays untouched for other PSOs.
+    pub(crate) host_override: Option<Arc<Translated>>,
     /// What a bind reads of the stage's program ([`Plan`]).
     pub(crate) plan: Arc<Plan>,
 }
@@ -923,6 +927,9 @@ impl Stage {
     }
 
     pub(crate) fn translated(&self) -> &Translated {
+        if let Some(overridden) = self.host_override.as_deref() {
+            return overridden;
+        }
         if self.lean {
             self.shader.unpromoted_translated(self.quad)
         } else if self.quad {
@@ -1712,6 +1719,272 @@ impl HostPipeline {
 
 // Keep the cache-pinned builder independent of the runtime binding metadata.
 use super::{blobs, quad_mask_stage, samplers};
+
+/// Resolves `(native_corner_vertices, hw_mesh, stage0_visibility)` for stage 0
+/// of a graphics pipeline given whether stage 0 is a console mesh stage and its
+/// active `HostShader::corner_vertices` count.
+fn stage0_mesh_mode(is_mesh: bool, corner_vertices: u32) -> (u32, bool, D3D12_SHADER_VISIBILITY) {
+    if !is_mesh {
+        return (0, false, D3D12_SHADER_VISIBILITY_VERTEX);
+    }
+    if corner_vertices != 0 {
+        (corner_vertices, false, D3D12_SHADER_VISIBILITY_VERTEX)
+    } else {
+        (0, true, D3D12_SHADER_VISIBILITY_MESH)
+    }
+}
+
+/// Returns `true` when `ps_dxil`'s `ISG1` declares any non-system-value input
+/// whose declared mask extends past its highest actually-read component (or is
+/// completely unread), meaning `emit::link_pixel` must compact `PS`'s `ISG1`
+/// to match the narrowed `OSG1` emitted by `emit::link_mesh_pruned`.
+fn pixel_needs_compact(ps_dxil: &[u8]) -> Result<bool, larp_shader::ShaderError> {
+    let c = larp_shader::Container::parse(ps_dxil)?;
+    let Some(part) = c.part(larp_shader::FourCC::ISG1) else {
+        return Ok(false);
+    };
+    let data = part.data;
+    if data.len() < 8 {
+        return Err(larp_shader::ShaderError::Malformed("short ISG1"));
+    }
+    let count = u32::from_le_bytes(data[0..4].try_into().unwrap()) as usize;
+    let base = u32::from_le_bytes(data[4..8].try_into().unwrap()) as usize;
+    for i in 0..count {
+        let off = base
+            .checked_add(i.checked_mul(32).ok_or(larp_shader::ShaderError::Malformed("ISG1 overflow"))?)
+            .ok_or(larp_shader::ShaderError::Malformed("ISG1 overflow"))?;
+        let row = data
+            .get(off..off + 32)
+            .ok_or(larp_shader::ShaderError::Malformed("truncated ISG1 element"))?;
+        let sys_val = u32::from_le_bytes(row[12..16].try_into().unwrap());
+        if sys_val != 0 {
+            continue;
+        }
+        let mask = row[24] & 0x0f;
+        let rw_mask = row[25] & 0x0f;
+        if mask == 0 {
+            continue;
+        }
+        let col = mask.trailing_zeros() as u8;
+        let shifted_mask = mask >> col;
+        let cols = 8 - shifted_mask.leading_zeros() as u8;
+        let usage = (rw_mask & mask) >> col;
+        let new_cols = 8 - usage.leading_zeros() as u8;
+        if new_cols != cols {
+            return Ok(true);
+        }
+    }
+    Ok(false)
+}
+
+#[derive(Clone, Copy, Hash, PartialEq, Eq)]
+struct DepthPruneKey {
+    container: [u8; 32],
+    stage: &'static str,
+    lean: bool,
+    generation: u64,
+}
+
+#[derive(Clone, Copy, Hash, PartialEq, Eq)]
+struct ColorPruneKey {
+    container: [u8; 32],
+    stage: &'static str,
+    stage0_dxil: [u8; 32],
+    pixel_dxil: [u8; 32],
+    pixel_quad: bool,
+    pixel_replaced: bool,
+    lean0: bool,
+    lean1: bool,
+    generation: u64,
+}
+
+#[derive(Clone)]
+struct PrunedStage {
+    host: larp_shader::emit::HostShader,
+    dxil: Arc<[u8]>,
+}
+
+#[derive(Clone)]
+struct PrunedColor {
+    stage0: PrunedStage,
+    pixel_dxil: Option<Arc<[u8]>>,
+}
+
+static DEPTH_PRUNE_CACHE: Mutex<Option<HashMap<DepthPruneKey, Option<PrunedStage>>>> = Mutex::new(None);
+static COLOR_PRUNE_CACHE: Mutex<Option<HashMap<ColorPruneKey, Option<PrunedColor>>>> = Mutex::new(None);
+
+/// Clears memoized pruned DXIL blobs after warmup (`pipeline::shed_dxil`) so
+/// transient startup variants do not stay pinned in RAM.
+pub(super) fn clear_prune_cache() -> (u64, u64) {
+    let mut count = 0u64;
+    let mut bytes = 0u64;
+    {
+        let mut guard = DEPTH_PRUNE_CACHE.lock().unwrap_or_else(|e| e.into_inner());
+        if let Some(map) = guard.as_mut() {
+            for entry in map.values().flatten() {
+                count += 1;
+                bytes += entry.dxil.len() as u64;
+            }
+            map.clear();
+        }
+    }
+    {
+        let mut guard = COLOR_PRUNE_CACHE.lock().unwrap_or_else(|e| e.into_inner());
+        if let Some(map) = guard.as_mut() {
+            for entry in map.values().flatten() {
+                count += 1;
+                bytes += entry.stage0.dxil.len() as u64;
+                if let Some(ps) = &entry.pixel_dxil {
+                    count += 1;
+                    bytes += ps.len() as u64;
+                }
+            }
+            map.clear();
+        }
+    }
+    (count, bytes)
+}
+
+fn prune_depth_only(s0: &Shader, lean: bool, shaders: &[Arc<Shader>]) -> Option<PrunedStage> {
+    if !larp_shader::emit::depth_only_prune_enabled() {
+        return None;
+    }
+    let key = DepthPruneKey {
+        container: *blake3::hash(&s0.container).as_bytes(),
+        stage: s0.stage,
+        lean,
+        generation: larp_shader::emit::key::settings_generation(),
+    };
+    if let Some(cached) = DEPTH_PRUNE_CACHE
+        .lock()
+        .unwrap_or_else(|e| e.into_inner())
+        .as_ref()
+        .and_then(|m| m.get(&key).cloned())
+    {
+        return cached;
+    }
+    let computed = match larp_shader::emit::link_mesh_depth_only(&s0.container, lean) {
+        Ok(None) => Some(None),
+        Ok(Some(mut host)) => {
+            let dxil: Arc<[u8]> = Arc::from(std::mem::take(&mut host.dxil));
+            Some(Some(PrunedStage { host, dxil }))
+        }
+        Err(error) => {
+            tracing::warn!(?shaders, %error, "depth-only dead-output prune failed; keeping unpruned stage");
+            None
+        }
+    };
+    if let Some(result) = computed {
+        DEPTH_PRUNE_CACHE
+            .lock()
+            .unwrap_or_else(|e| e.into_inner())
+            .get_or_insert_with(HashMap::new)
+            .insert(key, result.clone());
+        return result;
+    }
+    None
+}
+
+#[allow(clippy::too_many_arguments)]
+fn prune_color_pair(
+    s0: &Shader,
+    s0_dxil: &[u8],
+    ps: &Shader,
+    ps_dxil: &[u8],
+    pixel: &Translated,
+    pixel_quad: bool,
+    lean0: bool,
+    lean1: bool,
+    shaders: &[Arc<Shader>],
+) -> Option<PrunedColor> {
+    let threshold = larp_shader::emit::link_mesh_prune_threshold();
+    if threshold == 0 {
+        return None;
+    }
+    let key = ColorPruneKey {
+        container: *blake3::hash(&s0.container).as_bytes(),
+        stage: s0.stage,
+        stage0_dxil: *blake3::hash(s0_dxil).as_bytes(),
+        pixel_dxil: *blake3::hash(ps_dxil).as_bytes(),
+        pixel_quad,
+        pixel_replaced: pixel.replaced,
+        lean0,
+        lean1,
+        generation: larp_shader::emit::key::settings_generation(),
+    };
+    if let Some(cached) = COLOR_PRUNE_CACHE
+        .lock()
+        .unwrap_or_else(|e| e.into_inner())
+        .as_ref()
+        .and_then(|m| m.get(&key).cloned())
+    {
+        return cached;
+    }
+    let cache_miss_none = || {
+        COLOR_PRUNE_CACHE
+            .lock()
+            .unwrap_or_else(|e| e.into_inner())
+            .get_or_insert_with(HashMap::new)
+            .insert(key, None);
+        None
+    };
+    match larp_shader::emit::dead_output_scalars(s0_dxil, Some(ps_dxil)) {
+        Ok(dead) if dead < threshold => return cache_miss_none(),
+        Ok(_) => {}
+        Err(error) => {
+            tracing::warn!(?shaders, %error, "color dead-output scan failed; keeping unpruned pair");
+            return None;
+        }
+    }
+    let needs_compact = match pixel_needs_compact(ps_dxil) {
+        Ok(v) => v,
+        Err(error) => {
+            tracing::warn!(?shaders, %error, "pixel ISG1 inspection failed; keeping unpruned pair");
+            return None;
+        }
+    };
+    if needs_compact && (pixel.replaced || ps.container.is_empty()) {
+        return cache_miss_none();
+    }
+    let mut pruned = match larp_shader::emit::link_mesh_pruned(&s0.container, s0_dxil, ps_dxil, lean0) {
+        Ok(None) => return cache_miss_none(),
+        Ok(Some(host)) => host,
+        Err(error) => {
+            tracing::warn!(?shaders, %error, "color-linked dead-output prune failed; keeping unpruned pair");
+            return None;
+        }
+    };
+    let pixel_dxil = if needs_compact {
+        match larp_shader::emit::link_pixel(&ps.container, pixel_quad, lean1) {
+            Ok(mut compact) => {
+                let bytes = std::mem::take(&mut compact.dxil);
+                if compact != pixel.host {
+                    tracing::warn!(?shaders, "pruned pixel binding ABI changed; keeping unpruned pair");
+                    return None;
+                }
+                Some(Arc::from(bytes))
+            }
+            Err(error) => {
+                tracing::warn!(?shaders, %error, "pruned pixel signature link failed; keeping unpruned pair");
+                return None;
+            }
+        }
+    } else {
+        None
+    };
+    let s0_bytes: Arc<[u8]> = Arc::from(std::mem::take(&mut pruned.dxil));
+    let result = PrunedColor {
+        stage0: PrunedStage { host: pruned, dxil: s0_bytes },
+        pixel_dxil,
+    };
+    COLOR_PRUNE_CACHE
+        .lock()
+        .unwrap_or_else(|e| e.into_inner())
+        .get_or_insert_with(HashMap::new)
+        .insert(key, Some(result.clone()));
+    Some(result)
+}
+
 mod builder {
 use super::*;
 use super::BuiltPipeline as HostPipeline;
@@ -1791,15 +2064,18 @@ impl HostPipeline {
         // When `LARP_NATIVE_CORNER_VS` lowered a mesh stage directly into a
         // `vs_6_6` Corner VS, bind stage 0 with VERTEX visibility and build a native
         // Graphics `VS + PS` PSO (full 64-DW root budget, bypassing `meshemu` proxy).
-        let mut native_corner_vertices = mesh
+        let initial_corner = mesh
             .and_then(|ms| translation(ms, false, fallback, lean.of(0)))
             // Only a signature-checked corner replacement keeps this count.
             // A regular .mesh.dxil clears it when installed.
             .map_or(0, |t| t.host.corner_vertices);
-        if native_corner_vertices != 0 {
-            stages[0].1 = D3D12_SHADER_VISIBILITY_VERTEX;
-        }
-        let mut hw_mesh = mesh.is_some() && native_corner_vertices == 0;
+        let (mut native_corner_vertices, mut hw_mesh, initial_vis) =
+            if compute.is_some() {
+                (0, false, D3D12_SHADER_VISIBILITY_ALL)
+            } else {
+                stage0_mesh_mode(mesh.is_some(), initial_corner)
+            };
+        stages[0].1 = initial_vis;
         let mut can_fallback = false;
         for (i, &(s, _, masked)) in stages.iter().enumerate() {
             let selected = translation(s, masked, fallback, lean.of(i))?;
@@ -1814,11 +2090,14 @@ impl HostPipeline {
             tracing::warn!(?shaders, "host pipeline: shader DXIL unavailable");
             return None;
         }
+        let mut stage0_override: Option<Arc<Translated>> = None;
+        let mut linked_by_oversize = false;
+        let mut pixel_linked = false;
         // Oversized mesh stages cache a depth-only form (`OSG1 = SV_Position`); link them
         // against the color pixel signature for BOTH hw_mesh and native Corner VS pipelines.
         // If a color-linked mesh could not lower to Corner VS while depth-only did, cleanly
         // demote this PSO to `hw_mesh` (`meshemu` proxy) rather than refusing it.
-        if let Some(ms) = mesh.filter(|_| dxils.len() == 2) {
+        if let Some(ms) = mesh.filter(|_| find("pixel").is_some() && dxils.len() == 2) {
             let original = translation(ms, false, fallback, lean.of(0))?;
             if !original.replaced && !ms.container.is_empty() {
                 let linked = larp_shader::emit::link_mesh(
@@ -1834,13 +2113,15 @@ impl HostPipeline {
                             if linked != expected {
                                 return refuse("linked mesh binding ABI changed", shaders);
                             }
-                            native_corner_vertices = 0;
-                            hw_mesh = true;
-                            stages[0].1 = D3D12_SHADER_VISIBILITY_MESH;
+                            let (c, hw, vis) = stage0_mesh_mode(true, 0);
+                            native_corner_vertices = c;
+                            hw_mesh = hw;
+                            stages[0].1 = vis;
                         } else if linked != original.host {
                             return refuse("linked mesh binding ABI changed", shaders);
                         }
                         dxils[0] = Some(Arc::from(bytes));
+                        linked_by_oversize = true;
                         let (ps, _, masked) = stages[1];
                         let pixel = translation(ps, masked, fallback, lean.of(1))?;
                         if !pixel.replaced && !ps.container.is_empty() {
@@ -1851,11 +2132,76 @@ impl HostPipeline {
                                 return refuse("linked pixel binding ABI changed", shaders);
                             }
                             dxils[1] = Some(Arc::from(bytes));
+                            pixel_linked = true;
                         }
                     }
                     Err(error) => {
                         tracing::warn!(?shaders, %error, "mesh signature link failed");
                         return None;
+                    }
+                }
+            }
+        }
+        // Cross-stage dead-output pruning (P3 depth-only + P4d thresholded color-linked).
+        // Kept per-PSO in `stage0_override` so shared `Arc<Shader>` entries stay clean
+        // across depth-only and color PSOs; never overrides inline_v2 candidates.
+        if compute.is_none() && !crate::pipeline::inline_v2::trying_pair() {
+            let (s0, _, _) = stages[0];
+            let original = translation(s0, false, fallback, lean.of(0))?;
+            if matches!(s0.stage, "mesh" | "vertex") && !original.replaced && !s0.container.is_empty() {
+                if find("pixel").is_none() {
+                    if let Some(pruned) = prune_depth_only(s0, lean.of(0), shaders) {
+                        let (c, hw, vis) = stage0_mesh_mode(mesh.is_some(), pruned.host.corner_vertices);
+                        native_corner_vertices = c;
+                        hw_mesh = hw;
+                        stages[0].1 = vis;
+                        stage0_override = Some(Arc::new(Translated::with_host(original, pruned.host)));
+                        dxils[0] = Some(pruned.dxil);
+                        static COUNT: std::sync::atomic::AtomicU64 = std::sync::atomic::AtomicU64::new(0);
+                        let n = COUNT.fetch_add(1, std::sync::atomic::Ordering::Relaxed) + 1;
+                        if n <= 8 || n.is_power_of_two() {
+                            tracing::info!(
+                                pruned = n,
+                                stage = s0.stage,
+                                hash = %s0.hash,
+                                corner_vertices = native_corner_vertices,
+                                lean = lean.of(0),
+                                "depth-only dead-output prune applied"
+                            );
+                        }
+                    }
+                } else if !linked_by_oversize && dxils.len() == 2 {
+                    let (ps, _, masked) = stages[1];
+                    let pixel = translation(ps, masked, fallback, lean.of(1))?;
+                    let s0_dxil = dxils[0].as_deref()?;
+                    let ps_dxil = dxils[1].as_deref()?;
+                    if let Some(pruned) = prune_color_pair(
+                        s0, s0_dxil, ps, ps_dxil, pixel, masked, lean.of(0), lean.of(1), shaders,
+                    ) {
+                        let (c, hw, vis) = stage0_mesh_mode(mesh.is_some(), pruned.stage0.host.corner_vertices);
+                        native_corner_vertices = c;
+                        hw_mesh = hw;
+                        stages[0].1 = vis;
+                        stage0_override = Some(Arc::new(Translated::with_host(original, pruned.stage0.host)));
+                        dxils[0] = Some(pruned.stage0.dxil);
+                        if let Some(ps_bytes) = pruned.pixel_dxil {
+                            dxils[1] = Some(ps_bytes);
+                            pixel_linked = true;
+                        }
+                        static COUNT: std::sync::atomic::AtomicU64 = std::sync::atomic::AtomicU64::new(0);
+                        let n = COUNT.fetch_add(1, std::sync::atomic::Ordering::Relaxed) + 1;
+                        if n <= 8 || n.is_power_of_two() {
+                            tracing::info!(
+                                pruned = n,
+                                stage = s0.stage,
+                                hash = %s0.hash,
+                                pixel = %ps.hash,
+                                pixel_linked,
+                                corner_vertices = native_corner_vertices,
+                                lean = lean.of(0),
+                                "color-linked dead-output prune applied"
+                            );
+                        }
                     }
                 }
             }
@@ -1872,7 +2218,7 @@ impl HostPipeline {
             {
                 static PHONE_PIXEL: std::sync::OnceLock<Option<Arc<[u8]>>> = std::sync::OnceLock::new();
                 let phone = PHONE_PIXEL.get_or_init(|| {
-                    let host = if mesh.is_some() {
+                    let host = if mesh.is_some() || pixel_linked {
                         larp_shader::emit::link_pixel_phone(&pixel.container, false, false)
                     } else {
                         larp_shader::emit::translate_phone_emissive(&pixel.container)
@@ -1900,11 +2246,18 @@ impl HostPipeline {
         if compute.is_none() && g.is_none() {
             return refuse("graphics state not kept (plain description)", shaders);
         }
+        let stage_translated = |i: usize| -> Option<&Translated> {
+            if i == 0
+                && let Some(overridden) = stage0_override.as_deref()
+            {
+                return Some(overridden);
+            }
+            let &(s, _, masked) = stages.get(i)?;
+            translation(s, masked, fallback, lean.of(i))
+        };
         let host = host()?;
-        let any_stage_stores = stages
-            .iter()
-            .enumerate()
-            .any(|(i, &(s, _, quad))| translation(s, quad, fallback, lean.of(i)).is_none_or(|t| t.stores));
+        let any_stage_stores = (0..stages.len())
+            .any(|i| stage_translated(i).is_none_or(|t| t.stores));
         // System root SRVs bound to the same GPU VA in every stage (the heap's
         // shifts/strides tables and the title-memory directory): when both
         // stages of a graphics pipeline declare one, share a single root
@@ -1919,8 +2272,8 @@ impl HostPipeline {
             compute.is_none()
                 && stages.len() >= 2
                 && is_shared_sys_srv(slot)
-                && stages.iter().enumerate().all(|(i, &(s, _, q))| {
-                    translation(s, q, fallback, lean.of(i)).is_some_and(|tr| tr.host.root_srvs.contains(&slot))
+                && (0..stages.len()).all(|i| {
+                    stage_translated(i).is_some_and(|tr| tr.host.root_srvs.contains(&slot))
                 })
         };
         let mut shared_sys_srvs: Vec<(u8, u32)> = Vec::new();
@@ -1936,7 +2289,7 @@ impl HostPipeline {
         let mut bound = Vec::new();
         for (i, &(shader, visibility, quad)) in stages.iter().enumerate() {
             let stage_lean = lean.of(i);
-            let translated = translation(shader, quad, fallback, stage_lean)?;
+            let translated = stage_translated(i)?;
             let t = &translated.host;
             let stage_fallback =
                 fallback && !quad && !stage_lean && shader.translated().is_some_and(|t| t.replaced);
@@ -1962,6 +2315,7 @@ impl HostPipeline {
                 quad,
                 fallback: stage_fallback,
                 lean: stage_lean,
+                host_override: if i == 0 { stage0_override.clone() } else { None },
                 plan: translated.plan(),
             };
             let dwords = t.user_data_dwords();
@@ -2329,8 +2683,8 @@ impl HostPipeline {
         let zero_gs_rect = compute.is_none()
             && mesh.is_none()
             && g.is_some_and(|g| g.topology.0 == RECTANGLES)
-            && stages.first().is_some_and(|&(vs_shader, _, vs_quad)| {
-                let Some(vs_t) = translation(vs_shader, vs_quad, fallback, lean.of(0)) else {
+            && stages.first().is_some_and(|&(vs_shader, _, _)| {
+                let Some(vs_t) = stage_translated(0) else {
                     return false;
                 };
                 let ps_dxil = dxils.get(1).and_then(|o| o.as_deref());
@@ -2349,9 +2703,16 @@ impl HostPipeline {
         if root_dwords > root_cap {
             if lean != LeanStages::All && larp_shader::emit::root_budget_guard() {
                 let pair = mesh.is_none() && compute.is_none() && find("pixel").is_some();
-                let promoted: Vec<_> = stages.iter().map(|&(s, _, masked)| {
-                    translation(s, masked, fallback, false).is_some_and(|t| t.host.has_promotions())
-                }).collect();
+                let promoted: Vec<_> = (0..stages.len())
+                    .map(|i| {
+                        if !lean.of(i) {
+                            stage_translated(i).is_some_and(|t| t.host.has_promotions())
+                        } else {
+                            let (s, _, masked) = stages[i];
+                            translation(s, masked, fallback, false).is_some_and(|t| t.host.has_promotions())
+                        }
+                    })
+                    .collect();
                 if let Some(next) = lean.retry_under(root_dwords, root_cap, true, pair, &promoted, |i| {
                     let (s, _, masked) = stages[i];
                     s.dxil_bytes_for(masked, fallback, true).is_some()
@@ -2544,7 +2905,7 @@ impl HostPipeline {
             let pso_unk = pso.cast::<windows::core::IUnknown>().ok();
             let root_unk = root.cast::<windows::core::IUnknown>().ok();
             if let Some(ms) = mesh
-                && translation(ms, false, fallback, lean.of(0)).is_some_and(|t| !t.replaced)
+                && stage_translated(0).is_some_and(|t| !t.replaced)
             {
                 static SKIPPED_MESHES: std::sync::LazyLock<Mutex<std::collections::BTreeSet<String>>> =
                     std::sync::LazyLock::new(|| Mutex::new(std::collections::BTreeSet::new()));
@@ -3318,6 +3679,7 @@ pub(super) mod tests {
             quad: false,
             fallback: false,
             lean: false,
+            host_override: None,
             plan,
         }
     }
@@ -4350,5 +4712,133 @@ pub(super) mod tests {
             vis: D3D12_SHADER_VISIBILITY_ALL.0,
         };
         assert_ne!(k1, k14);
+    }
+
+    #[test]
+    fn stage_host_override_isolates_shared_shader_and_rebuilds_plan() {
+        use larp_shader::emit::{SLOT_MEMORY, SLOT_TABLES};
+        let mut color_stage = binding_stage(false);
+        {
+            let shader = Arc::get_mut(&mut color_stage.shader).unwrap();
+            shader.stage = "mesh";
+            let orig = shader.translated.get().unwrap().as_ref().unwrap();
+            let mut color_host = orig.host.clone();
+            color_host.stage = larp_shader::HwStage::Ms;
+            color_host.root_srvs = vec![SLOT_TABLES, SLOT_MEMORY];
+            color_host.promoted_cbvs = vec![(128, 1, 0)];
+            color_host.corner_vertices = 0;
+            let rebuilt = Translated::with_host(orig, color_host);
+            shader.translated = OnceLock::from(Some(rebuilt));
+        }
+        color_stage.plan = color_stage.shader.translated().unwrap().plan();
+        assert!(color_stage.plan.lists && color_stage.plan.memory);
+        assert!(color_stage.translated().host.has_promotions());
+
+        // Depth-only PSO shares the exact same `Arc<Shader>` but adopts a pruned `HostShader`
+        // whose DCE dropped `SLOT_TABLES`, `SLOT_MEMORY`, and promoted CBVs, and lowered to Corner VS.
+        let mut pruned_host = color_stage.shader.translated().unwrap().host.clone();
+        pruned_host.dxil = vec![1, 2, 3, 4];
+        pruned_host.root_srvs.clear();
+        pruned_host.promoted_cbvs.clear();
+        pruned_host.corner_vertices = 192;
+        let overridden = Arc::new(Translated::with_host(
+            color_stage.shader.translated().unwrap(),
+            pruned_host,
+        ));
+        let depth_stage = Stage {
+            shader: Arc::clone(&color_stage.shader),
+            user_data: None,
+            root_cbvs: Vec::new(),
+            promoted_cbvs: Vec::new(),
+            promoted_srvs: Vec::new(),
+            promoted_table_srvs: Vec::new(),
+            promoted_bundle: None,
+            promoted_samplers: Vec::new(),
+            promoted_table_uavs: Vec::new(),
+            promoted_uav_bundle: None,
+            root_srvs: Vec::new(),
+            root_uavs: Vec::new(),
+            walks_listed: false,
+            heap_structures: false,
+            quad: false,
+            fallback: false,
+            lean: false,
+            host_override: Some(Arc::clone(&overridden)),
+            plan: overridden.plan(),
+        };
+
+        // Depth-only stage sees pruned ABI + rebuilt Plan + empty embedded dxil.
+        assert!(depth_stage.translated().host.dxil.is_empty());
+        assert_eq!(depth_stage.translated().host.corner_vertices, 192);
+        assert!(!depth_stage.translated().host.has_promotions());
+        assert!(!depth_stage.plan.lists && !depth_stage.plan.memory);
+        // Shared `Arc<Shader>` and color stage remain completely untouched.
+        assert!(Arc::ptr_eq(&color_stage.shader, &depth_stage.shader));
+        assert_eq!(color_stage.translated().host.corner_vertices, 0);
+        assert!(color_stage.translated().host.has_promotions());
+        assert!(color_stage.translated().host.root_srvs.contains(&SLOT_TABLES));
+        assert!(color_stage.plan.lists && color_stage.plan.memory);
+        assert!(!std::ptr::eq(color_stage.translated(), depth_stage.translated()));
+    }
+
+    #[test]
+    fn stage0_mesh_mode_handles_corner_vs_promotion_and_demotion() {
+        // Non-mesh vertex shader always stays vertex visibility, hw_mesh = false.
+        assert_eq!(stage0_mesh_mode(false, 0), (0, false, D3D12_SHADER_VISIBILITY_VERTEX));
+        assert_eq!(stage0_mesh_mode(false, 192), (0, false, D3D12_SHADER_VISIBILITY_VERTEX));
+        // Mesh shader without Corner VS stays on hw_mesh (MESH visibility).
+        assert_eq!(stage0_mesh_mode(true, 0), (0, true, D3D12_SHADER_VISIBILITY_MESH));
+        // Mesh shader lowered to Corner VS promotes to VERTEX visibility, hw_mesh = false.
+        assert_eq!(stage0_mesh_mode(true, 192), (192, false, D3D12_SHADER_VISIBILITY_VERTEX));
+    }
+
+    #[test]
+    fn pixel_needs_compact_detects_unused_and_trailing_dead_components() {
+        // Compact PS reading all declared TEXCOORD0.xyzw + SV_Position -> false.
+        let compact = dxbc_container(&[(
+            *b"ISG1",
+            sig_part(&[(b"SV_Position", 0, 1, 0xf, 0xf), (b"TEXCOORD", 0, 0, 0xf, 0xf)]),
+        )]);
+        assert!(!pixel_needs_compact(&compact).unwrap());
+
+        // Non-prefix read `.yw` (0b1010) still requires cols=4 -> false (OSG1 stays cols=4).
+        let sparse_mid = dxbc_container(&[(
+            *b"ISG1",
+            sig_part(&[(b"SV_Position", 0, 1, 0xf, 0xf), (b"TEXCOORD", 0, 0, 0xf, 0b1010)]),
+        )]);
+        assert!(!pixel_needs_compact(&sparse_mid).unwrap());
+
+        // Trailing unused components: declared .xyzw (0xf), reads .xy (0b0011) -> true.
+        let trailing_dead = dxbc_container(&[(
+            *b"ISG1",
+            sig_part(&[(b"SV_Position", 0, 1, 0xf, 0xf), (b"TEXCOORD", 0, 0, 0xf, 0b0011)]),
+        )]);
+        assert!(pixel_needs_compact(&trailing_dead).unwrap());
+
+        // Completely unread declared non-SV input -> true.
+        let unread = dxbc_container(&[(
+            *b"ISG1",
+            sig_part(&[(b"SV_Position", 0, 1, 0xf, 0xf), (b"TEXCOORD", 1, 0, 0xf, 0)]),
+        )]);
+        assert!(pixel_needs_compact(&unread).unwrap());
+
+        // Shifted column mask: col=2, cols=2 (mask 0b1100): reads .zw -> false; reads .z only -> true.
+        let shifted_full = dxbc_container(&[(
+            *b"ISG1",
+            sig_part(&[(b"TEXCOORD", 0, 0, 0b1100, 0b1100)]),
+        )]);
+        assert!(!pixel_needs_compact(&shifted_full).unwrap());
+        let shifted_partial = dxbc_container(&[(
+            *b"ISG1",
+            sig_part(&[(b"TEXCOORD", 0, 0, 0b1100, 0b0100)]),
+        )]);
+        assert!(pixel_needs_compact(&shifted_partial).unwrap());
+
+        // System values with partial usage (e.g. quad_mask_ps SV_Position rw_mask=0) are ignored.
+        let sv_only = dxbc_container(&[(
+            *b"ISG1",
+            sig_part(&[(b"SV_Position", 0, 1, 0xf, 0)]),
+        )]);
+        assert!(!pixel_needs_compact(&sv_only).unwrap());
     }
 }
