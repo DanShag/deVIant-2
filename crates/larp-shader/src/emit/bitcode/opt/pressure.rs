@@ -1,12 +1,86 @@
 //! Adapted from larp-more-better v0.6.1 (GPL-3.0-or-later) for Tequila DXIL,
 //! with the v0.6.3 (GPL-3.0-or-later) Wave 4 register-cliff budget: the
-//! 40-register step of Ada's and Blackwell's 48-warp SM, and the occupancy
-//! test that trial hoisting and wide loads share.
+//! 40-register step of Ada's and Blackwell's 48-warp SM, the 32-register step
+//! of Pascal GP104's 64-warp / 32-CTA SM (`LARP_PASCAL_OCCUPANCY`), and the
+//! occupancy test that trial hoisting and wide loads share.
 #![allow(dead_code)]
+use std::cell::Cell;
 use std::collections::BTreeSet;
 use std::ops::Range;
+use std::sync::OnceLock;
 
 use super::*;
+
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+enum PascalOccupancyMode {
+    Auto,
+    On,
+    Off,
+}
+
+thread_local! {
+    static FORCE_PASCAL_OCCUPANCY: Cell<Option<bool>> = const { Cell::new(None) };
+}
+
+#[cfg(test)]
+pub(crate) fn with_pascal_occupancy<R>(on: bool, f: impl FnOnce() -> R) -> R {
+    crate::with_translation_setting(&FORCE_PASCAL_OCCUPANCY, Some(on), f)
+}
+
+/// `LARP_PASCAL_OCCUPANCY`:
+/// - `1` / `on` / `true`: use Pascal GP104 (`sm_61`: 64 warps/SM, 32 CTAs/SM,
+///   32/40/48/56/64-reg steps) on non-AMD hosts.
+/// - `0` / `off` / `false`: force Ada/Blackwell 48-warp / 24-CTA occupancy model.
+/// - unset (default): auto-select Pascal GP104 when targeting a non-AMD GPU
+///   without hardware DXR (`!host_is_amd() && sites::missed()`).
+pub(in crate::emit::bitcode) fn pascal_occupancy_active() -> bool {
+    if let Some(forced) = FORCE_PASCAL_OCCUPANCY.get() {
+        return forced;
+    }
+    static MODE: OnceLock<PascalOccupancyMode> = OnceLock::new();
+    let mode = *MODE.get_or_init(|| match std::env::var("LARP_PASCAL_OCCUPANCY").ok() {
+        Some(raw) => match raw.trim().to_ascii_lowercase().as_str() {
+            "0" | "false" | "off" => PascalOccupancyMode::Off,
+            "1" | "true" | "on" => PascalOccupancyMode::On,
+            _ => PascalOccupancyMode::Auto,
+        },
+        None => PascalOccupancyMode::Auto,
+    });
+    match mode {
+        PascalOccupancyMode::Off => false,
+        PascalOccupancyMode::On => !crate::emit::lower::host_is_amd(),
+        PascalOccupancyMode::Auto => {
+            !crate::emit::lower::host_is_amd() && crate::emit::sites::missed()
+        }
+    }
+}
+
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+struct SmOccupancy {
+    max_warps: usize,
+    max_ctas: usize,
+    pascal: bool,
+}
+
+const ADA_SM: SmOccupancy = SmOccupancy {
+    max_warps: 48,
+    max_ctas: 24,
+    pascal: false,
+};
+
+const PASCAL_SM: SmOccupancy = SmOccupancy {
+    max_warps: 64,
+    max_ctas: 32,
+    pascal: true,
+};
+
+fn active_sm() -> SmOccupancy {
+    if pascal_occupancy_active() {
+        PASCAL_SM
+    } else {
+        ADA_SM
+    }
+}
 
 // Tequila stores these launch parameters on Shader, outside Module.
 #[derive(Default)]
@@ -22,9 +96,9 @@ pub(super) struct OptContext {
 /// Only near-cliff windows are eligible. The cap is a
 /// scheduling heuristic, never a prediction of the driver allocation.
 pub(super) fn cliff_cap(regs: u8, ctx: &OptContext) -> Option<usize> {
-    let target = cliff_target(regs)?;
-    // Ada already reaches its 48-warp limit at 40. The 32-register
-    // scheduling target is headroom only, never an extra resident group.
+    let sm = active_sm();
+    let target = cliff_target_for(regs, sm)?;
+    // Ada already reaches its 48-warp limit at 40; Pascal reaches 64 warps at 32.
     if ctx.is_mesh || ctx.total_lds_dwords != 0 || ctx.host_wave != 32 {
         return None;
     }
@@ -39,8 +113,12 @@ pub(super) fn cliff_cap(regs: u8, ctx: &OptContext) -> Option<usize> {
     // A one-warp CTA can hit the block limit before the register limit.
     // Pixel scheduling has no CTA limit and retains its 32-register headroom.
     let resident = |n: u8| {
-        let groups = partition_warps(usize::from(n)) / warps as usize;
-        if ctx.is_compute { groups.min(24) } else { groups }
+        let groups = partition_warps_for(usize::from(n), sm) / warps as usize;
+        if ctx.is_compute {
+            groups.min(sm.max_ctas)
+        } else {
+            groups
+        }
     };
     if (ctx.is_compute || target != 32) && resident(target) <= resident(regs) {
         return None;
@@ -48,10 +126,13 @@ pub(super) fn cliff_cap(regs: u8, ctx: &OptContext) -> Option<usize> {
     Some(32 - usize::from(regs - target))
 }
 
-pub(super) fn cliff_target(regs: u8) -> Option<u8> {
+fn cliff_target_for(regs: u8, sm: SmOccupancy) -> Option<u8> {
     Some(match regs {
         33..=39 => 32,
-        // Ada and Blackwell hold all 48 warps of an SM at 40 registers.
+        // On Pascal GP104 (64 warps/SM), 40 regs yields 48 warps while 32 regs
+        // unlocks the full 64 warps (+33% occupancy). On Ada/Blackwell (48 warps/SM),
+        // 40 regs already hits the 48-warp ceiling.
+        40 if sm.pascal => 32,
         41..=48 => 40,
         49..=56 => 48,
         57..=64 => 56,
@@ -63,6 +144,10 @@ pub(super) fn cliff_target(regs: u8) -> Option<u8> {
         169..=192 => 168,
         _ => return None,
     })
+}
+
+pub(super) fn cliff_target(regs: u8) -> Option<u8> {
+    cliff_target_for(regs, active_sm())
 }
 
 /// Only consume a validated sm_120 measurement on its own architecture.
@@ -87,33 +172,42 @@ pub(in crate::emit::bitcode) const HALF_REG: usize = 2;
 // Wave 4 (larp-more-better v0.6.3, GPL-3.0-or-later): occupancy on an
 // NVIDIA SM, for motions that must not cross a register cliff.
 
-/// Registers of one NVIDIA SM (Ada and Blackwell) and its most resident warps.
+/// Registers of one NVIDIA SM (64 KB/partition x 4 partitions = 65536 32-bit regs).
 const SM_REGISTERS: usize = 65536;
-const SM_WARPS: usize = 48;
 /// Per-thread registers are allocated in steps of this many.
 const REG_STEP: usize = 8;
 /// The most registers a thread may own before the compiler spills.
 const MOST_REGS: usize = 255;
 
+fn resident_warps_for(regs: usize, sm: SmOccupancy) -> usize {
+    let per_thread = regs.max(1).next_multiple_of(REG_STEP);
+    (SM_REGISTERS / (per_thread * 32)).min(sm.max_warps)
+}
+
+fn partition_warps_for(regs: usize, sm: SmOccupancy) -> usize {
+    resident_warps_for(regs, sm) / 4 * 4
+}
+
 /// Whole-SM upper bound, before assigning warps to register partitions.
 pub(in crate::emit::bitcode) fn resident_warps(regs: usize) -> usize {
-    let per_thread = regs.max(1).next_multiple_of(REG_STEP);
-    (SM_REGISTERS / (per_thread * 32)).min(SM_WARPS)
+    resident_warps_for(regs, active_sm())
 }
 
 /// Each of the four schedulers has its own quarter of the register file.
 /// A leftover fraction of a warp in one partition cannot help another.
 fn partition_warps(regs: usize) -> usize {
-    resident_warps(regs) / 4 * 4
+    partition_warps_for(regs, active_sm())
 }
 
 /// Whether a peak of `after` half registers keeps the occupancy `before`
-/// half registers allowed (LMB v0.6.3 `keeps_occupancy`, with Ada's and
-/// Blackwell's 48-warp SM: the 40/48/56/64/80-register cliffs) and stays
-/// clear of spilling.
+/// half registers allowed (Pascal GP104 64-warp SM with 32/40/48/56/64/72/80-reg
+/// cliffs when [`pascal_occupancy_active`], else Ada/Blackwell 48-warp SM) and
+/// stays clear of spilling.
 pub(in crate::emit::bitcode) fn keeps_occupancy(before: usize, after: usize) -> bool {
+    let sm = active_sm();
     let (before, after) = (before.div_ceil(HALF_REG), after.div_ceil(HALF_REG));
-    after <= before || (after <= MOST_REGS && partition_warps(after) >= partition_warps(before))
+    after <= before
+        || (after <= MOST_REGS && partition_warps_for(after, sm) >= partition_warps_for(before, sm))
 }
 
 /// Per block: the peak of [`Pressure`] in half registers (`None`: an empty module).
@@ -570,53 +664,101 @@ pub(super) fn pure_alu(m: &Module, op: &Op) -> bool {
 
 #[test]
 fn ada_only_budgets_cliffs_that_fit_more_groups() {
-    let mut ctx = OptContext {
-        host_wave: 32,
-        ..OptContext::default()
-    };
-    for r in [91, 96, 113, 128, 153, 168, 193, 248, 255] {
-        assert_eq!(cliff_cap(r, &ctx), None);
-    }
-    for r in [
-        33, 39, 41, 48, 49, 56, 57, 64, 65, 72, 73, 80, 81, 88, 89, 90, 97, 112, 129, 152, 169, 192,
-    ] {
-        assert!(cliff_cap(r, &ctx).is_some());
-    }
-    assert_eq!(cliff_cap(48, &ctx), Some(24));
-    assert_eq!(cliff_cap(40, &ctx), None);
-    ctx.is_compute = true;
-    ctx.threads = Some([16, 16, 1]);
-    assert_eq!(cliff_cap(169, &ctx), None);
-    assert_eq!(cliff_cap(97, &ctx), None);
-    assert_eq!(cliff_cap(129, &ctx), Some(31));
-    ctx.total_lds_dwords = 1;
-    assert_eq!(cliff_cap(129, &ctx), None);
-    ctx.total_lds_dwords = 0;
-    ctx.host_wave = 64;
-    assert_eq!(cliff_cap(129, &ctx), None);
+    with_pascal_occupancy(false, || {
+        let mut ctx = OptContext {
+            host_wave: 32,
+            ..OptContext::default()
+        };
+        for r in [91, 96, 113, 128, 153, 168, 193, 248, 255] {
+            assert_eq!(cliff_cap(r, &ctx), None);
+        }
+        for r in [
+            33, 39, 41, 48, 49, 56, 57, 64, 65, 72, 73, 80, 81, 88, 89, 90, 97, 112, 129, 152, 169, 192,
+        ] {
+            assert!(cliff_cap(r, &ctx).is_some());
+        }
+        assert_eq!(cliff_cap(48, &ctx), Some(24));
+        assert_eq!(cliff_cap(40, &ctx), None);
+        ctx.is_compute = true;
+        ctx.threads = Some([16, 16, 1]);
+        assert_eq!(cliff_cap(169, &ctx), None);
+        assert_eq!(cliff_cap(97, &ctx), None);
+        assert_eq!(cliff_cap(129, &ctx), Some(31));
+        ctx.total_lds_dwords = 1;
+        assert_eq!(cliff_cap(129, &ctx), None);
+        ctx.total_lds_dwords = 0;
+        ctx.host_wave = 64;
+        assert_eq!(cliff_cap(129, &ctx), None);
+    });
+}
+
+#[test]
+fn pascal_gp104_occupancy_models_64_warps_32_reg_cliff_and_32_ctas() {
+    with_pascal_occupancy(true, || {
+        for (regs, warps) in [
+            (32, 64),
+            (40, 48),
+            (48, 40),
+            (56, 36),
+            (64, 32),
+            (72, 28),
+            (80, 24),
+            (96, 20),
+            (128, 16),
+        ] {
+            assert_eq!(partition_warps(regs), warps, "regs={regs}");
+            assert!(
+                !keeps_occupancy(regs * HALF_REG, regs * HALF_REG + 1),
+                "regs={regs} must be an occupancy cliff on Pascal GP104"
+            );
+        }
+        // 32 -> 40 regs drops occupancy from 64 to 48 warps on Pascal (unlike Ada).
+        assert!(!keeps_occupancy(32 * HALF_REG, 40 * HALF_REG));
+        assert!(keeps_occupancy(88 * HALF_REG, 96 * HALF_REG));
+
+        // Pixel / VS stage: 40 regs targets 32 regs (64 warps vs 48 warps).
+        let mut ctx = OptContext {
+            host_wave: 32,
+            ..OptContext::default()
+        };
+        assert_eq!(cliff_cap(40, &ctx), Some(24));
+        assert_eq!(cliff_cap(33, &ctx), Some(31));
+
+        // Compute 2-warp CTA (64 threads): 40 regs -> 24 CTAs, 32 regs -> 32 CTAs (fits Pascal's 32-CTA limit!).
+        ctx.is_compute = true;
+        ctx.threads = Some([64, 1, 1]);
+        assert_eq!(cliff_cap(40, &ctx), Some(24));
+        assert_eq!(cliff_cap(33, &ctx), Some(31));
+        // Compute 1-warp CTA (32 threads): hits 32-CTA cap at 64 regs (32 warps), so 65->64 wins but 57->56 does not.
+        ctx.threads = Some([32, 1, 1]);
+        assert_eq!(cliff_cap(57, &ctx), None);
+        assert_eq!(cliff_cap(65, &ctx), Some(31));
+    });
 }
 
 #[test]
 fn ada_partitions_and_complete_compute_groups_gate_sink_trials() {
-    for (regs, warps) in [(40, 48), (48, 40), (56, 36), (64, 32), (72, 28), (80, 24), (96, 20)] {
-        assert_eq!(partition_warps(regs), warps);
-        assert!(!keeps_occupancy(regs * HALF_REG, regs * HALF_REG + 1));
-    }
-    // 88 and 96 both fit five warps per scheduler.
-    assert!(keeps_occupancy(88 * HALF_REG, 96 * HALF_REG));
-    let mut ctx = OptContext { host_wave: 32, is_compute: true, threads: Some([32, 1, 1]), ..Default::default() };
-    for regs in [33, 41, 49, 57, 65, 73] {
-        assert_eq!(cliff_cap(regs, &ctx), None);
-    }
-    assert_eq!(cliff_cap(81, &ctx), Some(31));
-    ctx.threads = Some([128, 1, 1]);
-    for regs in [49, 57, 65, 73, 81] {
-        assert_eq!(cliff_cap(regs, &ctx), Some(31));
-    }
-    ctx.threads = Some([256, 1, 1]);
-    for regs in [57, 73] {
-        assert_eq!(cliff_cap(regs, &ctx), None);
-    }
+    with_pascal_occupancy(false, || {
+        for (regs, warps) in [(40, 48), (48, 40), (56, 36), (64, 32), (72, 28), (80, 24), (96, 20)] {
+            assert_eq!(partition_warps(regs), warps);
+            assert!(!keeps_occupancy(regs * HALF_REG, regs * HALF_REG + 1));
+        }
+        // 88 and 96 both fit five warps per scheduler.
+        assert!(keeps_occupancy(88 * HALF_REG, 96 * HALF_REG));
+        let mut ctx = OptContext { host_wave: 32, is_compute: true, threads: Some([32, 1, 1]), ..Default::default() };
+        for regs in [33, 41, 49, 57, 65, 73] {
+            assert_eq!(cliff_cap(regs, &ctx), None);
+        }
+        assert_eq!(cliff_cap(81, &ctx), Some(31));
+        ctx.threads = Some([128, 1, 1]);
+        for regs in [49, 57, 65, 73, 81] {
+            assert_eq!(cliff_cap(regs, &ctx), Some(31));
+        }
+        ctx.threads = Some([256, 1, 1]);
+        for regs in [57, 73] {
+            assert_eq!(cliff_cap(regs, &ctx), None);
+        }
+    });
 }
 
 #[test]

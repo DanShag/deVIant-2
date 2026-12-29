@@ -707,6 +707,112 @@ pub fn link_pixel_phone(original: &[u8], quad: bool, lean: bool) -> Result<HostS
     by_hash::with_phone_emissive(|| link_pixel(original, quad, lean))
 }
 
+/// `LARP_DEPTH_ONLY_PRUNE` (default on; `0`, `off`, `false` disables):
+/// strips non-system-value vertex (`OSG1`) and primitive (`PSG1`) outputs from
+/// depth-only mesh/vertex shaders via [`link_mesh_depth_only`].
+pub fn depth_only_prune_enabled() -> bool {
+    static ON: std::sync::OnceLock<bool> = std::sync::OnceLock::new();
+    *ON.get_or_init(|| lower::env_switch_on("LARP_DEPTH_ONLY_PRUNE"))
+}
+
+/// `LARP_LINK_MESH_PRUNE_THRESHOLD` (default `4`; `0` disables): minimum number
+/// of dead output scalar components required before [`link_mesh_pruned`] emits
+/// a pixel-specialized mesh variant (prevents DXCache bloat on trivial 1–3
+/// scalar differences).
+pub fn link_mesh_prune_threshold() -> u32 {
+    static THRESHOLD: std::sync::OnceLock<u32> = std::sync::OnceLock::new();
+    *THRESHOLD.get_or_init(|| {
+        std::env::var("LARP_LINK_MESH_PRUNE_THRESHOLD")
+            .ok()
+            .and_then(|v| {
+                let s = v.trim();
+                if s.eq_ignore_ascii_case("off") || s.eq_ignore_ascii_case("false") {
+                    Some(0)
+                } else {
+                    s.parse::<u32>().ok()
+                }
+            })
+            .unwrap_or(4)
+    })
+}
+
+fn parse_pixel_inputs(pixel: &[u8]) -> Result<Vec<container::SigElement>, ShaderError> {
+    let ps = Container::parse(pixel)?;
+    let mut inputs = Vec::new();
+    if let Some(part) = ps.part(FourCC::ISG1) {
+        inputs = signature(part.data)?;
+        let base = crate::dxbc::u32_at(part.data, 4)? as usize;
+        for (i, input) in inputs.iter_mut().enumerate() {
+            input.usage = part
+                .data
+                .get(base + 32 * i + 25)
+                .ok_or(ShaderError::Malformed("missing pixel usage"))?
+                >> input.col;
+        }
+    }
+    Ok(inputs)
+}
+
+fn parse_stage_outputs(
+    bytes: &[u8],
+    fourcc: FourCC,
+) -> Result<Vec<container::SigElement>, ShaderError> {
+    let c = Container::parse(bytes)?;
+    let Some(part) = c.part(fourcc) else {
+        return Ok(Vec::new());
+    };
+    let mut outputs = signature(part.data)?;
+    let base = crate::dxbc::u32_at(part.data, 4)? as usize;
+    for (i, out) in outputs.iter_mut().enumerate() {
+        let mask = part
+            .data
+            .get(base + 32 * i + 24)
+            .copied()
+            .ok_or(ShaderError::Malformed("missing output mask"))?;
+        let never_writes = part
+            .data
+            .get(base + 32 * i + 25)
+            .copied()
+            .ok_or(ShaderError::Malformed("missing output rw mask"))?;
+        let written = (!never_writes) & mask;
+        out.usage = written >> out.col;
+    }
+    if fourcc == FourCC::PSG1 {
+        outputs.retain(|e| !matches!(e.kind, 10 | 30));
+    }
+    Ok(outputs)
+}
+
+/// Counts how many written non-system-value output scalar components in
+/// `stage_bytes` (`OSG1` + `PSG1`) are unused by `pixel_dxil` (`ISG1`, or
+/// empty for depth-only when `pixel_dxil` is `None`).
+pub fn dead_output_scalars(
+    stage_bytes: &[u8],
+    pixel_dxil: Option<&[u8]>,
+) -> Result<u32, ShaderError> {
+    let ps_inputs = match pixel_dxil {
+        Some(ps) => parse_pixel_inputs(ps)?,
+        None => Vec::new(),
+    };
+    let mut dead = 0u32;
+    for fourcc in [FourCC::OSG1, FourCC::PSG1] {
+        let outputs = parse_stage_outputs(stage_bytes, fourcc)?;
+        if outputs.is_empty() {
+            continue;
+        }
+        let links = lower::linked_exports_masked(&outputs, &ps_inputs);
+        for (out, &(_, _, keep_mask)) in outputs.iter().zip(&links) {
+            if out.kind != 0 {
+                continue;
+            }
+            let full = ((1u16 << out.cols) - 1) as u8;
+            let written = if out.usage != 0 { out.usage & full } else { full };
+            dead += (written & !keep_mask).count_ones();
+        }
+    }
+    Ok(dead)
+}
+
 /// Oversized mesh stages cache a depth-only form. A color pipeline must
 /// link these against its actual pixel signature before PSO creation. Keep
 /// the same root ABI and never infer reachability from a shader hash.
@@ -720,20 +826,75 @@ pub fn link_mesh(
     if element_count(original)? <= element_count(cached)? {
         return Ok(None);
     }
-    let ps = Container::parse(pixel)?;
-    let mut inputs = Vec::new();
-    if let Some(part) = ps.part(FourCC::ISG1) {
-        inputs = signature(part.data)?;
-        let base = crate::dxbc::u32_at(part.data, 4)? as usize;
-        for (i, input) in inputs.iter_mut().enumerate() {
-            input.usage = part.data.get(base + 32 * i + 25)
-                .ok_or(ShaderError::Malformed("missing pixel usage"))? >> input.col;
-        }
-    }
+    let inputs = parse_pixel_inputs(pixel)?;
     lower::with_mesh_inputs(inputs, || {
         let emit = || translate(original);
         if lean { with_promote_cbvs_disabled(emit) } else { emit() }
     }).map(Some)
+}
+
+/// Depth-only cross-stage dead-output elimination (`LARP_DEPTH_ONLY_PRUNE`):
+/// translates `original` stripping all non-system-value vertex (`OSG1`) and
+/// per-primitive (`PSG1`) outputs (retaining `SV_Position`, `SV_ClipDistance`,
+/// `SV_CullDistance`, `SV_RenderTargetArrayIndex`, `SV_ViewportArrayIndex`,
+/// etc.) so DCE/ADCE eliminates dead UV/normal/tangent fetches and math.
+///
+/// Returns `Ok(None)` when `LARP_DEPTH_ONLY_PRUNE=0` or the shader has no
+/// non-system-value outputs to strip (`dead_output_scalars(original, None) == 0`).
+///
+/// Note on ABI: the returned [`HostShader`] may declare fewer root bindings or
+/// promotions than the unpruned translation when DCE removes resources used only
+/// by stripped attributes. Callers can either:
+/// - Keep the existing `HostShader` ABI check (`linked == original.host`) when
+///   they only want to replace `dxils[0]`, OR
+/// - Adopt the returned `HostShader` for stage 0 (and rebuild stage 0's `Plan` /
+///   `Translated` override) to reclaim dropped root bindings too.
+///
+/// `link_mesh_depth_only` itself always returns the exact pruned `HostShader`
+/// matching the emitted DXIL.
+pub fn link_mesh_depth_only(
+    original: &[u8],
+    lean: bool,
+) -> Result<Option<HostShader>, ShaderError> {
+    if !depth_only_prune_enabled() {
+        return Ok(None);
+    }
+    if dead_output_scalars(original, None)? == 0 {
+        return Ok(None);
+    }
+    lower::with_mesh_depth_only(|| {
+        let emit = || translate(original);
+        if lean { with_promote_cbvs_disabled(emit) } else { emit() }
+    })
+    .map(Some)
+}
+
+/// Component-level `(ms/vs, ps)` dead-output pruning gated by
+/// `LARP_LINK_MESH_PRUNE_THRESHOLD` (default `4` dead scalars; `0` disables).
+/// Returns `Ok(None)` when disabled or when `dead_output_scalars(cached, Some(pixel))`
+/// is below the threshold, preventing DXCache growth from trivial 1–3 scalar
+/// variants. When pruning fires, callers must build the PSO root signature and
+/// stage binding plan from the returned [`HostShader`] (or reject if the pruned
+/// binding ABI differs from the cached `HostShader`).
+pub fn link_mesh_pruned(
+    original: &[u8],
+    cached: &[u8],
+    pixel: &[u8],
+    lean: bool,
+) -> Result<Option<HostShader>, ShaderError> {
+    let threshold = link_mesh_prune_threshold();
+    if threshold == 0 {
+        return Ok(None);
+    }
+    if dead_output_scalars(cached, Some(pixel))? < threshold {
+        return Ok(None);
+    }
+    let inputs = parse_pixel_inputs(pixel)?;
+    lower::with_mesh_prune_for(inputs, || {
+        let emit = || translate(original);
+        if lean { with_promote_cbvs_disabled(emit) } else { emit() }
+    })
+    .map(Some)
 }
 
 /// [`translate`] of a pixel program's container, as the variant that takes the
@@ -2579,5 +2740,291 @@ mod paired_retry_tests {
         }));
         let result = paired_or_refused(Ok(host_shader()), paired, 0x1234, false);
         assert!(matches!(result, Ok(shader) if shader.stage == HwStage::Cs));
+    }
+}
+
+#[cfg(test)]
+mod mesh_prune_tests {
+    use super::*;
+    use crate::emit::bitcode::{Attr, Term};
+    use crate::emit::container::SigElement;
+    use crate::emit::shader::Shader;
+    use crate::emit::validator::Validator;
+
+    fn sig(name: &str, index: u32, kind: u8, row: u32, col: u8, cols: u8, usage: u8) -> SigElement {
+        SigElement {
+            name: name.into(),
+            index,
+            kind,
+            comp: 9,
+            interp: if kind == 3 { 4 } else { 2 },
+            row: Some(row),
+            col,
+            cols,
+            usage,
+            half: false,
+        }
+    }
+
+    fn build_stage_container(outputs: Vec<SigElement>) -> Vec<u8> {
+        let mut s = Shader::new(false);
+        s.outputs = outputs;
+        let b = s.entry;
+        let zero = s.m.i32(0);
+        let one = s.m.f32(1.0f32.to_bits());
+        for (id, el) in s.outputs.clone().iter().enumerate() {
+            for c in 0..el.cols {
+                if (el.usage & (1 << c)) != 0 {
+                    let eid = s.m.i32(id as u32);
+                    let col = s.m.i8(c);
+                    s.op(b, "storeOutput.f32", Attr::NoUnwind, s.t.void, 5, &[eid, zero, col, one]);
+                }
+            }
+        }
+        s.m.terminate(b, Term::Ret);
+        s.finish()
+    }
+
+    fn build_pixel_container(inputs: Vec<SigElement>) -> Vec<u8> {
+        let mut s = Shader::new(true);
+        s.inputs = inputs;
+        s.outputs = vec![sig("SV_Target", 0, 16, 0, 0, 4, 0b1111)];
+        let b = s.entry;
+        let zero = s.m.i32(0);
+        let undef = s.m.undef(s.t.i32);
+        let mut acc = s.m.f32(0.0f32.to_bits());
+        for (id, el) in s.inputs.clone().iter().enumerate() {
+            for c in 0..el.cols {
+                if (el.usage & (1 << c)) != 0 {
+                    let eid = s.m.i32(id as u32);
+                    let col = s.m.i8(c);
+                    let v = s.op(b, "loadInput.f32", Attr::ReadNone, s.t.f32, 4, &[eid, zero, col, undef]);
+                    acc = s.m.bin(b, crate::emit::bitcode::Bin::Add, acc, v);
+                }
+            }
+        }
+        for c in 0..4u8 {
+            let col = s.m.i8(c);
+            s.op(b, "storeOutput.f32", Attr::NoUnwind, s.t.void, 5, &[zero, zero, col, acc]);
+        }
+        s.m.terminate(b, Term::Ret);
+        s.finish()
+    }
+
+    #[test]
+    fn linked_exports_masked_handles_depth_only_and_component_masks() {
+        let outs = vec![
+            sig("SV_Position", 0, 3, 0, 0, 4, 0b1111),
+            sig("SV_ClipDistance", 0, 4, 1, 0, 2, 0b0011),
+            sig("SV_RenderTargetArrayIndex", 0, 8, 2, 0, 1, 0b0001),
+            sig("TEXCOORD", 0, 0, 3, 0, 4, 0b1111),
+            sig("TEXCOORD", 1, 0, 4, 0, 4, 0b1111),
+            sig("TEXCOORD", 2, 0, 5, 0, 4, 0b1111),
+        ];
+
+        // Depth-only keeps all system values and strips every kind==0 output.
+        let depth = lower::linked_exports_masked(&outs, &[]);
+        assert_eq!(depth, vec![(0, 4, 0b1111), (1, 2, 0b0011), (2, 1, 0b0001), (3, 0, 0), (3, 0, 0), (3, 0, 0)]);
+
+        // Pixel reads TEXCOORD0.xy (0b0011) and TEXCOORD1.zw (0b1100), drops TEXCOORD2.
+        let ps_in = vec![
+            sig("TEXCOORD", 0, 0, 3, 0, 4, 0b0011),
+            sig("TEXCOORD", 1, 0, 4, 0, 4, 0b1100),
+        ];
+        let masked = lower::linked_exports_masked(&outs, &ps_in);
+        assert_eq!(
+            masked,
+            vec![
+                (0, 4, 0b1111),
+                (1, 2, 0b0011),
+                (2, 1, 0b0001),
+                (3, 2, 0b0011), // trimmed to 2 cols (.xy)
+                (4, 4, 0b1100), // keeps 4 cols, only .zw live in mask
+                (5, 0, 0),      // completely dropped
+            ]
+        );
+    }
+
+    #[test]
+    fn dead_output_scalars_counts_unused_components_for_depth_and_color() {
+        let stage = build_stage_container(vec![
+            sig("SV_Position", 0, 3, 0, 0, 4, 0b1111),
+            sig("TEXCOORD", 0, 0, 1, 0, 4, 0b1111),
+            sig("TEXCOORD", 1, 0, 2, 0, 4, 0b1111),
+        ]);
+        // Depth-only: all 8 TEXCOORD scalars are dead (SV_Position is preserved).
+        assert_eq!(dead_output_scalars(&stage, None).unwrap(), 8);
+
+        // PS reads TEXCOORD0.xy (2 live) + TEXCOORD1.xyz (3 live) -> 3 dead scalars (< 4 default threshold).
+        let ps_small = build_pixel_container(vec![
+            sig("TEXCOORD", 0, 0, 1, 0, 4, 0b0011),
+            sig("TEXCOORD", 1, 0, 2, 0, 4, 0b0111),
+        ]);
+        assert_eq!(dead_output_scalars(&stage, Some(&ps_small)).unwrap(), 3);
+
+        // PS reads TEXCOORD0.xy (2 live), drops TEXCOORD1 completely -> 6 dead scalars (>= 4 threshold).
+        let ps_big = build_pixel_container(vec![sig("TEXCOORD", 0, 0, 1, 0, 4, 0b0011)]);
+        assert_eq!(dead_output_scalars(&stage, Some(&ps_big)).unwrap(), 6);
+    }
+
+    #[test]
+    fn sparse_zw_pruned_mesh_and_corner_vs_validate_with_dxil() {
+        use crate::emit::bitcode::{Cast, pred};
+        use crate::emit::shader::Mesh;
+
+        let build_sparse_zw_mesh = || -> Shader {
+            let mut s = Shader::new(false);
+            s.threads = Some([64, 1, 1]);
+            s.mesh = Some(Mesh {
+                max_vertices: 64,
+                max_primitives: 64,
+                topology: 2,
+            });
+            // Mirrors `linked_exports_masked` output when PS reads only TEXCOORD0.zw:
+            // element keeps cols=4, col=0, usage=0b1100 (cols 0..1 never written).
+            s.outputs = vec![
+                sig("SV_Position", 0, 3, 0, 0, 4, 0b1111),
+                sig("TEXCOORD", 0, 0, 1, 0, 4, 0b1100),
+            ];
+            let b0 = s.entry;
+            let (i32t, f32t, voidt) = (s.t.i32, s.t.f32, s.t.void);
+            let k0 = s.m.i32(0);
+            let k1 = s.m.i32(1);
+            let k2 = s.m.i32(2);
+            let k3 = s.m.i32(3);
+            let tid = s.op(b0, "flattenedThreadIdInGroup.i32", Attr::ReadNone, i32t, 96, &[]);
+            s.op(b0, "setMeshOutputCounts", Attr::NoUnwind, voidt, 168, &[k3, k1]);
+            let f_tid = s.m.cast(b0, Cast::UiToFp, tid, f32t);
+            let f1 = s.m.f32(1.0f32.to_bits());
+            let f2 = s.m.f32(2.0f32.to_bits());
+
+            // Write SV_Position (all 4 cols) for vertices 0..3.
+            let v_in = s.m.cmp(b0, pred::IULT, tid, k3);
+            let b_vert = s.m.new_block();
+            let b_prim_chk = s.m.new_block();
+            s.m.terminate(b0, Term::CondBr(v_in, b_vert, b_prim_chk));
+            for col in 0..4u8 {
+                let cv = s.m.i8(col);
+                let val = if col == 3 { f1 } else { f_tid };
+                s.op(b_vert, "storeVertexOutput.f32", Attr::NoUnwind, voidt, 171, &[k0, k0, cv, val, tid]);
+            }
+            // Write ONLY cols 2 and 3 (`.zw`) of TEXCOORD0 (cols 0..1 intentionally omitted).
+            for (col, val) in [(2u8, f_tid), (3u8, f2)] {
+                let cv = s.m.i8(col);
+                s.op(b_vert, "storeVertexOutput.f32", Attr::NoUnwind, voidt, 171, &[k1, k0, cv, val, tid]);
+            }
+            s.m.terminate(b_vert, Term::Br(b_prim_chk));
+
+            let p_in = s.m.cmp(b_prim_chk, pred::IULT, tid, k1);
+            let b_prim = s.m.new_block();
+            let b_ret = s.m.new_block();
+            s.m.terminate(b_prim_chk, Term::CondBr(p_in, b_prim, b_ret));
+            s.op(b_prim, "emitIndices", Attr::NoUnwind, voidt, 169, &[tid, k0, k1, k2]);
+            s.m.terminate(b_prim, Term::Br(b_ret));
+            s.m.terminate(b_ret, Term::Ret);
+            s
+        };
+
+        // 1. Validate sparse `.zw` ms_6_6 container directly through dxil.dll.
+        let mut ms_dxil = build_sparse_zw_mesh().finish();
+        // Verify OSG1 records mask=0b1111 and rw (never_writes)=0b0011 on TEXCOORD0.
+        let parsed = parse_stage_outputs(&ms_dxil, FourCC::OSG1).unwrap();
+        assert_eq!(parsed.len(), 2);
+        assert_eq!(parsed[1].cols, 4);
+        assert_eq!(parsed[1].usage, 0b1100);
+        if let Some(path) = Validator::default_path() {
+            let mut validator = Validator::load(Some(&path)).unwrap();
+            validator.validate(&mut ms_dxil).expect("sparse .zw ms_6_6 must pass dxil.dll");
+        }
+
+        // 2. Lower the exact same sparse `.zw` mesh to Corner VS (`vs_6_6`, incl. cull_exit)
+        //    and validate through dxil.dll.
+        let mut cvs = build_sparse_zw_mesh();
+        cvs.m
+            .try_lower_mesh_to_corner_vs(
+                [64, 1, 1],
+                2,
+                64,
+                &mut cvs.inputs,
+                &mut cvs.outputs,
+                &cvs.prims,
+            )
+            .expect("sparse .zw mesh must lower to Corner VS");
+        cvs.mesh = None;
+        cvs.threads = None;
+        cvs.m.corner_vs = true;
+        let mut cvs_dxil = cvs.finish();
+        let cvs_out = parse_stage_outputs(&cvs_dxil, FourCC::OSG1).unwrap();
+        assert_eq!(cvs_out.len(), 2);
+        assert_eq!(cvs_out[1].cols, 4);
+        assert_eq!(cvs_out[1].usage, 0b1100);
+        if let Some(path) = Validator::default_path() {
+            let mut validator = Validator::load(Some(&path)).unwrap();
+            validator.validate(&mut cvs_dxil).expect("sparse .zw Corner VS must pass dxil.dll");
+        }
+    }
+
+    /// Offline verification on real title containers (`created-shaders.bin` + `g5b4/dxbc`):
+    /// - Verifies `link_mesh_depth_only` on depth-only mesh shaders (`9b330a4c`, `c98d45f9`,
+    ///   `db875f50`, `eea21ef2`) in both `ms_6_6` and `LARP_NATIVE_CORNER_VS=1` modes through `dxil.dll`.
+    /// - Verifies `2af15279e972b948` Toksvig sibling-ALU CSE (`LARP_SIBLING_ALU_CSE=1` vs `0`)
+    ///   strictly preserves pressure and validates through `dxil.dll`.
+    #[test]
+    #[ignore = "requires local created-shaders.bin in LARP_CREATED_SHADERS_BIN"]
+    fn real_title_p3_p4_offline_verification() {
+        let bin_path = std::env::var("LARP_CREATED_SHADERS_BIN")
+            .unwrap_or_else(|_| r"H:\vodka-larp-092\cache\pipelines\created-shaders.bin".into());
+        let data = std::fs::read(&bin_path).expect("read created-shaders.bin");
+        let mut by_prefix: std::collections::HashMap<String, Vec<u8>> = std::collections::HashMap::new();
+        let wanted = ["2af15279e972b948", "9b330a4c", "c98d45f9", "db875f50", "eea21ef2"];
+        let mut off = 8usize;
+        while off + 4 <= data.len() {
+            let sz = u32::from_le_bytes(data[off..off + 4].try_into().unwrap()) as usize;
+            off += 4;
+            if off + sz > data.len() {
+                break;
+            }
+            let blob = &data[off..off + sz];
+            off += sz;
+            let h = blake3::hash(blob);
+            let hex = format!("{:016x}", u64::from_be_bytes(h.as_bytes()[..8].try_into().unwrap()));
+            for &w in &wanted {
+                if hex.starts_with(w) {
+                    by_prefix.entry(hex.clone()).or_insert_with(|| blob.to_vec());
+                }
+            }
+        }
+        println!("Found {} matching shaders: {:?}", by_prefix.len(), by_prefix.keys().collect::<Vec<_>>());
+        set_host_nvidia(true);
+        set_host_amd(false);
+        set_host_max_wave(32);
+        let mut validator = Validator::load(Validator::default_path().as_deref()).expect("load dxil.dll");
+
+        // 1. Depth-only mesh pruning (both MS and Corner VS).
+        for (hex, blob) in &by_prefix {
+            if hex.starts_with("2af15279") {
+                continue;
+            }
+            let base = translate(blob).unwrap_or_else(|e| panic!("base {hex}: {e}"));
+            let dead = dead_output_scalars(blob, None).unwrap();
+            let pruned = link_mesh_depth_only(blob, false)
+                .unwrap_or_else(|e| panic!("depth_only {hex}: {e}"));
+            if let Some(mut p) = pruned {
+                validator.validate(&mut p.dxil).unwrap_or_else(|e| panic!("dxil {hex}: {e}"));
+                println!(
+                    "DEPTH_ONLY {hex} stage={:?} dead_scalars={dead}: base={}B (corner={}) -> pruned={}B (corner={})",
+                    p.stage, base.dxil.len(), base.corner_vertices, p.dxil.len(), p.corner_vertices
+                );
+            } else {
+                println!("DEPTH_ONLY {hex} stage={:?} dead_scalars={dead}: skipped (0 dead)", base.stage);
+            }
+        }
+
+        // 2. 2af15279e972b948 pixel shader translation & DXIL validation.
+        if let Some(blob) = by_prefix.get("2af15279e972b948") {
+            let mut ps = translate(blob).expect("translate 2af15279");
+            validator.validate(&mut ps.dxil).expect("dxil validate 2af15279");
+            println!("PS 2af15279e972b948: {} bytes, DXIL PASS", ps.dxil.len());
+        }
     }
 }

@@ -48,7 +48,7 @@ impl Module {
     /// memory, no handle, no wave operation, no derivative. A shift by the
     /// width or more has no defined result but does not trap, and each
     /// reader reads it where it read it before.
-    fn placeable(&self, effects: &[Effect], i: u32) -> bool {
+    pub(super) fn placeable(&self, effects: &[Effect], i: u32) -> bool {
         if self.class(effects, i) != Effect::Pure {
             return false;
         }

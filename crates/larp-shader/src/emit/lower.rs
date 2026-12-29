@@ -446,8 +446,17 @@ pub fn with_promote_cbvs_disabled<R>(f: impl FnOnce() -> R) -> R {
     crate::with_translation_setting(&PROMOTE_CBVS_DISABLED, true, f)
 }
 
+#[derive(Clone, Debug, Default)]
+enum MeshLink {
+    #[default]
+    OversizedOnly,
+    OversizedFor(Vec<SigElement>),
+    DepthOnly,
+    PruneFor(Vec<SigElement>),
+}
+
 thread_local! {
-    static MESH_INPUTS: std::cell::RefCell<Vec<SigElement>> = const { std::cell::RefCell::new(Vec::new()) };
+    static MESH_INPUTS: std::cell::RefCell<MeshLink> = const { std::cell::RefCell::new(MeshLink::OversizedOnly) };
 }
 
 thread_local! {
@@ -458,38 +467,73 @@ pub(super) fn with_linked_pixel<T>(f: impl FnOnce() -> T) -> T {
     crate::with_translation_setting(&LINK_PIXEL, true, f)
 }
 
-pub(super) fn with_mesh_inputs<T>(inputs: Vec<SigElement>, f: impl FnOnce() -> T) -> T {
-    struct Restore(Vec<SigElement>);
+fn with_mesh_link<T>(mode: MeshLink, f: impl FnOnce() -> T) -> T {
+    struct Restore(MeshLink);
     impl Drop for Restore {
         fn drop(&mut self) {
             MESH_INPUTS.replace(std::mem::take(&mut self.0));
         }
     }
-    let _restore = Restore(MESH_INPUTS.replace(inputs));
+    let _restore = Restore(MESH_INPUTS.replace(mode));
     f()
 }
 
-fn linked_exports(outputs: &[SigElement], inputs: &[SigElement]) -> Vec<(u32, u8)> {
+pub(super) fn with_mesh_inputs<T>(inputs: Vec<SigElement>, f: impl FnOnce() -> T) -> T {
+    with_mesh_link(MeshLink::OversizedFor(inputs), f)
+}
+
+pub(super) fn with_mesh_depth_only<T>(f: impl FnOnce() -> T) -> T {
+    with_mesh_link(MeshLink::DepthOnly, f)
+}
+
+pub(super) fn with_mesh_prune_for<T>(inputs: Vec<SigElement>, f: impl FnOnce() -> T) -> T {
+    with_mesh_link(MeshLink::PruneFor(inputs), f)
+}
+
+/// Computes `(new_sig_id, new_cols, keep_mask)` for each output element in
+/// `outputs` against pixel `inputs`. System values (`kind != 0`, e.g.
+/// `SV_Position`, `SV_ClipDistance`, `SV_CullDistance`,
+/// `SV_RenderTargetArrayIndex`, `SV_ViewportArrayIndex`) are always preserved.
+pub(super) fn linked_exports_masked(
+    outputs: &[SigElement],
+    inputs: &[SigElement],
+) -> Vec<(u32, u8, u8)> {
     let mut id = 0;
-    outputs.iter().map(|out| {
-        let mut cols = out.cols;
-        if out.kind == 0 {
-            cols = 0;
-            for input in inputs.iter().filter(|i| i.name.eq_ignore_ascii_case(&out.name)
-                && i.index == out.index && i.usage != 0)
-            {
-                let end = input.col + (8 - input.usage.leading_zeros()) as u8;
-                if input.row != out.row || input.col < out.col || end > out.col + out.cols {
-                    cols = out.cols;
-                } else {
-                    cols = cols.max(end - out.col);
+    outputs
+        .iter()
+        .map(|out| {
+            let full_mask = ((1u16 << out.cols) - 1) as u8;
+            let (cols, mask) = if out.kind != 0 {
+                (out.cols, full_mask)
+            } else {
+                let mut mask = 0u8;
+                let mut keep_all = false;
+                for input in inputs.iter().filter(|i| {
+                    i.name.eq_ignore_ascii_case(&out.name)
+                        && i.index == out.index
+                        && i.usage != 0
+                }) {
+                    let end = input.col + (8 - input.usage.leading_zeros()) as u8;
+                    if input.row != out.row || input.col < out.col || end > out.col + out.cols {
+                        keep_all = true;
+                        break;
+                    }
+                    let shift = input.col - out.col;
+                    mask |= (input.usage << shift) & full_mask;
                 }
-            }
-        }
-        let result = (id, cols);
-        id += u32::from(cols != 0);
-        result
-    }).collect()
+                if keep_all {
+                    (out.cols, full_mask)
+                } else if mask == 0 {
+                    (0, 0)
+                } else {
+                    (8 - mask.leading_zeros() as u8, mask)
+                }
+            };
+            let result = (id, cols, mask);
+            id += u32::from(cols != 0);
+            result
+        })
+        .collect()
 }
 
 pub(crate) struct Lowered {
@@ -1650,7 +1694,8 @@ struct Lower<'a> {
     user_zero_loading: bool,
     /// `LARP_MESH_EXACT` for this lowering (off for every other stage).
     mesh_mode: MeshExact,
-    linked_vertices: Vec<(u32, u8)>,
+    linked_vertices: Vec<(u32, u8, u8)>,
+    linked_prims: Vec<(u32, u8, u8)>,
     /// Mesh: where the program's own counts are ([`super::meshexact::plan`]), while it holds.
     mesh_plan: Option<super::meshexact::Plan>,
     mesh_class: Option<&'static str>,
@@ -4186,6 +4231,15 @@ impl<'a> Lower<'a> {
                 "v_cmp_class_f32" | "v_cmp_class_f16" | "v_cmpx_class_f32" | "v_cmpx_class_f16"
             )
         });
+        let linked_vertices = if x.native.stage == HwStage::Vs {
+            MESH_INPUTS.with_borrow(|mode| match mode {
+                MeshLink::DepthOnly => linked_exports_masked(&s.outputs, &[]),
+                MeshLink::PruneFor(ps) => linked_exports_masked(&s.outputs, ps),
+                MeshLink::OversizedOnly | MeshLink::OversizedFor(_) => Vec::new(),
+            })
+        } else {
+            Vec::new()
+        };
         Lower {
             // rr-raw:begin
             raw: rr_raw::Sites::current(),
@@ -4358,7 +4412,8 @@ impl<'a> Lower<'a> {
             user_zero: None,
             user_zero_loading: false,
             mesh_mode,
-            linked_vertices: Vec::new(),
+            linked_vertices,
+            linked_prims: Vec::new(),
             mesh_plan,
             mesh_class,
             mesh_counts: None,
@@ -5270,11 +5325,18 @@ impl<'a> Lower<'a> {
                 self.s.inputs.retain(|input| input.cols != 0);
             }
             if !self.linked_vertices.is_empty() {
-                for (e, &(_, cols)) in self.s.outputs.iter_mut().zip(&self.linked_vertices) {
+                for (e, &(_, cols, mask)) in self.s.outputs.iter_mut().zip(&self.linked_vertices) {
                     e.cols = cols;
-                    e.usage &= (1 << cols) - 1;
+                    e.usage &= mask;
                 }
                 self.s.outputs.retain(|e| e.cols != 0);
+            }
+            if !self.linked_prims.is_empty() {
+                for (e, &(_, cols, mask)) in self.s.prims.iter_mut().zip(&self.linked_prims) {
+                    e.cols = cols;
+                    e.usage &= mask;
+                }
+                self.s.prims.retain(|e| e.cols != 0);
             }
             let (dxil, corner_vertices) = self.s.finish_with_corner();
             (dxil, corner_vertices)
@@ -8311,9 +8373,34 @@ impl<'a> Lower<'a> {
         // never reached: they come down to the lane count when the outputs
         // do not fit.
         use super::container::{MESH_OUTPUT_LIMIT, mesh_output_bytes};
+        // Explicit depth-only (`LARP_DEPTH_ONLY_PRUNE`) or thresholded pixel-linked
+        // (`LARP_LINK_MESH_PRUNE_THRESHOLD`) pruning applies unconditionally.
+        MESH_INPUTS.with_borrow(|mode| match mode {
+            MeshLink::DepthOnly => {
+                self.linked_vertices = linked_exports_masked(&self.s.outputs, &[]);
+                self.linked_prims = linked_exports_masked(&self.s.prims, &[]);
+            }
+            MeshLink::PruneFor(ps) => {
+                self.linked_vertices = linked_exports_masked(&self.s.outputs, ps);
+                self.linked_prims = linked_exports_masked(&self.s.prims, ps);
+            }
+            MeshLink::OversizedOnly | MeshLink::OversizedFor(_) => {}
+        });
         let (outputs, prims) = (&self.s.outputs, &self.s.prims);
-        let fits = |m: super::shader::Mesh| {
-            mesh_output_bytes(outputs, prims, m.max_vertices, m.max_primitives) <= MESH_OUTPUT_LIMIT
+        let fits_with = |m: super::shader::Mesh, lv: &[(u32, u8, u8)], lp: &[(u32, u8, u8)]| {
+            let mut vo = outputs.clone();
+            if !lv.is_empty() {
+                for (e, &(_, cols, _)) in vo.iter_mut().zip(lv) {
+                    e.cols = cols;
+                }
+            }
+            let mut po = prims.clone();
+            if !lp.is_empty() {
+                for (e, &(_, cols, _)) in po.iter_mut().zip(lp) {
+                    e.cols = cols;
+                }
+            }
+            mesh_output_bytes(&vo, &po, m.max_vertices, m.max_primitives) <= MESH_OUTPUT_LIMIT
         };
         // Even below 32 KiB, a larger declaration reserves output storage
         // and forces extra emitIndices passes. In the fixed-count lowering
@@ -8324,18 +8411,19 @@ impl<'a> Lower<'a> {
         let tight = self.mesh_mode == MeshExact::Off && threads != 0
             && self.s.threads == Some([threads, 1, 1])
             && *BOUNDS.get_or_init(|| env_switch_on("LARP_MESH_THREAD_BOUNDS"));
-        if tight || !fits(mesh) {
+        if tight || !fits_with(mesh, &self.linked_vertices, &self.linked_prims) {
             mesh.max_vertices = mesh.max_vertices.min(threads);
             mesh.max_primitives = mesh.max_primitives.min(threads);
-            if !fits(mesh) {
-                let links = MESH_INPUTS.with_borrow(|ps| linked_exports(outputs, ps));
-                let mut linked = outputs.clone();
-                for (e, &(_, cols)) in linked.iter_mut().zip(&links) {
-                    e.cols = cols;
-                }
-                if mesh_output_bytes(&linked, prims, mesh.max_vertices, mesh.max_primitives)
-                    > MESH_OUTPUT_LIMIT
-                {
+            if !fits_with(mesh, &self.linked_vertices, &self.linked_prims) {
+                let links = MESH_INPUTS.with_borrow(|mode| match mode {
+                    MeshLink::OversizedFor(ps) | MeshLink::PruneFor(ps) => {
+                        linked_exports_masked(outputs, ps)
+                    }
+                    MeshLink::OversizedOnly | MeshLink::DepthOnly => {
+                        linked_exports_masked(outputs, &[])
+                    }
+                });
+                if !fits_with(mesh, &links, &self.linked_prims) {
                     return Err("linked mesh outputs exceed the host's 32 KiB limit");
                 }
                 self.linked_vertices = links;
@@ -18241,6 +18329,16 @@ impl<'a> Lower<'a> {
         {
             return Err("a 16-bit output the stage data does not mark");
         }
+        // Drop dead scalar components before emitting `begin_guarded` / `mesh_check_vertex`
+        // so stripped param exports create zero empty guard blocks when pruning.
+        if !primitive && !self.linked_vertices.is_empty() {
+            stores.retain(|&(id, col, ..)| (self.linked_vertices[id].2 & (1 << col)) != 0);
+        } else if primitive && !self.linked_prims.is_empty() {
+            stores.retain(|&(id, col, ..)| (self.linked_prims[id].2 & (1 << col)) != 0);
+        }
+        if stores.is_empty() {
+            return Ok(());
+        }
         // A mesh lane writes its own vertex or primitive, where it exports.
         let at = if mesh {
             let flat = self.mesh_thread();
@@ -18295,6 +18393,21 @@ impl<'a> Lower<'a> {
         // `LARP_NAN_SCRUB=1`: a colour a pixel program writes.
         let colour = self.s.pixel && matches!(e.target, Target::Color(_));
         for (id, col, value, half) in stores {
+            let output_id = if !primitive && !self.linked_vertices.is_empty() {
+                let (new_id, _cols, mask) = self.linked_vertices[id];
+                if (mask & (1 << col)) == 0 {
+                    continue;
+                }
+                new_id
+            } else if primitive && !self.linked_prims.is_empty() {
+                let (new_id, _cols, mask) = self.linked_prims[id];
+                if (mask & (1 << col)) == 0 {
+                    continue;
+                }
+                new_id
+            } else {
+                id as u32
+            };
             let mut x = self.i32_of(value)?;
             if let Some(high) = half {
                 // An f16 half, declared a 32-bit float on the host.
@@ -18324,15 +18437,6 @@ impl<'a> Lower<'a> {
                     (".f32", if colour { self.scrub_nan(f) } else { f })
                 }
                 _ => (".i32", x),
-            };
-            let output_id = if mesh && !primitive && !self.linked_vertices.is_empty() {
-                let (new_id, cols) = self.linked_vertices[id];
-                if col >= cols {
-                    continue;
-                }
-                new_id
-            } else {
-                id as u32
             };
             let mut args = vec![
                 self.s.m.i32(output_id),

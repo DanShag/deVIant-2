@@ -114,8 +114,78 @@ pub const MODULE: u32 =
 pub const ALL: u32 = MODULE | FIRST;
 
 /// The asphalt road's material pixel program, by its own hash
-/// ([`Module::road_normal_gradients`]).
+/// ([`Module::road_normal_gradients`], fallback when `LARP_ROAD_NORMAL_GRADIENTS=0`).
 const ROAD_MATERIAL: u64 = 0xd4f7_cbbb_f181_e452;
+
+/// `LARP_FP16_FOLD` (default on; `0`, `off` or `false` turns it off):
+/// folds constant `dx.op.legacyF16ToF32` loads to exact IEEE-754 `f32`
+/// constants and extends `f32 -> legacyF32ToF16 -> legacyF16ToF32` roundtrip
+/// elimination across `Ubfe(16, 0/16, ...)` and half-packed `select`s.
+pub(crate) fn fp16_fold_enabled() -> bool {
+    static ON: std::sync::OnceLock<bool> = std::sync::OnceLock::new();
+    *ON.get_or_init(|| crate::emit::lower::env_switch_on("LARP_FP16_FOLD"))
+}
+
+/// `LARP_WHOLE_QUAD_PROP` (default on; `0`, `off` or `false` turns it off):
+/// preserves `whole_quad` across linear block merges and propagates it across
+/// proven-uniform CFG edges and discard-free reconvergence joins before
+/// [`Module::fold_quad_derivatives`]. Never forces `quad_blocks` on divergent
+/// blocks.
+pub(crate) fn whole_quad_prop_enabled() -> bool {
+    static ON: std::sync::OnceLock<bool> = std::sync::OnceLock::new();
+    *ON.get_or_init(|| crate::emit::lower::env_switch_on("LARP_WHOLE_QUAD_PROP"))
+}
+
+/// `LARP_SIBLING_ALU_CSE` (default on; `0`, `off` or `false` turns it off):
+/// hoists duplicated pure ALU subtrees (such as Toksvig normal-filter math in
+/// `2af15279e972b948`) shared across sibling branches to their common dominator
+/// ONLY when verified strictly pressure-neutral (`scalar_peak` and every
+/// block's `block_register_peaks` do not rise).
+pub(crate) fn sibling_alu_cse_enabled() -> bool {
+    static ON: std::sync::OnceLock<bool> = std::sync::OnceLock::new();
+    *ON.get_or_init(|| crate::emit::lower::env_switch_on("LARP_SIBLING_ALU_CSE"))
+}
+
+/// `LARP_ROAD_NORMAL_GRADIENTS` (default on; `0`, `off` or `false` reverts to
+/// the single-hash `d4f7cbbbf181e452` gate): generalizes the road-material
+/// headlight speckle fix (`road_normal_gradients`) by shape across all 41
+/// matching road pixel shaders.
+/// Ported from ClemEsBot1/vodka-continued `34d99105959cf60d3d1042b255b8389392c7b248`
+/// (GPL-3.0-or-later, adapting @rison1337 VODKA #1566).
+pub(crate) fn road_normal_gradients_enabled() -> bool {
+    static ON: std::sync::OnceLock<bool> = std::sync::OnceLock::new();
+    *ON.get_or_init(|| crate::emit::lower::env_switch_on("LARP_ROAD_NORMAL_GRADIENTS"))
+}
+
+/// Exact IEEE-754 binary16 (`u16`) to binary32 (`f32` bit pattern) conversion,
+/// matching DXIL `dx.op.legacyF16ToF32` (including subnormals, signed zero,
+/// infinities, and quiet NaN payloads).
+pub(crate) fn f16_to_f32_bits(h: u16) -> u32 {
+    let sign = u32::from(h >> 15) << 31;
+    let exp = u32::from((h >> 10) & 0x1f);
+    let mant = u32::from(h & 0x3ff);
+    if exp == 0 {
+        if mant == 0 {
+            sign
+        } else {
+            let mut m = mant;
+            let mut e = 113u32; // 127 - 14
+            while (m & 0x400) == 0 {
+                m <<= 1;
+                e -= 1;
+            }
+            sign | (e << 23) | ((m & 0x3ff) << 13)
+        }
+    } else if exp == 31 {
+        if mant == 0 {
+            sign | 0x7f80_0000
+        } else {
+            sign | 0x7fc0_0000 | (mant << 13)
+        }
+    } else {
+        sign | ((exp + 112) << 23) | (mant << 13)
+    }
+}
 
 /// `LARP_ABI_WIDE_LOADS` (default on; `0`, `off` or `false` turns it off):
 /// raw buffer reads are widened across what cannot change a buffer (texture
@@ -2289,6 +2359,9 @@ impl Module {
         if passes & (IDIOMS | DEAD) == (IDIOMS | DEAD) {
             self.retype_float_joins();
             if !self.whole_quad.is_empty() {
+                if whole_quad_prop_enabled() {
+                    self.propagate_whole_quad();
+                }
                 self.fold_quad_derivatives();
             }
         }
@@ -2297,6 +2370,12 @@ impl Module {
             && passes & (FOLD | DEAD) == (FOLD | DEAD)
         {
             self.contract_non_strict_fmad();
+        }
+        if passes & (REUSE | DEAD) == (REUSE | DEAD)
+            && sibling_alu_cse_enabled()
+            && self.blocks.len() >= 3
+        {
+            self.cse_sibling_pure_alu();
         }
         if self.fast_fp && passes & (FOLD | DEAD) == (FOLD | DEAD) {
             if nextgen_codegen() && self.simplify_nextgen_idioms() {
@@ -2416,26 +2495,33 @@ impl Module {
         }
         // After every pass that moves or merges a value, so that the
         // gradients stay at the join they are made in.
-        if crate::emit::by_hash::current_hash() == ROAD_MATERIAL {
+        // Ported from ClemEsBot1/vodka-continued 34d99105 (GPL-3.0-or-later):
+        // match road materials by shape across all 41 matching pixel shaders
+        // when `LARP_ROAD_NORMAL_GRADIENTS` is enabled (default on).
+        if road_normal_gradients_enabled()
+            || crate::emit::by_hash::current_hash() == ROAD_MATERIAL
+        {
             self.road_normal_gradients();
         }
         placed
     }
 
-    /// The road material ([`ROAD_MATERIAL`]) reads the normals of its four
-    /// layers each in a branch of its own, all at one of the same two
-    /// parallax-corrected coordinate pairs. Neighbouring pixels can leave
-    /// out different layers, so the implicit gradient of such a read can
-    /// take a pixel that never made the coordinates: a steep normal on a
-    /// single pixel, which flashes dark under headlights.
+    /// The road materials (`PS_TexturedDeferred` and its relatives, dozens of
+    /// programs) read the normals of their four layers each in a branch of its
+    /// own, all at one of the same two parallax-corrected coordinate pairs.
+    /// Neighbouring pixels can leave out different layers, so the implicit
+    /// gradient of such a read can take a pixel that never made the
+    /// coordinates: a steep normal on a single pixel, which flashes dark under
+    /// headlights.
     ///
     /// The gradients of both pairs are made where the pairs join, above
     /// every branch, and each read takes those of the pair it selects. The
     /// reads stay in their branches: no more of them, the same views, and
     /// the same level clamp and sampler bias.
     ///
-    /// Nothing changes unless all four reads have this shape. Adapted from
-    /// @rison1337's VODKA #1566.
+    /// The shape decides, not the program's hash: nothing changes unless there
+    /// are exactly four such reads. Adapted from @rison1337's VODKA #1566 and
+    /// ClemEsBot1/vodka-continued `34d99105` (GPL-3.0-or-later).
     fn road_normal_gradients(&mut self) -> bool {
         let Some(&sample) = self.func_ids.get("dx.op.sample.f32") else {
             return false;
@@ -3817,20 +3903,7 @@ impl Module {
         if let Some(&Op::Bin(Bin::LShr, packed, shift)) = self.op_of(bits)
             && self.int_value(shift) == Some(16)
         {
-            let high = |v| match self.op_of(v) {
-                Some(&Op::Bin(Bin::Shl, x, n)) if self.int_value(n) == Some(16) => {
-                    self.rounded_half_source(x)
-                }
-                _ => None,
-            };
-            return match self.op_of(packed) {
-                Some(&Op::Bin(Bin::Or, a, b)) => [(a, b), (b, a)].into_iter().find_map(|(a, b)| {
-                    (self.unsigned_max(b, 32, 6) <= 0xffff)
-                        .then(|| high(a))
-                        .flatten()
-                }),
-                _ => high(packed),
-            };
+            return self.widened_high_half_source(packed);
         }
         if let Some(&Op::Bin(Bin::Or, a, b)) = self.op_of(bits) {
             return [(a, b), (b, a)].into_iter().find_map(|(a, b)| {
@@ -3839,6 +3912,49 @@ impl Module {
             });
         }
         self.rounded_half_source(bits)
+    }
+
+    fn widened_high_half_source(&self, packed: V) -> Option<V> {
+        let high = |v| match self.op_of(v) {
+            Some(&Op::Bin(Bin::Shl, x, n)) if self.int_value(n) == Some(16) => {
+                self.rounded_half_source(x)
+            }
+            _ => None,
+        };
+        match self.op_of(packed) {
+            Some(&Op::Bin(Bin::Or, a, b)) => [(a, b), (b, a)].into_iter().find_map(|(a, b)| {
+                (self.unsigned_max(b, 32, 6) <= 0xffff)
+                    .then(|| high(a))
+                    .flatten()
+            }),
+            _ => high(packed),
+        }
+    }
+
+    /// Extended `f32 -> legacyF32ToF16 -> legacyF16ToF32` roundtrip matching
+    /// (`LARP_FP16_FOLD`): additionally unwraps `dx.op.tertiary.i32(Ubfe, 16, 0/16, packed)`.
+    fn widened_half_source_ext(&self, bits: V) -> Option<V> {
+        if let Some(src) = self.widened_half_source(bits) {
+            return Some(src);
+        }
+        if let Some(&[op, width, offset, src]) = self.call_args(bits, "dx.op.tertiary.i32")
+            && self.int_value(op) == Some(52)
+            && self.int_k(width) == Some((32, 16))
+        {
+            match self.int_k(offset) {
+                Some((32, 0)) => return self.widened_half_source(src),
+                Some((32, 16)) => return self.widened_high_half_source(src),
+                _ => {}
+            }
+        }
+        None
+    }
+
+    fn half_to_f32_value(&mut self, bits: V) -> Option<V> {
+        if let Some((_, k)) = self.int_k(bits) {
+            return Some(self.f32(f16_to_f32_bits(k as u16)));
+        }
+        self.widened_half_source_ext(bits)
     }
 
     fn low_ones_width(&self, v: V) -> Option<V> {
@@ -4245,10 +4361,30 @@ impl Module {
             return self.replace_with_umin(i, x, 64, changed);
         }
         let v = V::Inst(i);
-        if self.fast_fp
-            && let Some(bits) = self.unary_arg(v, "dx.op.legacyF16ToF32", 131)
-        {
-            return self.widened_half_source(bits);
+        if let Some(bits) = self.unary_arg(v, "dx.op.legacyF16ToF32", 131) {
+            if fp16_fold_enabled()
+                && let Some((_, k)) = self.int_k(bits)
+            {
+                return Some(self.f32(f16_to_f32_bits(k as u16)));
+            }
+            if self.fast_fp {
+                if fp16_fold_enabled() {
+                    if let Some(src) = self.widened_half_source_ext(bits) {
+                        return Some(src);
+                    }
+                    if let Some(&Op::Select(cond, a, b)) = self.op_of(bits)
+                        && let Some(fa) = self.half_to_f32_value(a)
+                        && let Some(fb) = self.half_to_f32_value(b)
+                    {
+                        self.insts[i as usize].op = Op::Select(cond, fa, fb);
+                        *changed = true;
+                        return None;
+                    }
+                } else {
+                    return self.widened_half_source(bits);
+                }
+            }
+            return None;
         }
         if let Some(bits) = self.unary_arg(v, "dx.op.unaryBits.i32", 31) {
             if let Some((32, bits)) = self.int_k(bits) {
@@ -4520,6 +4656,395 @@ impl Module {
         Some((x, opcode, b as u32))
     }
 
+    /// Propagates `whole_quad` forward across proven-uniform CFG edges and
+    /// discard-free reconvergence joins (`LARP_WHOLE_QUAD_PROP`). Never forces
+    /// `whole_quad` onto lane-divergent blocks.
+    fn propagate_whole_quad(&mut self) {
+        if self.whole_quad.is_empty() || self.blocks.len() < 2 {
+            return;
+        }
+        let n = self.blocks.len();
+        let (rpo, preds) = self.reachable_graph();
+        if rpo.is_empty() {
+            return;
+        }
+        let mut reachable = vec![false; n];
+        for &b in &rpo {
+            reachable[b] = true;
+        }
+        let uniform = self.wave_uniformity();
+        let tree = self.dominator_tree();
+        let pdom = pressure::post_dominators(self, &tree);
+
+        let mut has_discard = vec![false; n];
+        for &b in &rpo {
+            has_discard[b] = self.blocks[b].body.iter().any(|&id| {
+                matches!(
+                    self.insts[id as usize].op,
+                    Op::Call(f, _) if self.funcs[f as usize].name == "dx.op.discard"
+                )
+            });
+        }
+
+        let post_dominates = |post: usize, mut cur: usize| -> bool {
+            let exit = n;
+            let mut steps = 0usize;
+            while cur != post {
+                if cur >= exit || pdom[cur] == usize::MAX || pdom[cur] == cur || steps > n {
+                    return false;
+                }
+                cur = pdom[cur];
+                steps += 1;
+            }
+            true
+        };
+
+        let region_clean = |start: usize, join: usize| -> bool {
+            if has_discard[start] {
+                return false;
+            }
+            let mut seen = vec![false; n];
+            let mut stack: Vec<usize> = successors(self.blocks[start].term).iter().copied().collect();
+            while let Some(b) = stack.pop() {
+                if b == join {
+                    continue;
+                }
+                if b == start {
+                    return false;
+                }
+                if std::mem::replace(&mut seen[b], true) {
+                    continue;
+                }
+                if has_discard[b] || matches!(self.blocks[b].term, None | Some(Term::Ret)) {
+                    return false;
+                }
+                stack.extend(successors(self.blocks[b].term).iter().copied());
+            }
+            true
+        };
+
+        // True if `target` lies on any CFG cycle (reducible loop header or
+        // irreducible cycle). A cyclic block cannot inherit `whole_quad` via
+        // dominator/post-dominator reconvergence because later iterations may
+        // enter along a divergent or post-discard back-edge.
+        let reaches_self = |target: usize| -> bool {
+            let mut seen = vec![false; n];
+            let mut stack: Vec<usize> = successors(self.blocks[target].term).iter().copied().collect();
+            while let Some(cur) = stack.pop() {
+                if cur == target {
+                    return true;
+                }
+                if std::mem::replace(&mut seen[cur], true) {
+                    continue;
+                }
+                stack.extend(successors(self.blocks[cur].term).iter().copied());
+            }
+            false
+        };
+
+        loop {
+            let mut changed = false;
+            for &b in &rpo {
+                if self.whole_quad.contains(&b) {
+                    continue;
+                }
+                let rpreds: Vec<usize> = preds[b].iter().copied().filter(|&p| reachable[p]).collect();
+                if rpreds.is_empty() {
+                    continue;
+                }
+                let all_uniform_preds = rpreds.iter().all(|&p| {
+                    self.whole_quad.contains(&p)
+                        && !has_discard[p]
+                        && match self.blocks[p].term {
+                            Some(Term::Br(t)) => t == b,
+                            Some(Term::CondBr(c, ..)) => uniform.at(c, p),
+                            _ => false,
+                        }
+                });
+                let clean_reconverge = {
+                    let d = tree.idom[b];
+                    d != usize::MAX
+                        && d != b
+                        && self.whole_quad.contains(&d)
+                        && !reaches_self(b)
+                        && uniform.loops_of[d] == uniform.loops_of[b]
+                        && post_dominates(b, d)
+                        && region_clean(d, b)
+                };
+                if all_uniform_preds || clean_reconverge {
+                    self.whole_quad.insert(b);
+                    changed = true;
+                }
+            }
+            if !changed {
+                break;
+            }
+        }
+    }
+
+    /// Pressure-neutral CSE for duplicated pure ALU subtrees shared across
+    /// sibling branches of a conditional dominator (e.g. Toksvig normal-filter
+    /// math in `2af15279e972b948`, `LARP_SIBLING_ALU_CSE`).
+    ///
+    /// Hoists matched pure non-trapping subtrees (`>= 4` instructions) into the
+    /// common dominator `d` ONLY when verified via `Mark` + `ssa_check` that
+    /// neither `pressure::scalar_peak` nor any block's `block_register_peaks`
+    /// rises. Never moves loads, handles, wave ops, or derivatives.
+    fn cse_sibling_pure_alu(&mut self) -> bool {
+        #[derive(Clone, PartialEq, Eq, Hash)]
+        enum Sym {
+            Orig(V),
+            Matched(usize),
+        }
+        #[derive(Clone, PartialEq, Eq, Hash)]
+        enum Key {
+            Bin(Bin, Sym, Sym),
+            Cast(Cast, Sym),
+            Cmp(u8, Sym, Sym),
+            Select(Sym, Sym, Sym),
+            Extract(Sym, u32),
+            Call(u32, Vec<Sym>),
+        }
+
+        const MIN_SIBLING_CSE_INSTS: usize = 4;
+
+        let effects = self.effects();
+        let n = self.blocks.len();
+        if n < 3 {
+            return false;
+        }
+        let tree = self.dominator_tree();
+        let loops = pressure::natural_loops(&tree);
+        let same_loops = |a: usize, b: usize| loops.iter().all(|l| l[a] == l[b]);
+
+        // Collect candidate `(dom, b1, b2)` sibling pairs (at most 2 hops under `dom`,
+        // keeping runtime linear in block count).
+        let expand_arm = |m: &Module, start: usize, dom: usize| -> Vec<usize> {
+            let mut out = Vec::with_capacity(3);
+            if start != dom && tree.idom[start] == dom && same_loops(start, dom) {
+                out.push(start);
+                for &s in successors(m.blocks[start].term).iter() {
+                    if s != dom
+                        && s != start
+                        && tree.idom[s] == start
+                        && same_loops(s, dom)
+                        && !out.contains(&s)
+                    {
+                        out.push(s);
+                    }
+                }
+            }
+            out
+        };
+
+        let mut pairs: Vec<(usize, usize, usize)> = Vec::new();
+        for &d in &tree.order {
+            let Some(Term::CondBr(_, t, f)) = self.blocks[d].term else {
+                continue;
+            };
+            if t == f {
+                continue;
+            }
+            let left = expand_arm(self, t, d);
+            let right = expand_arm(self, f, d);
+            for &b1 in &left {
+                if self.blocks[b1].body.len() < MIN_SIBLING_CSE_INSTS {
+                    continue;
+                }
+                for &b2 in &right {
+                    if b1 == b2 || self.blocks[b2].body.len() < MIN_SIBLING_CSE_INSTS {
+                        continue;
+                    }
+                    pairs.push((d, b1, b2));
+                }
+            }
+        }
+        if pairs.is_empty() {
+            return false;
+        }
+
+        let mut def_block = vec![usize::MAX; self.insts.len()];
+        for &b in &tree.order {
+            for &id in self.blocks[b].phis.iter().chain(&self.blocks[b].body) {
+                def_block[id as usize] = b;
+            }
+        }
+
+        let mut any_changed = false;
+        for (dom, b1, b2) in pairs {
+            if self.blocks[b1].body.len() < MIN_SIBLING_CSE_INSTS
+                || self.blocks[b2].body.len() < MIN_SIBLING_CSE_INSTS
+            {
+                continue;
+            }
+            let make_key = |m: &Module, id: u32, local_map: &HashMap<u32, usize>| -> Option<(Ty, Key)> {
+                if !m.placeable(&effects, id) {
+                    return None;
+                }
+                let sym = |v: V| -> Option<Sym> {
+                    match v {
+                        V::Inst(src) => {
+                            if let Some(&idx) = local_map.get(&src) {
+                                Some(Sym::Matched(idx))
+                            } else {
+                                let db = *def_block.get(src as usize)?;
+                                (db != usize::MAX && Self::dominates(&tree.idom, db, dom))
+                                    .then_some(Sym::Orig(v))
+                            }
+                        }
+                        other => Some(Sym::Orig(other)),
+                    }
+                };
+                let inst = &m.insts[id as usize];
+                let key = match &inst.op {
+                    Op::Bin(op, a, b) => {
+                        let (mut sa, mut sb) = (sym(*a)?, sym(*b)?);
+                        if matches!(op, Bin::Add | Bin::Mul | Bin::And | Bin::Or | Bin::Xor)
+                            && format_sym_ord(&sa, &sb)
+                        {
+                            std::mem::swap(&mut sa, &mut sb);
+                        }
+                        Key::Bin(*op, sa, sb)
+                    }
+                    Op::Cast(c, x) => Key::Cast(*c, sym(*x)?),
+                    Op::Cmp(p, a, b) => {
+                        let (mut sa, mut sb) = (sym(*a)?, sym(*b)?);
+                        if matches!(*p, pred::EQ | pred::NE | pred::OEQ | pred::UNE)
+                            && format_sym_ord(&sa, &sb)
+                        {
+                            std::mem::swap(&mut sa, &mut sb);
+                        }
+                        Key::Cmp(*p, sa, sb)
+                    }
+                    Op::Select(c, t, f) => Key::Select(sym(*c)?, sym(*t)?, sym(*f)?),
+                    Op::Extract(x, idx) => Key::Extract(sym(*x)?, *idx),
+                    Op::Call(f, args) => {
+                        let mut sargs = Vec::with_capacity(args.len());
+                        for &a in args {
+                            sargs.push(sym(a)?);
+                        }
+                        let fname = m.funcs[*f as usize].name.as_str();
+                        let comm_f32 = (fname == "dx.op.binary.f32"
+                            && args.len() == 3
+                            && matches!(m.int_value(args[0]), Some(35 | 36)))
+                            || (fname == "dx.op.tertiary.f32"
+                                && args.len() == 4
+                                && m.int_value(args[0]) == Some(46));
+                        if comm_f32 && format_sym_ord(&sargs[1], &sargs[2]) {
+                            sargs.swap(1, 2);
+                        }
+                        Key::Call(*f, sargs)
+                    }
+                    _ => return None,
+                };
+                Some((inst.ty, key))
+            };
+
+            fn format_sym_ord(a: &Sym, b: &Sym) -> bool {
+                match (a, b) {
+                    (Sym::Matched(x), Sym::Matched(y)) => x > y,
+                    (Sym::Orig(x), Sym::Orig(y)) => x > y,
+                    (Sym::Matched(_), Sym::Orig(_)) => true,
+                    (Sym::Orig(_), Sym::Matched(_)) => false,
+                }
+            }
+
+            let mut matched: Vec<(u32, u32)> = Vec::new();
+            let mut map1: HashMap<u32, usize> = HashMap::new();
+            let mut map2: HashMap<u32, usize> = HashMap::new();
+            loop {
+                let mut b2_by_key: HashMap<(Ty, Key), u32> = HashMap::new();
+                for &id2 in &self.blocks[b2].body {
+                    if map2.contains_key(&id2) {
+                        continue;
+                    }
+                    if let Some(k) = make_key(self, id2, &map2) {
+                        b2_by_key.entry(k).or_insert(id2);
+                    }
+                }
+                let mut added = false;
+                for &id1 in &self.blocks[b1].body {
+                    if map1.contains_key(&id1) {
+                        continue;
+                    }
+                    if let Some(k) = make_key(self, id1, &map1)
+                        && let Some(&id2) = b2_by_key.get(&k)
+                        && !map2.contains_key(&id2)
+                    {
+                        let idx = matched.len();
+                        matched.push((id1, id2));
+                        map1.insert(id1, idx);
+                        map2.insert(id2, idx);
+                        added = true;
+                    }
+                }
+                if !added {
+                    break;
+                }
+            }
+
+            if matched.len() < MIN_SIBLING_CSE_INSTS {
+                continue;
+            }
+
+            let (Some(before_scalar), Some(before_peaks)) =
+                (pressure::scalar_peak(self), pressure::block_register_peaks(self))
+            else {
+                continue;
+            };
+            let mark = self.mark();
+
+            // Hoist matched instructions in topological order to the end of `dom`.
+            let mut hoisted: Vec<V> = Vec::with_capacity(matched.len());
+            let mut repl: Vec<Option<V>> = vec![None; self.insts.len()];
+            let mut drop1: HashSet<u32> = HashSet::with_capacity(matched.len());
+            let mut drop2: HashSet<u32> = HashSet::with_capacity(matched.len());
+            for &(id1, id2) in &matched {
+                let mut op = self.insts[id1 as usize].op.clone();
+                let ty = self.insts[id1 as usize].ty;
+                map_operands(&mut op, |v| {
+                    if let V::Inst(src) = v
+                        && let Some(&idx) = map1.get(&src)
+                    {
+                        hoisted[idx]
+                    } else {
+                        v
+                    }
+                });
+                let new_v = self.push(dom, ty, op);
+                hoisted.push(new_v);
+                repl[id1 as usize] = Some(new_v);
+                repl[id2 as usize] = Some(new_v);
+                drop1.insert(id1);
+                drop2.insert(id2);
+            }
+            repl.resize(self.insts.len(), None);
+            self.blocks[b1].body.retain(|id| !drop1.contains(id));
+            self.blocks[b2].body.retain(|id| !drop2.contains(id));
+            self.rewrite_values(&repl);
+            self.drop_dead_insts(&effects);
+
+            let accept = self.ssa_check().is_ok()
+                && pressure::scalar_peak(self).is_some_and(|after_s| after_s <= before_scalar)
+                && pressure::block_register_peaks(self).is_some_and(|after_p| {
+                    after_p.len() == before_peaks.len()
+                        && after_p.iter().zip(&before_peaks).all(|(&a, &b)| a <= b)
+                });
+            if accept {
+                def_block.resize(self.insts.len(), usize::MAX);
+                for &hv in &hoisted {
+                    if let V::Inst(hid) = hv {
+                        def_block[hid as usize] = dom;
+                    }
+                }
+                any_changed = true;
+            } else {
+                self.return_to(&mark);
+            }
+        }
+        any_changed
+    }
+
     fn fold_quad_derivatives(&mut self) {
         for block in 0..self.blocks.len() {
             if !self.whole_quad.contains(&block) {
@@ -4527,8 +5052,11 @@ impl Module {
             }
             let mut reads = HashSet::new();
             let mut floats = HashMap::new();
+            let mut discarded = false;
             for i in std::mem::take(&mut self.blocks[block].body) {
-                if let Some((x, opcode, lane)) = self.quad_difference(i, &reads) {
+                if !discarded
+                    && let Some((x, opcode, lane)) = self.quad_difference(i, &reads)
+                {
                     let (float, i32t) = (self.float(), self.int(32));
                     let input = *floats.entry(x).or_insert_with(|| {
                         if let Some(&Op::Cast(Cast::Bitcast, f)) = self.op_of(x)
@@ -4556,10 +5084,13 @@ impl Module {
                     self.insts[i as usize].op = Op::Call(f, vec![code, fine, lane]);
                 } else if let Op::Call(f, _) = self.insts[i as usize].op {
                     match self.funcs[f as usize].name.as_str() {
-                        "dx.op.quadReadLaneAt.i32" => {
+                        "dx.op.quadReadLaneAt.i32" if !discarded => {
                             reads.insert(V::Inst(i));
                         }
-                        "dx.op.discard" => reads.clear(),
+                        "dx.op.discard" => {
+                            reads.clear();
+                            discarded = true;
+                        }
                         _ => {}
                     }
                 }
@@ -8355,6 +8886,21 @@ impl Module {
                     break;
                 }
                 let next = std::mem::take(&mut self.blocks[to]);
+                if self.whole_quad.contains(&b) {
+                    if !self.whole_quad.remove(&to)
+                        || !whole_quad_prop_enabled()
+                        || self.blocks[b].body.iter().any(|&id| {
+                            matches!(
+                                self.insts[id as usize].op,
+                                Op::Call(f, _) if self.funcs[f as usize].name == "dx.op.discard"
+                            )
+                        })
+                    {
+                        self.whole_quad.remove(&b);
+                    }
+                } else {
+                    self.whole_quad.remove(&to);
+                }
                 for i in next.phis {
                     let Op::Phi(incoming) = &self.insts[i as usize].op else {
                         unreachable!()
@@ -8533,6 +9079,21 @@ impl Module {
                     let b_body = std::mem::take(&mut self.blocks[b].body);
                     let b_term = self.blocks[b].term.take();
                     self.blocks[b].phis.clear();
+                    if self.whole_quad.contains(&a) {
+                        if !self.whole_quad.remove(&b)
+                            || !whole_quad_prop_enabled()
+                            || self.blocks[a].body.iter().any(|&id| {
+                                matches!(
+                                    self.insts[id as usize].op,
+                                    Op::Call(f, _) if self.funcs[f as usize].name == "dx.op.discard"
+                                )
+                            })
+                        {
+                            self.whole_quad.remove(&a);
+                        }
+                    } else {
+                        self.whole_quad.remove(&b);
+                    }
                     self.blocks[a].body.extend(b_body);
                     self.blocks[a].term = b_term;
                     reached[b] = false;
@@ -18422,6 +18983,523 @@ mod pr3145_tests {
     }
 
     #[test]
+    fn fp16_const_fold_and_roundtrip_elimination_preserve_packing_stores() {
+        use crate::emit::container::SigElement;
+        use crate::emit::shader::Shader;
+        use crate::emit::validator::Validator;
+        // Exact IEEE 754 binary16 -> binary32 conversion checks.
+        assert_eq!(f16_to_f32_bits(0x0000), 0.0f32.to_bits());
+        assert_eq!(f16_to_f32_bits(0x8000), (-0.0f32).to_bits());
+        assert_eq!(f16_to_f32_bits(0x3c00), 1.0f32.to_bits());
+        assert_eq!(f16_to_f32_bits(0xc000), (-2.0f32).to_bits());
+        assert_eq!(f16_to_f32_bits(0x7bff), 65504.0f32.to_bits());
+        assert_eq!(f16_to_f32_bits(0x0001), f32::from_bits(0x3380_0000).to_bits()); // 2^-24
+        assert_eq!(f16_to_f32_bits(0x03ff), (1023.0f32 / (1u32 << 24) as f32).to_bits());
+        assert_eq!(f16_to_f32_bits(0x7c00), f32::INFINITY.to_bits());
+        assert_eq!(f16_to_f32_bits(0xfc00), f32::NEG_INFINITY.to_bits());
+        assert!(f32::from_bits(f16_to_f32_bits(0x7e00)).is_nan());
+
+        // Build a complete pixel shader so we also validate through `dxil.dll`.
+        let mut s = Shader::new(true);
+        s.inputs = vec![SigElement {
+            name: "TEXCOORD".into(),
+            index: 0,
+            kind: 0,
+            comp: 9,
+            interp: 2,
+            row: Some(0),
+            col: 0,
+            cols: 4,
+            usage: 0b1111,
+            half: false,
+        }];
+        s.outputs = vec![SigElement {
+            name: "SV_Target".into(),
+            index: 0,
+            kind: 16,
+            comp: 9,
+            interp: 0,
+            row: Some(0),
+            col: 0,
+            cols: 4,
+            usage: 0b1111,
+            half: false,
+        }];
+        let b = s.entry;
+        let (i32t, f32t) = (s.t.i32, s.t.f32);
+        let zero = s.m.i32(0);
+        let undef = s.m.undef(i32t);
+        let load = |s: &mut Shader, col: u8| {
+            let c = s.m.i8(col);
+            s.op(b, "loadInput.f32", Attr::ReadNone, f32t, 4, &[zero, zero, c, undef])
+        };
+        let x0 = load(&mut s, 0);
+        let x1 = load(&mut s, 1);
+        let x2 = load(&mut s, 2);
+
+        // 1. Constant legacyF16ToF32(0x3c00) -> 1.0f32 (even with fast_fp = false).
+        let h_one = s.m.i32(0x3c00);
+        let f_one = s.op(b, "legacyF16ToF32", Attr::ReadNone, f32t, 131, &[h_one]);
+
+        // 2. Pack two f32s via legacyF32ToF16 + shift/or, unpack via Ubfe(16, 0/16) -> roundtrip folds.
+        let p0 = s.op(b, "legacyF32ToF16", Attr::ReadNone, i32t, 130, &[x0]);
+        let p1 = s.op(b, "legacyF32ToF16", Attr::ReadNone, i32t, 130, &[x1]);
+        let k16 = s.m.i32(16);
+        let hi = s.m.bin(b, Bin::Shl, p1, k16);
+        let packed = s.m.bin(b, Bin::Or, p0, hi);
+        let lo_h = s.op(b, "tertiary.i32", Attr::ReadNone, i32t, 52, &[k16, zero, packed]);
+        let hi_h = s.op(b, "tertiary.i32", Attr::ReadNone, i32t, 52, &[k16, k16, packed]);
+        let u0 = s.op(b, "legacyF16ToF32", Attr::ReadNone, f32t, 131, &[lo_h]);
+        let u1 = s.op(b, "legacyF16ToF32", Attr::ReadNone, f32t, 131, &[hi_h]);
+
+        // 3. Select of half sources: legacyF16ToF32(select(cond, f32ToF16(x2), 0x4000)) -> select(cond, x2, 2.0f)
+        let f0 = s.m.f32(0.0f32.to_bits());
+        let cond = s.m.cmp(b, pred::OGT, x0, f0);
+        let p2 = s.op(b, "legacyF32ToF16", Attr::ReadNone, i32t, 130, &[x2]);
+        let h_two = s.m.i32(0x4000);
+        let sel_h = s.m.select(b, cond, p2, h_two);
+        let u2 = s.op(b, "legacyF16ToF32", Attr::ReadNone, f32t, 131, &[sel_h]);
+
+        // 4. Precision-sensitive packing store (raw bitcast of packed halfs) must NOT drop the f32ToF16.
+        let keep_packed = s.m.cast(b, Cast::Bitcast, packed, f32t);
+
+        let sum = s.m.bin(b, Bin::Add, f_one, u0);
+        let sum = s.m.bin(b, Bin::Add, sum, u1);
+        for (col, v) in [(0u8, sum), (1, u2), (2, keep_packed), (3, f_one)] {
+            let c = s.m.i8(col);
+            s.op(b, "storeOutput.f32", Attr::NoUnwind, s.t.void, 5, &[zero, zero, c, v]);
+        }
+        s.m.terminate(b, Term::Ret);
+        s.m.set_fast_fp(true);
+        s.m.optimise(DEAD | FOLD | IDIOMS | REUSE);
+
+        let count_op = |m: &Module, name: &str| -> usize {
+            m.blocks
+                .iter()
+                .flat_map(|blk| &blk.body)
+                .filter(|&&id| m.call_args(V::Inst(id), name).is_some())
+                .count()
+        };
+        assert_eq!(count_op(&s.m, "dx.op.legacyF16ToF32"), 0, "all legacyF16ToF32 calls should fold");
+        assert_eq!(
+            count_op(&s.m, "dx.op.legacyF32ToF16"),
+            2,
+            "the 2 f32ToF16 calls feeding the bitcast packed store must remain intact"
+        );
+        if let Some(path) = Validator::default_path() {
+            let mut validator = Validator::load(Some(&path)).unwrap();
+            let mut dxil = s.finish();
+            validator.validate(&mut dxil).unwrap();
+        }
+    }
+
+    #[test]
+    fn whole_quad_propagation_follows_uniform_edges_and_skips_divergent_or_discard() {
+        use crate::emit::container::SigElement;
+        use crate::emit::shader::Shader;
+        use crate::emit::validator::Validator;
+        // CFG:
+        //   entry (whole_quad) --uniform CondBr--> u_then, u_else
+        //   u_then --Br--> join_u (whole_quad via uniform preds)
+        //   u_else --Br--> join_u
+        //   join_u --divergent CondBr--> div_a, div_b
+        //   div_a --Br--> reconv (whole_quad via clean post-dom reconvergence)
+        //   div_b --Br--> reconv
+        //   reconv (has discard) --Br--> post_discard (NOT whole_quad)
+        // Each block has a quadReadLaneAt(0/1) difference; only whole_quad blocks fold to derivFineX.
+        let mut s = Shader::new(true);
+        s.inputs = vec![SigElement {
+            name: "TEXCOORD".into(),
+            index: 0,
+            kind: 0,
+            comp: 9,
+            interp: 2,
+            row: Some(0),
+            col: 0,
+            cols: 4,
+            usage: 0b1111,
+            half: false,
+        }];
+        s.outputs = vec![SigElement {
+            name: "SV_Target".into(),
+            index: 0,
+            kind: 16,
+            comp: 9,
+            interp: 0,
+            row: Some(0),
+            col: 0,
+            cols: 4,
+            usage: 0b1111,
+            half: false,
+        }];
+        s.user_data = 1;
+        let entry = s.entry;
+        let (i32t, f32t) = (s.t.i32, s.t.f32);
+        let k0 = s.m.i32(0);
+        let k1 = s.m.i32(1);
+        let c0 = s.m.i8(0);
+        let f0 = s.m.f32(0.0f32.to_bits());
+        let undef = s.m.undef(i32t);
+        let f_in = s.op(entry, "loadInput.f32", Attr::ReadNone, f32t, 4, &[k0, k0, c0, undef]);
+        let x_bits = s.m.cast(entry, Cast::Bitcast, f_in, i32t);
+        // Uniform condition from user-data cbuffer.
+        let ud = s.user_data_handle();
+        let cb = s.op(entry, "cbufferLoadLegacy.i32", Attr::ReadOnly, s.t.cbuf_ret, 59, &[ud, k0]);
+        let uword = s.m.extract(entry, cb, 0);
+        let ucond = s.m.cmp(entry, pred::NE, uword, k0);
+        // Divergent condition from pixel input.
+        let dcond = s.m.cmp(entry, pred::OGT, f_in, f0);
+
+        let u_then = s.m.new_block();
+        let u_else = s.m.new_block();
+        let join_u = s.m.new_block();
+        let div_a = s.m.new_block();
+        let div_b = s.m.new_block();
+        let reconv = s.m.new_block();
+        let post_discard = s.m.new_block();
+
+        let emit_qdiff = |s: &mut Shader, blk: usize, bits: V| -> V {
+            let l0 = s.op(blk, "quadReadLaneAt.i32", Attr::NoUnwind, i32t, 122, &[bits, k0]);
+            let l1 = s.op(blk, "quadReadLaneAt.i32", Attr::NoUnwind, i32t, 122, &[bits, k1]);
+            let f0 = s.m.cast(blk, Cast::Bitcast, l0, f32t);
+            let f1 = s.m.cast(blk, Cast::Bitcast, l1, f32t);
+            s.m.bin(blk, Bin::Sub, f1, f0)
+        };
+
+        s.m.mark_whole_quad(entry);
+        s.m.terminate(entry, Term::CondBr(ucond, u_then, u_else));
+
+        let d_ut = emit_qdiff(&mut s, u_then, x_bits);
+        s.m.terminate(u_then, Term::Br(join_u));
+        let d_ue = emit_qdiff(&mut s, u_else, x_bits);
+        s.m.terminate(u_else, Term::Br(join_u));
+
+        let phi_u = s.m.phi(join_u, f32t);
+        s.m.set_phi(phi_u, vec![(d_ut, u_then), (d_ue, u_else)]);
+        s.m.terminate(join_u, Term::CondBr(dcond, div_a, div_b));
+
+        let d_da = emit_qdiff(&mut s, div_a, x_bits);
+        s.m.terminate(div_a, Term::Br(reconv));
+        let d_db = emit_qdiff(&mut s, div_b, x_bits);
+        s.m.terminate(div_b, Term::Br(reconv));
+
+        let phi_d = s.m.phi(reconv, f32t);
+        s.m.set_phi(phi_d, vec![(d_da, div_a), (d_db, div_b)]);
+        let d_rc_pre = emit_qdiff(&mut s, reconv, x_bits);
+        s.op(reconv, "discard", Attr::NoUnwind, s.t.void, 82, &[dcond]);
+        // Second quad difference AFTER discard in the same whole_quad block must NOT fold!
+        let d_rc_post = emit_qdiff(&mut s, reconv, x_bits);
+        let d_rc = s.m.bin(reconv, Bin::Add, d_rc_pre, d_rc_post);
+        s.m.terminate(reconv, Term::Br(post_discard));
+
+        let d_pd = emit_qdiff(&mut s, post_discard, x_bits);
+        let out0 = s.m.bin(post_discard, Bin::Add, phi_u, phi_d);
+        let out1 = s.m.bin(post_discard, Bin::Add, d_rc, d_pd);
+        for (col, v) in [(0u8, out0), (1, out1), (2, f_in), (3, f_in)] {
+            let col_v = s.m.i8(col);
+            s.op(post_discard, "storeOutput.f32", Attr::NoUnwind, s.t.void, 5, &[k0, k0, col_v, v]);
+        }
+        s.m.terminate(post_discard, Term::Ret);
+
+        s.m.propagate_whole_quad();
+        assert!(s.m.whole_quad.contains(&u_then), "uniform true arm inherits whole_quad");
+        assert!(s.m.whole_quad.contains(&u_else), "uniform false arm inherits whole_quad");
+        assert!(s.m.whole_quad.contains(&join_u), "uniform join inherits whole_quad");
+        assert!(!s.m.whole_quad.contains(&div_a), "divergent branch must NOT be marked whole_quad");
+        assert!(!s.m.whole_quad.contains(&div_b), "divergent branch must NOT be marked whole_quad");
+        assert!(s.m.whole_quad.contains(&reconv), "discard-free post-dominating reconvergence inherits whole_quad");
+        assert!(!s.m.whole_quad.contains(&post_discard), "block after discard must NOT inherit whole_quad");
+
+        s.m.fold_quad_derivatives();
+        let count_deriv_x = |m: &Module, blk: usize| -> usize {
+            m.blocks[blk]
+                .body
+                .iter()
+                .filter(|&&id| {
+                    m.call_args(V::Inst(id), "dx.op.unary.f32")
+                        .is_some_and(|a| m.int_value(a[0]) == Some(85))
+                })
+                .count()
+        };
+        assert_eq!(count_deriv_x(&s.m, u_then), 1);
+        assert_eq!(count_deriv_x(&s.m, u_else), 1);
+        assert_eq!(
+            count_deriv_x(&s.m, reconv),
+            1,
+            "only the pre-discard quad difference in reconv may fold; post-discard must stay quadReadLaneAt"
+        );
+        assert!(
+            s.m.call_args(d_rc_post, "dx.op.quadReadLaneAt.f32").is_none(),
+            "post-discard difference inside a whole_quad block must NOT fold to derivFineX"
+        );
+        assert_eq!(count_deriv_x(&s.m, div_a), 0);
+        assert_eq!(count_deriv_x(&s.m, div_b), 0);
+        assert_eq!(count_deriv_x(&s.m, post_discard), 0);
+
+        if let Some(path) = Validator::default_path() {
+            let mut validator = Validator::load(Some(&path)).unwrap();
+            let mut dxil = s.finish();
+            validator.validate(&mut dxil).unwrap();
+        }
+
+        // Regression test: a divergent loop header dominated and post-dominated by a
+        // whole_quad preheader MUST NOT inherit whole_quad via clean_reconverge.
+        let mut sl = Shader::new(true);
+        sl.inputs = vec![SigElement {
+            name: "TEXCOORD".into(),
+            index: 0,
+            kind: 0,
+            comp: 9,
+            interp: 2,
+            row: Some(0),
+            col: 0,
+            cols: 4,
+            usage: 0b1111,
+            half: false,
+        }];
+        sl.outputs = vec![SigElement {
+            name: "SV_Target".into(),
+            index: 0,
+            kind: 16,
+            comp: 9,
+            interp: 0,
+            row: Some(0),
+            col: 0,
+            cols: 4,
+            usage: 0b1111,
+            half: false,
+        }];
+        let l_entry = sl.entry;
+        let lk0 = sl.m.i32(0);
+        let lk1 = sl.m.i32(1);
+        let lc0 = sl.m.i8(0);
+        let lundef = sl.m.undef(sl.t.i32);
+        let lf_in = sl.op(l_entry, "loadInput.f32", Attr::ReadNone, sl.t.f32, 4, &[lk0, lk0, lc0, lundef]);
+        let lbits = sl.m.cast(l_entry, Cast::Bitcast, lf_in, sl.t.i32);
+        let header = sl.m.new_block();
+        let body = sl.m.new_block();
+        let exit = sl.m.new_block();
+        sl.m.mark_whole_quad(l_entry);
+        sl.m.terminate(l_entry, Term::Br(header));
+
+        let acc_phi = sl.m.phi(header, sl.t.f32);
+        let l0 = sl.op(header, "quadReadLaneAt.i32", Attr::NoUnwind, sl.t.i32, 122, &[lbits, lk0]);
+        let l1 = sl.op(header, "quadReadLaneAt.i32", Attr::NoUnwind, sl.t.i32, 122, &[lbits, lk1]);
+        let lf0 = sl.m.cast(header, Cast::Bitcast, l0, sl.t.f32);
+        let lf1 = sl.m.cast(header, Cast::Bitcast, l1, sl.t.f32);
+        let ldiff = sl.m.bin(header, Bin::Sub, lf1, lf0);
+        let next_acc = sl.m.bin(header, Bin::Add, acc_phi, ldiff);
+        let lf10 = sl.m.f32(10.0f32.to_bits());
+        let stay = sl.m.cmp(header, pred::OLT, next_acc, lf10);
+        sl.m.terminate(header, Term::CondBr(stay, body, exit));
+        sl.m.terminate(body, Term::Br(header));
+        sl.m.set_phi(acc_phi, vec![(lf_in, l_entry), (next_acc, body)]);
+
+        for col in 0..4u8 {
+            let cv = sl.m.i8(col);
+            sl.op(exit, "storeOutput.f32", Attr::NoUnwind, sl.t.void, 5, &[lk0, lk0, cv, next_acc]);
+        }
+        sl.m.terminate(exit, Term::Ret);
+
+        sl.m.propagate_whole_quad();
+        assert!(
+            !sl.m.whole_quad.contains(&header),
+            "divergent loop header must NOT be marked whole_quad"
+        );
+        assert!(
+            !sl.m.whole_quad.contains(&body),
+            "divergent loop body must NOT be marked whole_quad"
+        );
+        sl.m.fold_quad_derivatives();
+        assert_eq!(count_deriv_x(&sl.m, header), 0, "loop header quadReadLaneAt must not fold");
+        if let Some(path) = Validator::default_path() {
+            let mut validator = Validator::load(Some(&path)).unwrap();
+            let mut dxil = sl.finish();
+            validator.validate(&mut dxil).unwrap();
+        }
+    }
+
+    #[test]
+    fn sibling_pure_alu_cse_hoists_toksvig_pattern_without_raising_pressure() {
+        use crate::emit::container::SigElement;
+        use crate::emit::shader::Shader;
+        use crate::emit::validator::Validator;
+        // Mirrors `2af15279e972b948` (%6261 -> %6276 / %6307 -> %6310):
+        // `dom` produces 9 floats (like 9 quadReadLaneAt values) consumed ONLY by an
+        // identical 12-op pure ALU reduction in both `arm_a` and `arm_b2` (2 hops from `dom`).
+        // Hoisting to `dom` replaces 9 live floats with 1 float across the branch, lowering peak!
+        let mut s = Shader::new(true);
+        s.inputs = (0..3u32)
+            .map(|r| SigElement {
+                name: "TEXCOORD".into(),
+                index: r,
+                kind: 0,
+                comp: 9,
+                interp: 2,
+                row: Some(r),
+                col: 0,
+                cols: 4,
+                usage: 0b1111,
+                half: false,
+            })
+            .collect();
+        s.outputs = vec![SigElement {
+            name: "SV_Target".into(),
+            index: 0,
+            kind: 16,
+            comp: 9,
+            interp: 0,
+            row: Some(0),
+            col: 0,
+            cols: 4,
+            usage: 0b1111,
+            half: false,
+        }];
+        let dom = s.entry;
+        let (i32t, f32t) = (s.t.i32, s.t.f32);
+        let k0 = s.m.i32(0);
+        let undef = s.m.undef(i32t);
+        let mut vals = Vec::new();
+        for r in 0..3u32 {
+            let rr = s.m.i32(r);
+            for c in 0..3u8 {
+                let cv = s.m.i8(c);
+                let v = s.op(dom, "loadInput.f32", Attr::ReadNone, f32t, 4, &[rr, k0, cv, undef]);
+                vals.push(v);
+            }
+        }
+        let c3 = s.m.i8(3);
+        let f0 = s.m.f32(0.0f32.to_bits());
+        let cond_val = s.op(dom, "loadInput.f32", Attr::ReadNone, f32t, 4, &[k0, k0, c3, undef]);
+        let cond = s.m.cmp(dom, pred::OGT, cond_val, f0);
+
+        let arm_a = s.m.new_block();
+        let mid_b = s.m.new_block();
+        let arm_b = s.m.new_block();
+        let join = s.m.new_block();
+        s.m.terminate(dom, Term::CondBr(cond, arm_a, mid_b));
+        s.m.terminate(mid_b, Term::Br(arm_b));
+
+        // Identical 12-instruction pure ALU reduction over the 9 values.
+        let emit_toksvig = |s: &mut Shader, blk: usize| -> V {
+            let s01 = s.m.bin(blk, Bin::Add, vals[0], vals[1]);
+            let s23 = s.m.bin(blk, Bin::Add, vals[2], vals[3]);
+            let s45 = s.m.bin(blk, Bin::Add, vals[4], vals[5]);
+            let s67 = s.m.bin(blk, Bin::Add, vals[6], vals[7]);
+            let sx = s.m.bin(blk, Bin::Add, s01, s23);
+            let sy = s.m.bin(blk, Bin::Add, s45, s67);
+            let sz = s.m.bin(blk, Bin::Add, sx, sy);
+            let stot = s.m.bin(blk, Bin::Add, sz, vals[8]);
+            let sq = s.m.bin(blk, Bin::Mul, stot, stot);
+            let k1 = s.m.f32(1.0f32.to_bits());
+            let clamped = s.op(blk, "binary.f32", Attr::ReadNone, f32t, 35, &[sq, k1]);
+            s.op(blk, "unary.f32", Attr::ReadNone, f32t, 24, &[clamped]) // Sqrt
+        };
+        let ra = emit_toksvig(&mut s, arm_a);
+        let ra2 = s.m.bin(arm_a, Bin::Add, ra, cond_val);
+        s.m.terminate(arm_a, Term::Br(join));
+
+        let rb = emit_toksvig(&mut s, arm_b);
+        let rb2 = s.m.bin(arm_b, Bin::Sub, rb, cond_val);
+        s.m.terminate(arm_b, Term::Br(join));
+
+        let out = s.m.phi(join, f32t);
+        s.m.set_phi(out, vec![(ra2, arm_a), (rb2, arm_b)]);
+        for c in 0..4u8 {
+            let cv = s.m.i8(c);
+            s.op(join, "storeOutput.f32", Attr::NoUnwind, s.t.void, 5, &[k0, k0, cv, out]);
+        }
+        s.m.terminate(join, Term::Ret);
+
+        let before_scalar = pressure::scalar_peak(&s.m).unwrap();
+        let before_peaks = pressure::block_register_peaks(&s.m).unwrap();
+        let before_insts: usize = s.m.blocks.iter().map(|blk| blk.body.len()).sum();
+
+        assert!(s.m.cse_sibling_pure_alu(), "Toksvig-shaped sibling ALU should hoist to dom");
+
+        let after_scalar = pressure::scalar_peak(&s.m).unwrap();
+        let after_peaks = pressure::block_register_peaks(&s.m).unwrap();
+        let after_insts: usize = s.m.blocks.iter().map(|blk| blk.body.len()).sum();
+        assert!(after_scalar <= before_scalar, "scalar_peak must not rise ({after_scalar} > {before_scalar})");
+        assert!(
+            after_peaks.iter().zip(&before_peaks).all(|(&a, &b)| a <= b),
+            "no block peak may rise: {after_peaks:?} vs {before_peaks:?}"
+        );
+        assert!(after_insts <= before_insts - 10, "duplicate ALU instructions should be eliminated ({before_insts} -> {after_insts})");
+
+        // Negative control: if `arm_a` and `arm_b` share a 4-op subtree that expands
+        // 1 input into 4 live outputs (increasing pressure across the branch), CSE must roll back.
+        let mut s2 = Shader::new(true);
+        s2.inputs = vec![SigElement {
+            name: "TEXCOORD".into(),
+            index: 0,
+            kind: 0,
+            comp: 9,
+            interp: 2,
+            row: Some(0),
+            col: 0,
+            cols: 4,
+            usage: 0b1111,
+            half: false,
+        }];
+        s2.outputs = vec![SigElement {
+            name: "SV_Target".into(),
+            index: 0,
+            kind: 16,
+            comp: 9,
+            interp: 0,
+            row: Some(0),
+            col: 0,
+            cols: 4,
+            usage: 0b1111,
+            half: false,
+        }];
+        let d2 = s2.entry;
+        let z2 = s2.m.i32(0);
+        let u2 = s2.m.undef(s2.t.i32);
+        let col0 = s2.m.i8(0);
+        let f2_0 = s2.m.f32(0.0f32.to_bits());
+        let base = s2.op(d2, "loadInput.f32", Attr::ReadNone, s2.t.f32, 4, &[z2, z2, col0, u2]);
+        let c2 = s2.m.cmp(d2, pred::OGT, base, f2_0);
+        let t2 = s2.m.new_block();
+        let f2 = s2.m.new_block();
+        let j2 = s2.m.new_block();
+        s2.m.terminate(d2, Term::CondBr(c2, t2, f2));
+        let make_fanout = |s: &mut Shader, blk: usize| -> [V; 4] {
+            let k1 = s.m.f32(1.0f32.to_bits());
+            let k2 = s.m.f32(2.0f32.to_bits());
+            let k3 = s.m.f32(3.0f32.to_bits());
+            let k4 = s.m.f32(4.0f32.to_bits());
+            let a = s.m.bin(blk, Bin::Add, base, k1);
+            let b = s.m.bin(blk, Bin::Mul, base, k2);
+            let c = s.m.bin(blk, Bin::Sub, base, k3);
+            let d = s.m.bin(blk, Bin::Mul, base, k4);
+            [a, b, c, d]
+        };
+        let ta = make_fanout(&mut s2, t2);
+        s2.m.terminate(t2, Term::Br(j2));
+        let fa = make_fanout(&mut s2, f2);
+        s2.m.terminate(f2, Term::Br(j2));
+        for col in 0..4u8 {
+            let p = s2.m.phi(j2, s2.t.f32);
+            s2.m.set_phi(p, vec![(ta[col as usize], t2), (fa[col as usize], f2)]);
+            let col_v = s2.m.i8(col);
+            s2.op(j2, "storeOutput.f32", Attr::NoUnwind, s2.t.void, 5, &[z2, z2, col_v, p]);
+        }
+        s2.m.terminate(j2, Term::Ret);
+        assert!(
+            !s2.m.cse_sibling_pure_alu(),
+            "fan-out hoisting that increases live register peak across dom must roll back"
+        );
+
+        if let Some(path) = Validator::default_path() {
+            let mut validator = Validator::load(Some(&path)).unwrap();
+            let mut dxil = s.finish();
+            validator.validate(&mut dxil).unwrap();
+        }
+    }
+
+    #[test]
     fn folds_urem_pow2_add_low_mask_umin_cmp0_and_bool_selects() {
         let Kit {
             mut m,
@@ -20260,36 +21338,24 @@ mod road_tests {
     }
 
     #[test]
-    fn only_the_road_program_is_rewritten() {
-        let finish = |hash| {
-            let _hash = by_hash::enter_hash(hash);
-            road(Shape::Road).s.finish()
-        };
-        let plain = finish(0);
-        validate(plain.clone(), "plain");
-        let rewritten = finish(ROAD_MATERIAL);
-        assert_ne!(rewritten, plain);
-        assert_eq!(rewritten, finish(ROAD_MATERIAL));
-        validate(rewritten, "road");
-        let near = (0..64).map(|bit| ROAD_MATERIAL ^ 1 << bit);
-        for hash in near.chain([ROAD_MATERIAL.swap_bytes(), u64::MAX, 0x922e_1d0e_e1e1_9a85]) {
-            assert_eq!(finish(hash), plain, "{hash:016x}");
-        }
-
-        // The gate stands after the passes, whichever of them run.
+    fn every_program_of_the_shape_is_rewritten() {
+        // Ported from ClemEsBot1/vodka-continued 34d99105 (GPL-3.0-or-later):
+        // the rewrite stands after the passes, whichever of them run, and asks
+        // nothing of the program's hash when `LARP_ROAD_NORMAL_GRADIENTS` is on.
         for passes in [DEAD, DEAD | FOLD | REUSE, MODULE] {
-            for (hash, reads) in [(ROAD_MATERIAL, (0, 4)), (ROAD_MATERIAL ^ 1, (4, 0))] {
+            for hash in [0, 0xd4f7_cbbb_f181_e452, 0x02ff_1207_8399_abd9, u64::MAX] {
                 let _hash = by_hash::enter_hash(hash);
                 let mut s = road(Shape::Road).s;
                 s.m.optimise(passes);
-                assert_eq!((count(&s.m, SAMPLE), count(&s.m, GRAD)), reads, "{passes} {hash:016x}");
+                assert_eq!((count(&s.m, SAMPLE), count(&s.m, GRAD)), (0, 4), "{passes} {hash:016x}");
             }
         }
+        validate(road(Shape::Road).s.finish(), "road");
     }
 
     /// The title's own program in every profile and form. Set
-    /// `LARP_ROAD_CONTAINER` to its container; `LARP_AUDIT_OUT` keeps the
-    /// translations with and without the rewrite.
+    /// `LARP_ROAD_CONTAINER` to the container of a road material;
+    /// `LARP_AUDIT_OUT` keeps the translations.
     #[test]
     #[ignore = "requires the title's road material container and the DXIL validator"]
     fn road_container_translates_and_validates() {
@@ -20319,12 +21385,6 @@ mod road_tests {
         emit::set_translator_facts(emit::TranslatorFacts { wine: profile == "amd-wine", ..Default::default() });
 
         let bytes = std::fs::read(path).unwrap();
-        assert_eq!(emit::key::program_id(&bytes), ROAD_MATERIAL);
-        // The same program under another hash: a bit of the container's own
-        // digest, which no translation reads.
-        let mut other = bytes.clone();
-        other[4] ^= 1;
-        assert_ne!(emit::key::program_id(&other), ROAD_MATERIAL);
         let mut validator = Validator::load(Validator::default_path().as_deref()).unwrap();
         type Form = fn(&[u8]) -> Result<emit::HostShader, crate::ShaderError>;
         let forms: [(&str, Form); 4] = [
@@ -20334,17 +21394,12 @@ mod road_tests {
             ("quad-lean", |c| emit::with_promote_cbvs_disabled(|| emit::translate_quad_masked(c))),
         ];
         for (form, translate) in forms {
-            let mut dxil = [&bytes, &other].map(|c| translate(c).unwrap().dxil);
-            for d in &mut dxil {
-                validator.validate(d).unwrap_or_else(|e| panic!("{profile} {form}: {e}"));
-            }
+            let mut dxil = translate(&bytes).unwrap().dxil;
+            validator.validate(&mut dxil).unwrap_or_else(|e| panic!("{profile} {form}: {e}"));
             if let Ok(out) = std::env::var("LARP_AUDIT_OUT") {
-                for (d, kind) in dxil.iter().zip(["road", "plain"]) {
-                    std::fs::write(format!("{out}/{profile}-{form}-{kind}.dxil"), d).unwrap();
-                }
+                std::fs::write(format!("{out}/{profile}-{form}.dxil"), &dxil).unwrap();
             }
-            assert!(dxil[0] != dxil[1], "{profile} {form}: not rewritten");
-            println!("OK {profile} {form}: {} bytes, {} without", dxil[0].len(), dxil[1].len());
+            println!("OK {profile} {form}: {} bytes", dxil.len());
         }
     }
 }
