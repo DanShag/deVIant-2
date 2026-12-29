@@ -715,10 +715,11 @@ pub fn depth_only_prune_enabled() -> bool {
     *ON.get_or_init(|| lower::env_switch_on("LARP_DEPTH_ONLY_PRUNE"))
 }
 
-/// `LARP_LINK_MESH_PRUNE_THRESHOLD` (default `4`; `0` disables): minimum number
-/// of dead output scalar components required before [`link_mesh_pruned`] emits
-/// a pixel-specialized mesh variant (prevents DXCache bloat on trivial 1–3
-/// scalar differences).
+/// `LARP_LINK_MESH_PRUNE_THRESHOLD` (default `0` = opt-in; positive N enables):
+/// minimum number of dead output scalar components required before
+/// [`link_mesh_pruned`] emits a pixel-specialized mesh variant. Kept opt-in by
+/// default because threshold `4` triggers >16,384 color-linked re-translations
+/// (>20 min cold startup and >2.1 GB extra PSO blob cache on GTX 1070).
 pub fn link_mesh_prune_threshold() -> u32 {
     static THRESHOLD: std::sync::OnceLock<u32> = std::sync::OnceLock::new();
     *THRESHOLD.get_or_init(|| {
@@ -732,7 +733,7 @@ pub fn link_mesh_prune_threshold() -> u32 {
                     s.parse::<u32>().ok()
                 }
             })
-            .unwrap_or(4)
+            .unwrap_or(0)
     })
 }
 
@@ -870,12 +871,11 @@ pub fn link_mesh_depth_only(
 }
 
 /// Component-level `(ms/vs, ps)` dead-output pruning gated by
-/// `LARP_LINK_MESH_PRUNE_THRESHOLD` (default `4` dead scalars; `0` disables).
+/// `LARP_LINK_MESH_PRUNE_THRESHOLD` (default `0` = opt-in; positive N enables).
 /// Returns `Ok(None)` when disabled or when `dead_output_scalars(cached, Some(pixel))`
-/// is below the threshold, preventing DXCache growth from trivial 1–3 scalar
-/// variants. When pruning fires, callers must build the PSO root signature and
-/// stage binding plan from the returned [`HostShader`] (or reject if the pruned
-/// binding ABI differs from the cached `HostShader`).
+/// is below the threshold. When pruning fires, callers must build the PSO root
+/// signature and stage binding plan from the returned [`HostShader`] (or reject
+/// if the pruned binding ABI differs from the cached `HostShader`).
 pub fn link_mesh_pruned(
     original: &[u8],
     cached: &[u8],
