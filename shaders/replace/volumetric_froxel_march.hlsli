@@ -185,7 +185,8 @@ struct GlobalFrameData
     uint2 depth_uv_i;
     bool is_mod3;
     bool depth_valid;
-    float depth_t;
+    float pixel_depth;
+    float front_depth;
     float2 screen_uv;
     float3 ray_dir; // normalized view ray (%412, %422, %418)
     float3 unnorm_ray; // unnormalized view-Z=1 ray (%377=rx, %396=ry, %397=rz)
@@ -245,9 +246,6 @@ struct MarchState
     float4 col_a;
     float3 col_b_rgb;
     uint max_slice;
-    float last_z;
-    float last_r;
-    float tail_acc[8];
 };
 
 void intersect_shape1(
@@ -255,7 +253,6 @@ void intersect_shape1(
     in LightHeader lh,
     float3 ldir_w, // (%730=ax_y, %729=ax_x, %731=ax_z) -> matched to %762, %764, %766
     float r_max,
-    float w124_lo,
     out float out_t0_a, out float out_t1_a,
     out float out_t0_b, out float out_t1_b)
 {
@@ -280,8 +277,9 @@ void intersect_shape1(
 
     float c68_lo = f16tof32(lh.w64_76.y & 65535u);
     float inv_68 = rcp(c68_lo);
-    float c132_hi = f16tof32(lh.w132 >> 16u);
-    float r_c = min(r_max, max(c132_hi, mul_legacy(inv_68, cot_h)));
+    uint w92 = lh.w80_92.w;
+    float c92_hi = f16tof32(w92 >> 16u);
+    float r_c = min(r_max, max(c92_hi, mul_legacy(inv_68, cot_h)));
 
     float3 v_base = float3(ldir_w.x * r_c, ldir_w.y * r_c, mul_legacy(ldir_w.z, r_c));
     float r_tan = mul_legacy(r_c, tan_h);
@@ -293,10 +291,8 @@ void intersect_shape1(
 
     float k_cos = mul_legacy(r_c2, inv_den);
     float n_pos = mad(-pz, dz, mad(-py, dy, -(px * dx)));
-    float n_vr = mul_legacy(d_v_r, r_c2);
     float inv_vr = rcp(d_v_r);
     float s_a = mul_legacy(r_c2, rcp(d_v_p * d_v_p));
-    float s_b = mul_legacy(d_v_p, inv_vr);
 
     // Exact %788..%841 discriminant for truncated cone
     float f802 = mul_legacy(d_v_r, s_a);
@@ -317,8 +313,8 @@ void intersect_shape1(
     float3 q_perp = float3(mad(d_v_r, rel_a.x, -d_v_p * dx),
                            mad(d_v_r, rel_a.y, -d_v_p * dy),
                            mad(d_v_r, rel_a.z, -d_v_p * dz));
-    float c132_lo = f16tof32(lh.w132 & 65535u);
-    float inv_132 = rcp(c132_lo);
+    float c92_lo = f16tof32(w92 & 65535u);
+    float inv_92 = rcp(c92_lo);
     bool hit_apex = (dot(q_perp, q_perp) < (r_tan * d_v_r) * (r_tan * d_v_r));
     float t_ap = mul_legacy(-d_v_p, hit_apex ? inv_vr : asfloat(0x7f7fffffu));
     float ta_lo = hit_apex ? min(asfloat(0x7f7fffffu), t_ap) : asfloat(0x7f7fffffu);
@@ -342,9 +338,9 @@ void intersect_shape1(
     float b1_lo = asfloat(0x7f7fffffu);
     float b1_hi = asfloat(0xff7fffffu);
 
-    if (inv_68 < tan_h * w124_lo)
+    if (inv_68 < tan_h * r_max)
     {
-        float r_b = max(r_c, inv_132 + c132_hi);
+        float r_b = max(r_c, inv_92 + c92_hi);
         float dr_b = r_b - r_c;
         float3 pb = float3(mad(-r_b, ldir_w.x, -px), mad(-r_b, ldir_w.y, -py), mad(-r_b, ldir_w.z, -pz));
         float3 vb = float3(ldir_w.x * dr_b, ldir_w.y * dr_b, mul_legacy(ldir_w.z, dr_b));
@@ -360,9 +356,9 @@ void intersect_shape1(
         float tblo = hit_b0 ? min(asfloat(0x7f7fffffu), tb0) : asfloat(0x7f7fffffu);
         float tbhi = hit_b0 ? max(asfloat(0xff7fffffu), tb0) : asfloat(0xff7fffffu);
 
-        float3 pb_far = float3(mad(-(w124_lo - r_b), ldir_w.x, pb.x),
-                               mad(-(w124_lo - r_b), ldir_w.y, pb.y),
-                               mad(-(w124_lo - r_b), ldir_w.z, pb.z));
+        float3 pb_far = float3(mad(-(r_max - r_b), ldir_w.x, pb.x),
+                               mad(-(r_max - r_b), ldir_w.y, pb.y),
+                               mad(-(r_max - r_b), ldir_w.z, pb.z));
         float d_vb_pf = mad(vb.z, pb_far.z, mad(vb.y, pb_far.y, vb.x * pb_far.x));
         float3 r_far_perp = float3(mad(d_vb_r, pb_far.x, -d_vb_pf * dx),
                                    mad(d_vb_r, pb_far.y, -d_vb_pf * dy),
@@ -399,7 +395,7 @@ void intersect_shape1(
         b0_hi = tbhi;
 
         // Outer flare cylinder/sphere cap (%1101..%1208)
-        float rad_f = w124_lo + (-r_b);
+        float rad_f = r_max - r_b;
         float3 vf = float3(ldir_w.x * rad_f, ldir_w.y * rad_f, mul_legacy(ldir_w.z, rad_f));
         float vf2 = dot(vf, vf);
         float d_vf_p = mad(vf.z, pb.z, mad(vf.y, pb.y, vf.x * pb.x));
@@ -416,7 +412,7 @@ void intersect_shape1(
             float fr1 = mul_legacy(sqf - fc_b, iqf);
             float fz0 = mad(fr0, d_vf_r, d_vf_p);
             float fz1 = mad(fr1, d_vf_r, d_vf_p);
-            float ivf2 = rcp(vf2);
+            float ivf2 = rcp(d_vf_r);
             float blo = ((0.0f < fz0) && (fz0 < vf2)) ? min(asfloat(0x7f7fffffu), fr0) : asfloat(0x7f7fffffu);
             float bhi = ((0.0f < fz0) && (fz0 < vf2)) ? max(asfloat(0xff7fffffu), fr0) : asfloat(0xff7fffffu);
             if ((0.0f < fz1) && (fz1 < vf2)) { blo = min(blo, fr1); bhi = max(bhi, fr1); }
@@ -468,16 +464,15 @@ void intersect_shape2(
     float dz = g.ray_dir.z;
 
     float hc = mul_legacy(cap_len, 0.5f);
-    float3 cv = float3(ldir_w.x * r_max, ldir_w.y * r_max, ldir_w.z * r_max);
+    float3 cv = float3(ldir_w.x * cap_len, ldir_w.y * cap_len, ldir_w.z * cap_len);
     float3 pa = float3(mad(ldir_w.x, hc, -px), mad(ldir_w.y, hc, -py), mad(ldir_w.z, hc, -pz));
-    float c1 = f16tof32(lh.w112_124.w & 65535u);
-    float r2 = r_max * r_max;
-    float c1_2 = c1 * c1;
+    float cap2 = cap_len * cap_len;
+    float c1_2 = r_max * r_max;
     float dd = mad(cv.z, dz, mad(cv.y, dy, cv.x * dx));
     float od = mad(cv.z, pa.z, mad(cv.y, pa.y, cv.x * pa.x));
-    float qa = mad(r_max, r_max, -(dd * dd));
-    float qb = mad(mad(dx, pa.x, mad(dy, pa.y, dz * pa.z)), r2, -mul_legacy(od, dd));
-    float qc = mad(dot(pa, pa), r2, mad(-od, od, -(c1_2 * r2)));
+    float qa = mad(cap_len, cap_len, -(dd * dd));
+    float qb = mad(mad(dx, pa.x, mad(dy, pa.y, dz * pa.z)), cap2, -mul_legacy(od, dd));
+    float qc = mad(dot(pa, pa), cap2, mad(-od, od, -(c1_2 * cap2)));
     float disc = mad(-mul_legacy(qc, qa), 1.0f, qb * qb);
     if (0.0f <= disc)
     {
@@ -486,11 +481,8 @@ void intersect_shape2(
         float t0 = mul_legacy(-qb - sq, iq);
         float t1 = mul_legacy(sq - qb, iq);
         float3 pb = float3(-px - ldir_w.x * hc, -py - ldir_w.y * hc, -pz - mul_legacy(ldir_w.z, hc));
-        float inv_r2 = rcp(r2);
-        float z0 = mad(mul_legacy((sq - (-qb)) == 0 ? 0.0f : t0, 1.0f), dd, od);
-        // Use exact %1355, %1356:
-        float u0 = mad(mul_legacy(-qb - sq, iq), dd, od);
-        float u1 = mad(mul_legacy(sq - qb, iq), dd, od);
+        float u0 = mad(t0, dd, od);
+        float u1 = mad(t1, dd, od);
         float3 d0 = (0.0f >= u0) ? pa : pb;
         float3 d1 = (0.0f >= u1) ? pa : pb;
         float r0 = dot(d0, d0);
@@ -500,8 +492,8 @@ void intersect_shape2(
         float sd0 = mad(d_r0, d_r0, -(r0 - c1_2));
         float sd1 = mad(d_r1, d_r1, -(r1 - c1_2));
 
-        bool ok0 = (0.0f < u0) && (u0 < r2);
-        bool ok1 = (0.0f < u1) && (u1 < r2);
+        bool ok0 = (0.0f < u0) && (u0 < cap2);
+        bool ok1 = (0.0f < u1) && (u1 < cap2);
         float lo = ok0 ? t0 : asfloat(0x7f7fffffu);
         float hi = ok0 ? t0 : asfloat(0xff7fffffu);
         if (ok1) { lo = min(lo, t1); hi = max(hi, t1); }
@@ -520,8 +512,6 @@ void intersect_shape3(
     in LightHeader lh,
     float3 ldir_w,
     float r_max,
-    float c132_lo,
-    inout float out_last_z,
     out float out_t0,
     out float out_t1)
 {
@@ -626,7 +616,6 @@ void intersect_shape3(
 
     out_t0 = max(max(max(max(tr0, mn0), mn1), mn2), mn3);
     out_t1 = min(min(min(min(tr1, mx0), mx1), mx2), mx3);
-    out_last_z = rcp(d0);
 }
 
 void march_segment(
@@ -663,7 +652,7 @@ void march_segment(
 
     float neg_dot_fwd = mad(-g.cam_fwd.z, g.ray_dir.z, mad(-g.cam_fwd.x, g.ray_dir.y, -(g.cam_fwd.y * g.ray_dir.x)));
     float proj_t0 = mul_legacy(neg_dot_fwd, t0_c);
-    float proj_t1 = min(mul_legacy(neg_dot_fwd, seg_t1), g.depth_t);
+    float proj_t1 = min(mul_legacy(neg_dot_fwd, seg_t1), g.pixel_depth);
     float proj_dt = mul_legacy(neg_dot_fwd, dt);
 
     float fog_z = mul_legacy(proj_t0, g.cb126_576_rcp);
@@ -671,8 +660,6 @@ void march_segment(
     float3 fog_0 = g.t1_tex3d_12.SampleLevel(s0, float3(g.screen_uv.x, g.screen_uv.y, fog_slice), 0.0f).xyz;
 
     float pre_wt = 0.0f;
-    float pre_last_z = st.last_z;
-    float pre_last_r = st.last_r;
     float steps = 0.0f;
 
     if (g.cb150_2360_u8 != 0u)
@@ -742,11 +729,6 @@ void march_segment(
                 float clk = (k == 8u) ? saturate(mul_legacy(10000.0f, d2k)) : saturate(10000.0f * d2k);
                 sum_inv = mad(w80_lo_sq, invk, sum_inv);
                 sum_fall = mad(fallk * fallk, clk, sum_fall);
-                if (k == 8u)
-                {
-                    pre_last_z = sum_fall;
-                    pre_last_r = pk.x;
-                }
             }
 
             float t1 = mul_legacy(w_base, lum_val);
@@ -761,7 +743,6 @@ void march_segment(
             float fall0 = saturate(mad(-att0, att0, 1.0f));
             float sum_inv = mul_legacy(w80_lo_sq, rcp(d2_0));
             float sum_fall = (fall0 * fall0) * saturate(10000.0f * d2_0);
-            float cl8 = 0.0f;
 
             [unroll]
             for (uint k = 0u; k < 9u; ++k)
@@ -776,12 +757,6 @@ void march_segment(
                 float clk = saturate(10000.0f * d2k);
                 sum_inv = mad(w80_lo_sq, rcp(d2k), sum_inv);
                 sum_fall = mad(fallk * fallk, clk, sum_fall);
-                if (k == 7u) { cl8 = clk; }
-                if (k == 8u)
-                {
-                    pre_last_z = cl8;
-                    pre_last_r = d2k * inv_r2_16;
-                }
             }
             float t1 = mul_legacy(w_base, lum_val);
             float t2 = mul_legacy(t1, sum_inv);
@@ -813,8 +788,6 @@ void march_segment(
                 sum_inv = mad(w80_lo_sq, rcp(d2k), sum_inv);
                 sum_fall = mad(fallk * fallk, clk, sum_fall);
             }
-            pre_last_z = cap_a.z;
-            pre_last_r = cap_ab.z;
             float t1 = mul_legacy(w_base, lum_val);
             float t2 = mul_legacy(t1, sum_inv);
             integral_w = mul_legacy(t2, sum_fall);
@@ -828,7 +801,6 @@ void march_segment(
             float att = d2 * inv_r2_16;
             float fall = saturate(mad(-att, att, 1.0f));
             float cl = saturate(mul_legacy(10000.0f, d2));
-            pre_last_z = -d0.z;
             float t2 = mul_legacy(rcp(d2), lum_val);
             integral_w = mul_legacy(t2, (fall * fall) * cl);
         }
@@ -856,19 +828,20 @@ void march_segment(
 
     if (is_type_1)
     {
-        float3 v_s0 = float3(p0_x - lh.pos_yxz.y, p0_y - lh.pos_yxz.x, p0_z - lh.pos_yxz.z);
+        // ISA 002580..0025d4 / 005df8..005e4c: uses unclamped seg_t0 (v41,v40,v37) and seg_t1 (v39,v38,v36)
+        float3 v_s0 = float3(seg_t0 * g.ray_dir.x - lh.pos_yxz.y,
+                             seg_t0 * g.ray_dir.y - lh.pos_yxz.x,
+                             mul_legacy(seg_t0, g.ray_dir.z) - lh.pos_yxz.z);
         float3 v_s1 = float3(p1_x - lh.pos_yxz.y, p1_y - lh.pos_yxz.x, p1_z - lh.pos_yxz.z);
-        float inv_s0 = rsqrt(dot(v_s0, v_s0));
-        float inv_s1 = rsqrt(dot(v_s1, v_s1));
-        float3 u_s0 = float3(mul_legacy(inv_s0, v_s0.x), mul_legacy(inv_s0, v_s0.y), mul_legacy(inv_s0, v_s0.z));
-        float3 u_s1 = float3(mul_legacy(inv_s1, v_s1.x), mul_legacy(inv_s1, v_s1.y), mul_legacy(inv_s1, v_s1.z));
-        pre_wt = mad(dot(u_s0, u_s1), asfloat(0xbf4ccccdu), asfloat(0x3f4ccccdu));
+        float d_s0 = sqrt(dot(v_s0, v_s0));
+        float d_s1 = sqrt(dot(v_s1, v_s1));
+        float ratio_w = mul_legacy(d_s0, rcp(d_s0 + d_s1));
+        float ratio_2 = saturate(ratio_w + ratio_w);
+        pre_wt = mad(ratio_2, asfloat(0xbf4ccccdu), asfloat(0x3f4ccccdu));
     }
 
     if (!(steps > 0.0f) || !(proj_t0 < proj_t1))
     {
-        st.last_z = pre_last_z;
-        st.last_r = pre_last_r;
         return;
     }
 
@@ -909,9 +882,11 @@ void march_segment(
     uint w52 = lh.w48_60.y;
     float w56 = asfloat(lh.w48_60.z);
     uint w60 = lh.w48_60.w;
+    float w60_lo = f16tof32(w60 & 65535u);
     uint w64 = lh.w64_76.x;
     uint w76 = lh.w64_76.w;
     uint w80 = lh.w80_92.x;
+    uint w84 = lh.w80_92.y;
     float w88 = asfloat(lh.w80_92.z);
     uint w92 = lh.w80_92.w;
     uint w96 = lh.w96_100.x;
@@ -962,17 +937,18 @@ void march_segment(
         sh_bias_vec = asfloat(g.shadow_buf.Load3(raw_addr(g.shadow_buf_off, sh_entry_off + 92u)));
     }
     float sh_strength_b = (float)(w96 >> 24u);
-    float c1_blend = (float)((w92 >> 9u) & 255u) * asfloat(0x3b808081u);
+    float c1_blend = (float)((w84 >> 9u) & 255u) * asfloat(0x3b808081u);
     float ies_val_const = asfloat(g.ies_tab.Load(raw_addr_g(g.ies_tab_off, light_idx << 3u)));
     float q_off_shift = asfloat(WaveReadLaneFirst(asuint(mul_legacy(asfloat(0x3b808081u), (float)(w64 >> 24u)))));
-    float w112_half = asfloat(WaveReadLaneFirst(asuint(0.5f * f16tof32(w112 & 65535u))));
 
     float3 step_rgb = fog_0;
     float cur_t = proj_t0;
     float3 seg_acc = 0.0f;
     uint did_clamp = 0u;
-    float cur_last_z = pre_last_z;
-    float cur_last_r = pre_last_r;
+    float tail_w = 0.0f;
+    float3 tail_c = 0.0f;
+    float tail_n = 0.0f;
+    float3 tail_p = 0.0f;
 
     uint step_idx = 0u;
     for (;;)
@@ -982,7 +958,7 @@ void march_segment(
         float s1_n = saturate(mul_legacy(sf + 1.0f, inv_steps));
         float w0_n = (s0_n < 1.0f) ? saturate(mul_legacy(s0_n, rcp(mad(weight_warp, 1.0f - s0_n, s0_n)))) : 1.0f;
         float w1_n = (s1_n < 1.0f) ? saturate(mul_legacy(s1_n, rcp(mad(weight_warp, 1.0f - s1_n, s1_n)))) : 1.0f;
-        float step_len = min(mul_legacy(w1_n - w0_n, proj_dt), g.depth_t - cur_t);
+        float step_len = min(mul_legacy(w1_n - w0_n, proj_dt), proj_t1 - cur_t);
         float sample_t = mad(step_len, g.step_jitter_t, cur_t);
         float next_t = step_len + cur_t;
 
@@ -1008,17 +984,21 @@ void march_segment(
                                           : mad(mul_legacy(att_t - 1.0f, one_m_piv), rcp(denom_a), 1.0f));
         float fog_u = exp2(mul_legacy(log2(saturate(mul_legacy(asfloat(0x3983126fu), env_d))), 0.5f));
         float fog_v_hi = saturate(mad(dist_cam, cb128_224.y, cb128_224.z));
-        float3 fog_s0 = g.t0_tex2d_132.SampleLevel(s3, float2(fog_u, 0.375f), 0.0f).xyz;
-        float3 fog_s1 = g.t0_tex2d_132.SampleLevel(s3, float2(fog_u, 0.625f), 0.0f).xyz;
+        float3 fog_s0 = g.t0_tex2d_132.SampleLevel(s1, float2(fog_u, 0.375f), 0.0f).xyz;
+        float3 fog_s1 = g.t0_tex2d_132.SampleLevel(s1, float2(fog_u, 0.625f), 0.0f).xyz;
         float fog_m_val = mad(sub_180, fog_h_k, 1.0f);
         float fog_m_hi = mad(sub_192, fog_v_hi, cb128_180.w);
         float fog_dens = mul_legacy(fog_m_hi, fog_m_val);
+        // ISA 002944..00296c:
+        //   fog_s0_rgb (v71,v70,v69) = global distance fog scattering (only damped by (1-m_fade) in override, never noise-modulated)
+        //   h_box_s0   (v73,v74,v75) = height-fog + local media volume scattering (lerp/add in boxes, noise-modulated)
+        //   box_acc_s1 (v68,v67,v66) = total extinction in RGB (fog_s1 + height_s1 + boxes, noise-modulated)
         float3 fog_s0_rgb = float3(mul_legacy(fog_s0.x, fog_dens), mul_legacy(fog_s0.y, fog_dens), mul_legacy(fog_s0.z, fog_dens));
-        float3 fog_s1_rgb = float3(mul_legacy(fog_s1.z, fog_dens), mul_legacy(fog_s1.y, fog_dens), mul_legacy(fog_s1.x, fog_dens));
+        float3 box_acc_s1 = float3(mul_legacy(fog_s1.x, fog_dens), mul_legacy(fog_s1.y, fog_dens), mul_legacy(fog_s1.z, fog_dens));
         float fog_s0_max = max(fog_s0_rgb.x, max(fog_s0_rgb.y, fog_s0_rgb.z));
         float fog_sc = g.cb150_1152.x * fog_s0_max;
 
-        float3 h_s0 = 0.0f;
+        float3 h_box_s0 = 0.0f;
         float h_m = 0.0f;
         float env_lo = 0.0f;
         float env_hi = 0.0f;
@@ -1046,20 +1026,18 @@ void march_segment(
             {
                 float3 k816 = g.cb150_816;
                 float3 k912 = g.cb150_912;
-                h_s0 = float3(mul_legacy(k816.x, h2_w), mul_legacy(k816.y, h2_w), mul_legacy(k816.z, h2_w));
-                fog_s1_rgb = mad(k912.zyx, h2_w, fog_s1_rgb);
-                h_m = max(h_s0.x, max(h_s0.y, h_s0.z));
+                h_box_s0 = float3(mul_legacy(k816.x, h2_w), mul_legacy(k816.y, h2_w), mul_legacy(k816.z, h2_w));
+                box_acc_s1 = mad(k912, h2_w, box_acc_s1);
+                h_m = max(h_box_s0.x, max(h_box_s0.y, h_box_s0.z));
                 env_lo = g.cb150_720.x * h_m;
                 env_hi = mul_legacy(g.cb150_720.y, h_m);
                 box_dens += h_m;
                 sc_phase_acc = mad(g.cb150_1152.y, h_m, fog_sc);
             }
         }
-        sc_norm_acc = mul_legacy(g.cb150_512.w, box_dens - fog_s0_max);
+        sc_norm_acc = mul_legacy(g.cb150_512.w, h_m);
 
         float grid_w = saturate(mul_legacy(sample_t - g.depth_t_min, g.inv_depth_span));
-        float3 box_base_s0 = fog_s0_rgb;
-        float3 box_acc_s1 = fog_s1_rgb;
         float box_g = 0.0f;
 
         if (grid_w < asfloat(0x3f800001u))
@@ -1136,51 +1114,49 @@ void march_segment(
                             float ns_t = saturate(mad(ns_v, m_ns1, m_ns0));
                             m_w_fin = saturate(mul_legacy(rcp_pos_inf(ns_t), (m_fade - 1.0f) + ns_t));
                         }
-                        if (m_w_fin > 0.0f)
+                        // ISA 002fd8..003138: unconditional (even when m_w_fin == 0 and m_fade > 0,
+                        // override clears background fog and updates box_g indoor/outdoor mask).
+                        float3 mc0 = float3(mul_legacy(m_w_fin, m_col0.x), mul_legacy(m_w_fin, m_col0.y), mul_legacy(m_w_fin, m_col0.z));
+                        float3 mc1 = float3(mul_legacy(m_w_fin, m_col1.x), mul_legacy(m_w_fin, m_col1.y), mul_legacy(m_w_fin, m_col1.z));
+                        float m_mc = max(mc0.x, max(mc0.y, mc0.z));
+                        uint2 m_5_2 = g.media_cb.Load2(raw_addr(g.media_cb_off, (med_base + 5u) * 16u + 8u));
+                        uint m_4_8 = g.media_cb.Load(raw_addr(g.media_cb_off, (med_base + 4u) * 16u + 8u));
+                        float mg0 = mul_legacy(asfloat(0x3d042108u), (float)((m_3_tail.z >> 3u) & 31u));
+                        float mg1 = mul_legacy(asfloat(0x3d042108u), (float)((m_3_tail.z >> 8u) & 31u));
+                        float4 m_e = float4(
+                            mul_legacy(m_mc, f16tof32(m_3_tail.y >> 16u)),
+                            mul_legacy(m_mc, f16tof32(m_5_2.y >> 16u)),
+                            mul_legacy(m_mc, f16tof32(m_5_2.y & 65535u)),
+                            mul_legacy(m_mc, f16tof32(m_4_8 & 65535u)));
+                        if ((m_3_tail.z & 3u) != 0u)
                         {
-                            float3 mc0 = float3(mul_legacy(m_w_fin, m_col0.x), mul_legacy(m_w_fin, m_col0.y), mul_legacy(m_w_fin, m_col0.z));
-                            float3 mc1 = float3(mul_legacy(m_w_fin, m_col1.x), mul_legacy(m_w_fin, m_col1.y), mul_legacy(m_w_fin, m_col1.z));
-                            float m_mc = max(mc0.x, max(mc0.y, mc0.z));
-                            uint2 m_5_2 = g.media_cb.Load2(raw_addr(g.media_cb_off, (med_base + 5u) * 16u + 8u));
-                            uint m_4_8 = g.media_cb.Load(raw_addr(g.media_cb_off, (med_base + 4u) * 16u + 8u));
-                            float mg0 = mul_legacy(asfloat(0x3d042108u), (float)((m_3_tail.z >> 3u) & 31u));
-                            float mg1 = mul_legacy(asfloat(0x3d042108u), (float)((m_3_tail.z >> 8u) & 31u));
-                            float4 m_e = float4(
-                                mul_legacy(m_mc, f16tof32(m_3_tail.y >> 16u)),
-                                mul_legacy(m_mc, f16tof32(m_5_2.y >> 16u)),
-                                mul_legacy(m_mc, f16tof32(m_5_2.y & 65535u)),
-                                mul_legacy(m_mc, f16tof32(m_4_8 & 65535u)));
-                            if ((m_3_tail.z & 3u) != 0u)
-                            {
-                                float om = 1.0f - m_fade;
-                                box_acc_s1 = float3(mad(mc1.z - box_acc_s1.x, m_fade, mul_legacy(om, box_acc_s1.x)),
-                                                    mad(mc1.y - box_acc_s1.y, m_fade, mul_legacy(om, box_acc_s1.y)),
-                                                    mad(mc1.x - box_acc_s1.z, m_fade, mul_legacy(om, box_acc_s1.z)));
-                                box_base_s0 = float3(mad(mc0.x - box_base_s0.x, m_fade, mul_legacy(om, box_base_s0.x)),
-                                                     mad(mc0.y - box_base_s0.y, m_fade, mul_legacy(om, box_base_s0.y)),
-                                                     mad(mc0.z - box_base_s0.z, m_fade, mul_legacy(om, box_base_s0.z)));
-                                h_s0 = float3(mad(mc0.x - h_s0.x, m_fade, mul_legacy(om, h_s0.x)),
-                                              mad(mc0.y - h_s0.y, m_fade, mul_legacy(om, h_s0.y)),
-                                              mad(mc0.z - h_s0.z, m_fade, mul_legacy(om, h_s0.z)));
-                                sc_phase_acc = mad(m_e.x - sc_phase_acc, m_fade, sc_phase_acc);
-                                env_lo = mad(m_e.y - env_lo, m_fade, env_lo);
-                                env_hi = mad(m_e.z - env_hi, m_fade, env_hi);
-                                sc_norm_acc = mad(m_e.w - sc_norm_acc, m_fade, sc_norm_acc);
-                                box_dens = mad(m_mc - box_dens, m_fade, box_dens);
-                            }
-                            else
-                            {
-                                box_acc_s1 += mc1.zyx;
-                                box_base_s0 += mc0;
-                                h_s0 += mc0;
-                                sc_phase_acc += m_e.x;
-                                env_lo += m_e.y;
-                                env_hi += m_e.z;
-                                sc_norm_acc += m_e.w;
-                                box_dens += m_mc;
-                            }
-                            box_g = mad(mad(mg1, box_g - mg0, mg0 - box_g), m_fade, box_g);
+                            float om = 1.0f - m_fade;
+                            fog_s0_rgb = float3(mul_legacy(om, fog_s0_rgb.x),
+                                                mul_legacy(om, fog_s0_rgb.y),
+                                                mul_legacy(om, fog_s0_rgb.z));
+                            h_box_s0 = float3(mad(mc0.x - h_box_s0.x, m_fade, h_box_s0.x),
+                                              mad(mc0.y - h_box_s0.y, m_fade, h_box_s0.y),
+                                              mad(mc0.z - h_box_s0.z, m_fade, h_box_s0.z));
+                            box_acc_s1 = float3(mad(mc1.x - box_acc_s1.x, m_fade, box_acc_s1.x),
+                                                mad(mc1.y - box_acc_s1.y, m_fade, box_acc_s1.y),
+                                                mad(mc1.z - box_acc_s1.z, m_fade, box_acc_s1.z));
+                            sc_phase_acc = mad(m_e.x - sc_phase_acc, m_fade, sc_phase_acc);
+                            env_lo = mad(m_e.y - env_lo, m_fade, env_lo);
+                            env_hi = mad(m_e.z - env_hi, m_fade, env_hi);
+                            sc_norm_acc = mad(m_e.w - sc_norm_acc, m_fade, sc_norm_acc);
+                            box_dens = mad(m_mc - box_dens, m_fade, box_dens);
                         }
+                        else
+                        {
+                            h_box_s0 += mc0;
+                            box_acc_s1 += mc1;
+                            sc_phase_acc += m_e.x;
+                            env_lo += m_e.y;
+                            env_hi += m_e.z;
+                            sc_norm_acc += m_e.w;
+                            box_dens += m_mc;
+                        }
+                        box_g = mad(mad(mg1, box_g - mg0, mg0 - box_g), m_fade, box_g);
                         active_med ^= med_bit;
                         if (active_med == 0u || ++m_guard >= 4096u)
                             break;
@@ -1195,10 +1171,11 @@ void march_segment(
         float env_lo_n = (box_dens > 0.0f) ? mul_legacy(inv_box_dens, env_lo) : env_lo;
         float env_hi_n = (box_dens > 0.0f) ? mul_legacy(inv_box_dens, env_hi) : env_hi;
 
-        float3 fin_s1 = box_acc_s1.zyx;
-        float3 fin_h_s0 = h_s0;
-        float ns_att = saturate(mad(sample_t, g.cb150_496.x, g.cb150_496.y));
-        if (ns_att < 1.0f && (env_lo_n != 0.0f || env_hi_n != 0.0f))
+        float3 fin_s1 = box_acc_s1;
+        float3 fin_h_s0 = h_box_s0;
+        // ISA 0031a4..0031cc: ns_att uses cur_t (v54); both env_lo_n and env_hi_n must be nonzero!
+        float ns_att = saturate(mad(cur_t, g.cb150_496.x, g.cb150_496.y));
+        if (ns_att < 1.0f && env_lo_n != 0.0f && env_hi_n != 0.0f)
         {
             float3 n_dir = g.cb150_512.xyz * sc_norm;
             float2 n_uv_s = g.cb150_488;
@@ -1224,10 +1201,10 @@ void march_segment(
             float ns_s = saturate(mul_legacy(ns_bl, rcp(env_hi_n)));
             float ns_f = mad(-(ns_s * ns_s), mad(-2.0f, ns_s, 3.0f), 1.0f);
             float ns_k = mad(ns_f, ns_att, (ns_s * ns_s) * mad(-2.0f, ns_s, 3.0f));
-            fin_h_s0 = float3(mul_legacy(ns_k, h_s0.x), mul_legacy(ns_k, h_s0.y), mul_legacy(ns_k, h_s0.z));
-            fin_s1 = float3(mul_legacy(ns_k, box_acc_s1.z), mul_legacy(ns_k, box_acc_s1.y), mul_legacy(ns_k, box_acc_s1.x));
+            fin_h_s0 = float3(mul_legacy(ns_k, h_box_s0.x), mul_legacy(ns_k, h_box_s0.y), mul_legacy(ns_k, h_box_s0.z));
+            fin_s1 = float3(mul_legacy(ns_k, box_acc_s1.x), mul_legacy(ns_k, box_acc_s1.y), mul_legacy(ns_k, box_acc_s1.z));
         }
-        float3 fin_s0 = box_base_s0 + fin_h_s0;
+        float3 fin_s0 = fog_s0_rgb + fin_h_s0;
 
         float3 rel_l = float3(lh.pos_yxz.y - cur_z_r, lh.pos_yxz.x - cur_y_r, lh.pos_yxz.z - cur_x_r);
         float d2_l = dot(rel_l, rel_l);
@@ -1316,11 +1293,11 @@ void march_segment(
                         l_fin_dir = float3(mul_legacy(q_off_v.x, inv_ql), mul_legacy(q_off_v.y, inv_ql), mul_legacy(q_off_v.z, inv_ql));
 
                         float fall_d = saturate(mad(-d2_l * l_inv_r2, d2_l * l_inv_r2, 1.0f));
-                        float d_s_w = saturate(mad(d2_l, w88, w56));
-                        float att_0 = mul_legacy(mul_legacy(att_sh, d_s_w), (ies_val_const >= dist_dot) ? 1.0f : 0.0f);
+                        float d_s_w = saturate(mad(d2_l, w60_lo, w56));
+                        float att_0 = mul_legacy(mul_legacy(mul_legacy(w88, att_sh), d_s_w), (ies_val_const >= dist_dot) ? 1.0f : 0.0f);
                         att_0 = mul_legacy(att_0, fall_d * fall_d);
 
-                        float cone_dot = dot(-ldir_w, dir_n);
+                        float cone_dot = saturate(dot(-ldir_w, dir_n));
                         float ang_s = saturate(mad(cone_dot, f16tof32(lh.w28 & 65535u), f16tof32(lh.w28 >> 16u)));
                         float cone_q = mad(ang_s * ang_s * ang_s * ang_s, mad(-2.0f, ang_s * ang_s, 3.0f), ang_s - ang_s * ang_s);
                         float inv_q = rcp(q_l2 + w80_lo_sq);
@@ -1374,8 +1351,8 @@ void march_segment(
                     else if (!has_shape)
                     {
                         float fall_p = saturate(mad(-d2_l * l_inv_r2, d2_l * l_inv_r2, 1.0f));
-                        float d_p_w = saturate(mad(d2_l, w88, w56));
-                        final_att = mul_legacy(mul_legacy(mul_legacy(mul_legacy(att_sh, w80_lo_sq), fall_p * fall_p), d_p_w), rcp(d2_l));
+                        float d_p_w = saturate(mad(d2_l, w60_lo, w56));
+                        final_att = mul_legacy(mul_legacy(mul_legacy(mul_legacy(mul_legacy(w88, att_sh), w80_lo_sq), fall_p * fall_p), d_p_w), rcp(d2_l));
                         float3 cube_d = float3(
                             mad(side_u.z, dir_n.z, mad(side_u.y, dir_n.y, side_u.x * dir_n.x)),
                             mad(-up_u_w.z, dir_n.z, mad(-up_u_w.y, dir_n.y, -up_u_w.x * dir_n.x)),
@@ -1400,8 +1377,8 @@ void march_segment(
                         cb_mix_d2 = cp2;
                         float inv_cp = rsqrt(cp2);
                         float fall_c = saturate(mad(-cp2 * l_inv_r2, cp2 * l_inv_r2, 1.0f));
-                        float d_c_w = saturate(mad(cp2, w88, w56));
-                        final_att = mul_legacy(mul_legacy(mul_legacy(mul_legacy(att_sh, fall_c * fall_c), d_c_w), w80_lo_sq), rcp(cp2));
+                        float d_c_w = saturate(mad(cp2, w60_lo, w56));
+                        final_att = mul_legacy(mul_legacy(mul_legacy(mul_legacy(mul_legacy(w88, att_sh), fall_c * fall_c), d_c_w), w80_lo_sq), rcp(cp2));
                         l_fin_dir = float3(mul_legacy(cp.x, inv_cp), mul_legacy(cp.y, inv_cp), mul_legacy(cp.z, inv_cp));
                         float c_bias = mul_legacy(asfloat(0x3b808081u), (float)(w48 >> 24u));
                         float3 cb_v = mad(c_bias, (lh.pos_yxz.yxz - (sample_cam_r + cp)), cp);
@@ -1425,7 +1402,7 @@ void march_segment(
                         if (dot_ld < 0.0f)
                         {
                             float fall_s = saturate(mad(-d2_l * l_inv_r2, d2_l * l_inv_r2, 1.0f));
-                            float d_s_w = saturate(mad(d2_l, w88, w56));
+                            float d_s_w = saturate(mad(d2_l, w60_lo, w56));
                             float q_hx = w44_lo;
                             float q_hy = w44_hi;
                             float d_s = dot(-rel_l, side_u);
@@ -1436,7 +1413,7 @@ void march_segment(
                             float3 b_hy_v = -rel_l - d_u * up_u_w - (neg_s ? q_hy : -q_hy) * side_u;
                             float sh_dot_u = dot(up_u_w, normalize(b_u0));
                             float cy = saturate(mad(neg_u ? -sh_dot_u : sh_dot_u, f16tof32(lh.w28 & 65535u), f16tof32(lh.w28 >> 16u)));
-                            float cy_w = mul_legacy(mul_legacy(att_sh, d_s_w), mad(-2.0f, cy, 3.0f));
+                            float cy_w = mul_legacy(mul_legacy(mul_legacy(w88, att_sh), d_s_w), mad(-2.0f, cy, 3.0f));
                             float3 b_hv_n = normalize(b_hy_v);
                             float sh_dot_s = dot(side_u, b_hv_n);
                             float cx = saturate(mad(neg_s ? -sh_dot_s : sh_dot_s, f16tof32(lh.w32_44.z & 65535u), f16tof32(lh.w32_44.z >> 16u)));
@@ -1526,9 +1503,9 @@ void march_segment(
         float3 sigma_t = float3(max(1e-6f, fin_s1.x), max(1e-6f, fin_s1.y), max(1e-6f, fin_s1.z));
         float3 inv_sig = rcp(sigma_t);
 
-        if (cur_t < g.depth_t && g.depth_t < next_t)
+        if (cur_t < g.front_depth && g.front_depth < next_t)
         {
-            float dt_d = g.depth_t - cur_t;
+            float dt_d = g.front_depth - cur_t;
             float3 tr_d = exp2(dt_d * asfloat(0xbfb8aa3bu) * fin_s1);
             float3 acc_d = float3(mul_legacy(1.0f - tr_d.x, sc_ext.x),
                                   mul_legacy(1.0f - tr_d.y, sc_ext.y),
@@ -1555,72 +1532,65 @@ void march_segment(
         step_rgb = float3(mul_legacy(tr.x, step_rgb.x),
                           mul_legacy(tr.y, step_rgb.y),
                           mul_legacy(tr.z, step_rgb.z));
-        cur_last_z = col_out.x;
         float w_max = max(step_int.x, max(step_int.y, step_int.z));
 
+        // ISA 004bdc..004c40: v64=cur_y_r (* s8..s10 = l_tail_a.xyz), v63=cur_z_r (* s12..s14 = l_tail_b.xyz), v62=cur_x_r (* s24..s26 = l_tail_c.xyz)
         float3 px_world;
-        px_world.x = l_tail_a.w + mad(l_tail_c.x, cur_y_r, mad(l_tail_b.x, cur_x_r, l_tail_a.x * cur_z_r));
-        px_world.y = l_tail_b.w + mad(l_tail_c.y, cur_y_r, mad(l_tail_b.y, cur_x_r, l_tail_a.y * cur_z_r));
-        px_world.z = l_tail_c.w + mad(l_tail_c.z, cur_y_r, mad(l_tail_b.z, cur_x_r, l_tail_a.z * cur_z_r));
+        px_world.x = l_tail_a.w + mad(l_tail_c.x, cur_x_r, mad(l_tail_b.x, cur_z_r, l_tail_a.x * cur_y_r));
+        px_world.y = l_tail_b.w + mad(l_tail_c.y, cur_x_r, mad(l_tail_b.y, cur_z_r, l_tail_a.y * cur_y_r));
+        px_world.z = l_tail_c.w + mad(l_tail_c.z, cur_x_r, mad(l_tail_b.z, cur_z_r, l_tail_a.z * cur_y_r));
 
-        st.tail_acc[0] += w_max;
-        st.tail_acc[1] = mad(w_max, cur_z_r, st.tail_acc[1]);
-        st.tail_acc[2] = mad(w_max, cur_y_r, st.tail_acc[2]);
-        st.tail_acc[3] = mad(w_max, cur_x_r, st.tail_acc[3]);
-        st.tail_acc[4] += 1.0f;
-        st.tail_acc[5] = mad(w_max, px_world.z, st.tail_acc[5]);
-        st.tail_acc[6] = mad(w_max, px_world.x, st.tail_acc[6]);
-        st.tail_acc[7] = mad(w_max, px_world.y, st.tail_acc[7]);
+        tail_w += w_max;
+        tail_c = mad(w_max, float3(cur_z_r, cur_y_r, cur_x_r), tail_c);
+        tail_n += 1.0f;
+        tail_p = mad(w_max, px_world, tail_p);
 
-        float next_last_r = mul_legacy(om_tr.y, sc_ext.y) * inv_sig.y;
         if (g.is_mod3)
         {
             float3 vis_w = col_out * global_dens;
             if (vis_w.x > 1e-4f || vis_w.y > 1e-4f || vis_w.z > 1e-4f)
             {
-                float slice_f = mul_legacy(g.cb126_592.x, log2(mad(saturate(mul_legacy(cur_t, g.cb126_576_rcp)), g.cb126_592.y, 1.0f)));
+                // ISA 004ce4 / 0084dc: 68.0f (0x42880000) * cb126_592.x * log2(...)
+                float slice_f = mul_legacy(mul_legacy(68.0f, g.cb126_592.x),
+                                           log2(mad(saturate(mul_legacy(cur_t, g.cb126_576_rcp)), g.cb126_592.y, 1.0f)));
                 int sl_i = (int)slice_f;
                 float4 prev_3d = g.rw3d.Load(int3(g.out3_coord.x, g.out3_coord.y, sl_i));
                 st.min_slice = max(st.min_slice, (uint)sl_i);
                 st.max_slice = min(st.max_slice, (uint)sl_i);
                 float3 sum_3d = prev_3d.xyz + col_out;
                 g.rw3d[uint3(g.out3_coord.x, g.out3_coord.y, (uint)sl_i)] = float4(sum_3d, prev_3d.w);
-                next_last_r = sum_3d.z;
             }
         }
-        cur_last_r = next_last_r;
 
         step_idx++;
-        if (next_t >= g.depth_t || (float)step_idx >= steps)
+        if (next_t >= proj_t1 || (float)step_idx >= steps)
             break;
         cur_t = next_t;
     }
 
-    if (st.tail_acc[0] > 0.0f && st.tail_acc[4] > 0.0f)
+    if (tail_w > 0.0f && tail_n > 0.0f)
     {
-        float inv_wsum = rcp(st.tail_acc[0]);
-        float3 avg_c = float3(mul_legacy(st.tail_acc[1], inv_wsum),
-                              mul_legacy(st.tail_acc[2], inv_wsum),
-                              mul_legacy(st.tail_acc[3], inv_wsum));
-        float3 avg_p = float3(mul_legacy(st.tail_acc[6], inv_wsum),
-                              mul_legacy(st.tail_acc[7], inv_wsum),
-                              mul_legacy(st.tail_acc[5], inv_wsum));
+        float inv_wsum = rcp(tail_w);
+        float3 avg_c = float3(mul_legacy(tail_c.x, inv_wsum),
+                              mul_legacy(tail_c.y, inv_wsum),
+                              mul_legacy(tail_c.z, inv_wsum));
+        float3 avg_p = float3(mul_legacy(tail_p.x, inv_wsum),
+                              mul_legacy(tail_p.y, inv_wsum),
+                              mul_legacy(tail_p.z, inv_wsum));
         float d_f = mad(-g.cam_fwd.z, avg_c.z, mad(-g.cam_fwd.y, avg_c.x, -g.cam_fwd.x * avg_c.y));
         float4 clip_p = mad(g.vp_c0, avg_p.x, mad(g.vp_c1, avg_p.y, mad(g.vp_c2, avg_p.z, g.vp_c3)));
         float inv_cw = rcp(clip_p.w);
         float2 ndc_xy = float2(mul_legacy(clip_p.x, inv_cw), mul_legacy(clip_p.y, inv_cw));
-        float dw = mul_legacy(st.tail_acc[0], rcp(st.tail_acc[4]));
-        st.col_a.w = mad(st.tail_acc[0], rcp(st.tail_acc[4]), st.col_a.w);
+        float dw = mul_legacy(tail_w, rcp(tail_n));
+        st.col_a.w += dw;
         st.col_a.x = mad(mad(0.5f, ndc_xy.x, g.out_off_f.x), dw, st.col_a.x);
         st.col_a.y = mad(mad(-0.5f, ndc_xy.y, g.out_off_f.y), dw, st.col_a.y);
         st.col_a.z = mad(d_f, dw, st.col_a.z);
     }
 
-    if (did_clamp == 0u && g.depth_valid && proj_t1 <= g.depth_t)
+    if (did_clamp == 0u && g.depth_valid && proj_t1 <= g.front_depth)
         st.out1_rgb += seg_acc;
     st.col_b_rgb += seg_acc;
-    st.last_z = cur_last_z;
-    st.last_r = cur_last_r;
 }
 
 [WaveSize(32)]
@@ -1669,7 +1639,9 @@ void main(uint3 gid3 : SV_GroupID, uint lane_id : SV_GroupIndex)
     Texture2D<float4> t1_tex16_2 = ResourceDescriptorHeap[min(t1_16.z, NULL_SLOT)];
     Texture2D<float4> t1_tex16_3 = ResourceDescriptorHeap[min(t1_16.w, NULL_SLOT)];
 
-    uint jitter_mode = (uint)t1_tex16_0.Load(int3(out_px.x, out_px.y, 0)).x;
+    float2 t1_16_0_xy = t1_tex16_0.Load(int3(out_px.x, out_px.y, 0)).xy;
+    uint jitter_mode = (uint)t1_16_0_xy.x;
+    g.pixel_depth = t1_16_0_xy.y;
     uint px2_x = out_px.x << 1u;
     uint px2_y = out_px.y << 1u;
     uint jx = ((jitter_mode == 1u) || (jitter_mode == 2u)) ? (px2_x | 1u) : px2_x;
@@ -1698,7 +1670,9 @@ void main(uint3 gid3 : SV_GroupID, uint lane_id : SV_GroupIndex)
     Texture2DArray<float4> t0_arr300 = ResourceDescriptorHeap[min(table_lists.Load(t0_base + 300u), NULL_SLOT)];
     float dither_v = t0_arr300.Load(int4(jx & 63u, jy & 63u, 0, 0)).x;
 
-    int depth_flag_i = asint(t1_tex16_3.Load(int3(out_px.x, out_px.y, 0)).x);
+    float front_depth_f = t1_tex16_3.Load(int3(out_px.x, out_px.y, 0)).x;
+    g.front_depth = front_depth_f;
+    g.depth_valid = (asuint(front_depth_f) != 0xffffffffu);
     float fog_w_s = t1_tex16_1.Load(int3(out_px.x, out_px.y, 0)).x;
     float fog_d_s = t1_tex16_2.Load(int3(out_px.x, out_px.y, 0)).x;
 
@@ -1725,9 +1699,8 @@ void main(uint3 gid3 : SV_GroupID, uint lane_id : SV_GroupIndex)
     g.neg_ray_x = -g.ray_dir.x;
     g.neg_ray_y = -g.ray_dir.y;
 
-    g.depth_t = max(min(depth_s, cb125_48.y), min(max(depth_s, cb125_48.y), media_t_max));
-    g.inv_depth_span = rcp(g.depth_t - g.depth_t_min);
-    g.depth_valid = (depth_flag_i != -1);
+    float grid_depth_max = max(min(depth_s, cb125_48.y), min(max(depth_s, cb125_48.y), media_t_max));
+    g.inv_depth_span = rcp(grid_depth_max - g.depth_t_min);
 
     uint cb330_off;
     ByteAddressBuffer cb330 = open_raw((int)table_lists.Load(t0_base + 36u), cb330_off);
@@ -1787,7 +1760,8 @@ void main(uint3 gid3 : SV_GroupID, uint lane_id : SV_GroupIndex)
     g.fog_min_inv_d = max(1e-4f, mul_legacy(cb24_0.x, fog_w_s));
     g.fog_d_s = fog_d_s;
     g.out_off_f = float2(0.5f - g.screen_uv.x, 0.5f - g.screen_uv.y);
-    g.is_mod3 = (((g.out3_coord.x % 3u) | (g.out3_coord.y % 3u)) == 0u);
+    // ISA 004b54, 00834c, 00868c: tests out_px (v0, v1) % 3 == 0, NOT out3_coord!
+    g.is_mod3 = (((out_px.x % 3u) | (out_px.y % 3u)) == 0u);
 
     uint cell_x = (uint)mul_legacy((float)grid_dims.x, g.screen_uv.x);
     uint cell_y = (uint)mul_legacy((float)grid_dims.y, g.screen_uv.y);
@@ -1803,9 +1777,6 @@ void main(uint3 gid3 : SV_GroupID, uint lane_id : SV_GroupIndex)
     st.col_a = float4(0.0f, 0.0f, 0.0f, asfloat(0x322bcc77u));
     st.col_b_rgb = 0.0f;
     st.max_slice = 68u;
-    st.last_z = 0.0f;
-    st.last_r = 0.0f;
-    [unroll] for (uint ti = 0u; ti < 8u; ++ti) st.tail_acc[ti] = 0.0f;
 
     for (uint chunk_idx = 0u; chunk_idx < 12u; ++chunk_idx)
     {
@@ -1863,7 +1834,7 @@ void main(uint3 gid3 : SV_GroupID, uint lane_id : SV_GroupIndex)
 
             if (is_type_1)
             {
-                intersect_shape1(g, lh, ldir_w, r_max, f16tof32(lh.w132 & 65535u), t0_a, t1_a, t0_b, t1_b);
+                intersect_shape1(g, lh, ldir_w, r_max, t0_a, t1_a, t0_b, t1_b);
             }
             else if (shape == 2u)
             {
@@ -1871,13 +1842,14 @@ void main(uint3 gid3 : SV_GroupID, uint lane_id : SV_GroupIndex)
             }
             else if (shape == 3u)
             {
-                intersect_shape3(g, lh, ldir_w, r_max, f16tof32(lh.w132 & 65535u), st.last_z, t0_a, t1_a);
+                intersect_shape3(g, lh, ldir_w, r_max, t0_a, t1_a);
             }
             else
             {
-                float3 p_neg = float3(-lh.pos_yxz.y, -lh.pos_yxz.x, -lh.pos_yxz.z);
-                float o_dot_d = dot(p_neg, g.ray_dir);
-                float disc = mad(r_max, r_max, mad(o_dot_d, o_dot_d, -dot(p_neg, p_neg)));
+                // ISA 000ef8..000f4c: +dot(pos, ray_dir) +/- sqrt(disc)
+                float3 p_pos = float3(lh.pos_yxz.y, lh.pos_yxz.x, lh.pos_yxz.z);
+                float o_dot_d = dot(p_pos, g.ray_dir);
+                float disc = mad(r_max, r_max, mad(o_dot_d, o_dot_d, -dot(p_pos, p_pos)));
                 if (0.0f <= disc)
                 {
                     float sq = sqrt(disc);
@@ -1910,8 +1882,6 @@ void main(uint3 gid3 : SV_GroupID, uint lane_id : SV_GroupIndex)
                     }
                 }
             }
-
-            [unroll] for (uint tk = 0u; tk < 8u; ++tk) st.tail_acc[tk] = 0.0f;
 
             [loop]
             for (uint seg = 0u; seg < 2u; ++seg)
