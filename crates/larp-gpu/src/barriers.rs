@@ -1279,6 +1279,20 @@ impl Read {
         discard
     }
 
+    fn discarded_copies(&self) -> impl Iterator<Item = usize> + '_ {
+        self.statements()
+            .filter_map(|(at, texture, _)| texture.discards_contents().then_some(at))
+    }
+
+    /// Coalesces consecutive twin copy entries of the same direction and
+    /// resource whose subresource ranges form adjacent or duplicate rectangles
+    /// (e.g. a 6-slice or 3-slice shadow depth array leaving UNORDERED_ACCESS
+    /// one slice per barrier entry -> one whole/ranged copy with 2 barriers
+    /// instead of 12 barriers and 6 `CopyTextureRegion`s).
+    fn coalesce_twins(&mut self) {
+        coalesce_twin_runs(&mut self.twins, |at| self.copies[at].shape());
+    }
+
     fn keep(&mut self, g: Global) {
         self.orders_indirect |= g.orders_indirect();
         self.kept.push(g);
@@ -2070,6 +2084,81 @@ fn adjacent_range(a: [u32; 6], b: [u32; 6]) -> Option<[u32; 6]> {
     extended.then_some(joined)
 }
 
+/// Normalizes a single-plane flat subresource index (`sub[1] == 0` and not
+/// `WHOLE`) into an explicit `[mip, 1, slice, 1, 0, 1]` range so consecutive
+/// single-slice barriers merge cleanly into one slice run (and upgrade to
+/// `WHOLE` when all mips and slices of a single-plane texture are covered).
+fn expand_twin_sub(sub: [u32; 6], [mips, slices, planes]: [u32; 3]) -> Option<[u32; 6]> {
+    if planes != 1 || mips == 0 || slices == 0 {
+        return None;
+    }
+    if sub == WHOLE {
+        return Some([0, mips, 0, slices, 0, 1]);
+    }
+    if sub[1] == 0 {
+        let flat = sub[0];
+        let slice = flat / mips;
+        if slice >= slices {
+            return None;
+        }
+        return Some([flat % mips, 1, slice, 1, 0, 1]);
+    }
+    if sub[4] == 0 && sub[5] == 1 && sub[1] != 0 && sub[3] != 0 {
+        let end_m = sub[0].checked_add(sub[1])?;
+        let end_s = sub[2].checked_add(sub[3])?;
+        if end_m <= mips && end_s <= slices {
+            return Some(sub);
+        }
+    }
+    None
+}
+
+fn coalesce_twin_runs<T>(
+    twins: &mut Vec<(bool, usize, T, [u32; 6])>,
+    shape_of: impl Fn(usize) -> [u32; 3],
+) {
+    if twins.len() < 2 {
+        return;
+    }
+    let mut write = 0usize;
+    for read in 0..twins.len() {
+        let (dir, at, _, sub) = &twins[read];
+        let (dir, at, sub) = (*dir, *at, *sub);
+        if write > 0 && twins[write - 1].0 == dir && twins[write - 1].1 == at {
+            let prev = twins[write - 1].3;
+            if prev == sub || prev == WHOLE {
+                continue;
+            }
+            if sub == WHOLE {
+                twins[write - 1].3 = WHOLE;
+                continue;
+            }
+            let shape = shape_of(at);
+            if let (Some(a), Some(b)) = (expand_twin_sub(prev, shape), expand_twin_sub(sub, shape)) {
+                let merged = if a == b {
+                    Some(a)
+                } else {
+                    adjacent_range(a, b).or_else(|| adjacent_range(b, a))
+                };
+                if let Some(joined) = merged {
+                    let [mips, slices, planes] = shape;
+                    twins[write - 1].3 = if planes == 1 && joined == [0, mips, 0, slices, 0, 1] {
+                        WHOLE
+                    } else {
+                        joined
+                    };
+                    continue;
+                }
+            }
+        }
+        if write != read {
+            twins.swap(write, read);
+        }
+        write += 1;
+    }
+    twins.truncate(write);
+}
+
 fn transition_runs(textures: &[Texture], enabled: bool) -> std::borrow::Cow<'_, [Texture]> {
     use std::borrow::Cow;
     if !enabled {
@@ -2342,10 +2431,25 @@ pub(crate) fn title_groups(list: &HostList, count: u32, groups: *const u8) -> bo
         let invalidates_twin = read.publish_layouts(|at, sub, layout, written| {
             list.stated(&read.copies[at], sub, layout, written);
         });
-        if invalidates_twin {
-            list.invalidate_twin_contents();
-        }
+        let invalidate_discarded = |read: &Read| {
+            if !invalidates_twin {
+                return;
+            }
+            if crate::host::twin_versioning() {
+                let mut prev = usize::MAX;
+                for at in read.discarded_copies() {
+                    if at != prev {
+                        list.invalidate_twin_for(read.copies[at].texture.as_raw() as usize);
+                        prev = at;
+                    }
+                }
+            } else {
+                list.invalidate_twin_contents();
+            }
+        };
+        invalidate_discarded(read);
         if !read.twins.is_empty() {
+            read.coalesce_twins();
             list.flush_pending_barriers();
         }
         for (_, at, twin, sub) in read.twins.iter().filter(|t| !t.0) {
@@ -2379,9 +2483,7 @@ pub(crate) fn title_groups(list: &HostList, count: u32, groups: *const u8) -> bo
             #[cfg(feature = "diagnostics")]
             recorded(list, stats::SITE_TITLE);
         }
-        if invalidates_twin {
-            list.invalidate_twin_contents();
-        }
+        invalidate_discarded(read);
         for (_, at, twin, sub) in read.twins.iter().filter(|t| t.0) {
             list.twin_in(&read.copies[*at], twin, *sub);
         }
@@ -3387,6 +3489,36 @@ mod tests {
         assert!(Texture { flags: BARRIER_FLAG_DISCARD, ..barrier }.discards_contents());
         assert!(Texture { layout: [LAYOUT_UNDEFINED, LAYOUT_COMMON], ..barrier }.discards_contents());
         assert!(Texture { layout: [LAYOUT_COMMON, LAYOUT_UNDEFINED], ..barrier }.discards_contents());
+    }
+
+    #[test]
+    fn coalesce_twin_runs_merges_per_slice_shadow_array_barriers_into_whole_copy() {
+        // 6-slice R16_TYPELESS shadow array transitioning slices 0..6 via flat indices -> WHOLE.
+        let mut twins: Vec<(bool, usize, (), [u32; 6])> = (0..6)
+            .map(|slice| (false, 0, (), [slice, 0, 0, 0, 0, 0]))
+            .collect();
+        coalesce_twin_runs(&mut twins, |_| [1, 6, 1]);
+        assert_eq!(twins, vec![(false, 0, (), WHOLE)]);
+
+        // Partial contiguous slice run (slices 1..3 of 6) merges into one slice range, leaving
+        // different resources and opposite directions untouched.
+        let mut mixed = vec![
+            (false, 0, (), [0, 1, 1, 1, 0, 1]),
+            (false, 0, (), [0, 1, 2, 1, 0, 1]),
+            (true, 0, (), [0, 1, 0, 1, 0, 1]),
+            (false, 1, (), [0, 0, 0, 0, 0, 0]),
+            (false, 1, (), [1, 0, 0, 0, 0, 0]),
+            (false, 1, (), [2, 0, 0, 0, 0, 0]),
+        ];
+        coalesce_twin_runs(&mut mixed, |at| if at == 0 { [1, 6, 1] } else { [1, 3, 1] });
+        assert_eq!(
+            mixed,
+            vec![
+                (false, 0, (), [0, 1, 1, 2, 0, 1]),
+                (true, 0, (), [0, 1, 0, 1, 0, 1]),
+                (false, 1, (), WHOLE),
+            ]
+        );
     }
 
     #[test]

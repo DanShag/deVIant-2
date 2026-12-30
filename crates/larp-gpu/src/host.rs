@@ -6220,6 +6220,189 @@ float plane(float4 p : SV_Position) : SV_Depth {
     return twin.Load(int4(int2(p.xy), 0, 0));
 }
 "#;
+/// Direct compute copy of a split depth-stencil texture's stencil plane
+/// (`X32_TYPELESS_G8X24_UINT` / `X24_TYPELESS_G8_UINT`, stencil in `.y`) into
+/// its `R8_UINT` colour twin UAV without staging through `twin.through`.
+const STENCIL_TWIN_IN_CS: &str = r#"
+#define RS "RootConstants(num32BitConstants=2, b0), DescriptorTable(SRV(t0), UAV(u0))"
+cbuffer Size : register(b0) { uint width; uint height; };
+Texture2DArray<uint2> stencil_in : register(t0);
+RWTexture2DArray<uint> twin_out : register(u0);
+[RootSignature(RS)]
+[numthreads(8, 8, 1)]
+void copy_stencil(uint3 at : SV_DispatchThreadID) {
+    if (at.x >= width || at.y >= height) return;
+    twin_out[uint3(at.xy, 0)] = stencil_in.Load(int4(int2(at.xy), 0, 0)).y;
+}
+"#;
+
+struct StencilCopyPass {
+    root: ID3D12RootSignature,
+    pipeline: ID3D12PipelineState,
+    views: ID3D12DescriptorHeap,
+    cpu: usize,
+    gpu: u64,
+    step: u32,
+    next: AtomicU32,
+}
+// SAFETY: D3D12 objects are free-threaded; descriptor ring advances atomically.
+unsafe impl Send for StencilCopyPass {}
+unsafe impl Sync for StencilCopyPass {}
+
+const STENCIL_COPY_PAIRS: u32 = 256;
+
+fn stencil_copy_pass() -> Option<&'static StencilCopyPass> {
+    static PASS: OnceLock<Option<StencilCopyPass>> = OnceLock::new();
+    PASS.get_or_init(|| {
+        let host = host()?;
+        let code = compile(STENCIL_TWIN_IN_CS, windows::core::s!("copy_stencil"), windows::core::s!("cs_5_1")).ok()?;
+        let kind = D3D12_DESCRIPTOR_HEAP_TYPE_CBV_SRV_UAV;
+        // SAFETY: plain root signature, compute PSO, and shader-visible heap creation.
+        unsafe {
+            let root: ID3D12RootSignature = host.device.CreateRootSignature(0, &code).ok()?;
+            let desc = D3D12_COMPUTE_PIPELINE_STATE_DESC {
+                pRootSignature: std::mem::transmute_copy(&root),
+                CS: D3D12_SHADER_BYTECODE {
+                    pShaderBytecode: code.as_ptr().cast(),
+                    BytecodeLength: code.len(),
+                },
+                ..Default::default()
+            };
+            let pipeline: ID3D12PipelineState = host.device.CreateComputePipelineState(&desc).ok()?;
+            let views: ID3D12DescriptorHeap = host
+                .device
+                .CreateDescriptorHeap(&D3D12_DESCRIPTOR_HEAP_DESC {
+                    Type: kind,
+                    NumDescriptors: STENCIL_COPY_PAIRS * 2,
+                    Flags: D3D12_DESCRIPTOR_HEAP_FLAG_SHADER_VISIBLE,
+                    NodeMask: 0,
+                })
+                .ok()?;
+            Some(StencilCopyPass {
+                root,
+                pipeline,
+                cpu: views.GetCPUDescriptorHandleForHeapStart().ptr,
+                gpu: views.GetGPUDescriptorHandleForHeapStart().ptr,
+                step: host.device.GetDescriptorHandleIncrementSize(kind),
+                views,
+                next: AtomicU32::new(0),
+            })
+        }
+    })
+    .as_ref()
+}
+
+/// Copies the stencil plane of `depth` (`R32G8X24_TYPELESS` = 19 or
+/// `R24G8_TYPELESS` = 44) directly into `twin.colour` (`R8_UINT` / `R8_TYPELESS`)
+/// via a compute shader, replacing the 2-pass `twin.through` staging copy on
+/// `twin_in`. Returns `false` to fall back to `record_twin_copy` if format,
+/// dimensions, or pass creation do not match.
+fn record_stencil_twin_in_compute(
+    list: &ID3D12GraphicsCommandList,
+    depth: &crate::resource::HostTexture,
+    twin: &crate::resource::Twin,
+    sub: [u32; 6],
+) -> bool {
+    let (Some(host), Some(pass)) = (host(), stencil_copy_pass()) else {
+        return false;
+    };
+    let [mips, slices, _] = depth.shape();
+    let Some(range) = plane_range(sub, [mips, slices, 2]) else {
+        return false;
+    };
+    // SAFETY: live D3D12 textures.
+    let (of, twin_desc) = unsafe { (depth.texture.GetDesc(), twin.colour.texture.GetDesc()) };
+    let stencil_srv_fmt = match of.Format.0 {
+        19 => DXGI_FORMAT(22), // DXGI_FORMAT_X32_TYPELESS_G8X24_UINT
+        44 => DXGI_FORMAT(47), // DXGI_FORMAT_X24_TYPELESS_G8_UINT
+        _ => return false,
+    };
+    let twin_uav_fmt = match twin_desc.Format.0 {
+        60 | 62 => DXGI_FORMAT(62), // R8_TYPELESS | R8_UINT -> R8_UINT
+        _ => return false,
+    };
+    if of.Dimension != D3D12_RESOURCE_DIMENSION_TEXTURE2D
+        || of.SampleDesc.Count != 1
+        || twin_desc.Dimension != D3D12_RESOURCE_DIMENSION_TEXTURE2D
+    {
+        return false;
+    }
+    crate::resource::TWINS[3].fetch_add(1, Ordering::Relaxed);
+    if twin.has_plane() {
+        crate::resource::PLANES[1].fetch_add(1, Ordering::Relaxed);
+    }
+    // SAFETY: `depth` is in `LAYOUT_COMMON` (enhanced barrier before `twin_in`
+    // transitioned it for UNORDERED_ACCESS->COMMON, which permits SRV read),
+    // and `twin.colour` rests in `UNORDERED_ACCESS`. `pass` lives for process.
+    unsafe {
+        list.SetDescriptorHeaps(&[Some(pass.views.clone())]);
+        list.SetComputeRootSignature(&pass.root);
+        list.SetPipelineState(&pass.pipeline);
+    }
+    for slice in range[2]..range[2] + range[3] {
+        for mip in range[0]..range[0] + range[1] {
+            let pair = pass.next.fetch_add(1, Ordering::Relaxed) % STENCIL_COPY_PAIRS;
+            let base = (pair * 2 * pass.step) as usize;
+            let cpu_srv = D3D12_CPU_DESCRIPTOR_HANDLE { ptr: pass.cpu + base };
+            let cpu_uav = D3D12_CPU_DESCRIPTOR_HANDLE { ptr: pass.cpu + base + pass.step as usize };
+            let gpu_table = D3D12_GPU_DESCRIPTOR_HANDLE { ptr: pass.gpu + base as u64 };
+            let srv = D3D12_SHADER_RESOURCE_VIEW_DESC {
+                Format: stencil_srv_fmt,
+                ViewDimension: D3D12_SRV_DIMENSION_TEXTURE2DARRAY,
+                Shader4ComponentMapping: D3D12_DEFAULT_SHADER_4_COMPONENT_MAPPING,
+                Anonymous: D3D12_SHADER_RESOURCE_VIEW_DESC_0 {
+                    Texture2DArray: D3D12_TEX2D_ARRAY_SRV {
+                        MostDetailedMip: mip,
+                        MipLevels: 1,
+                        FirstArraySlice: slice,
+                        ArraySize: 1,
+                        PlaneSlice: 1,
+                        ResourceMinLODClamp: 0.0,
+                    },
+                },
+            };
+            let uav = D3D12_UNORDERED_ACCESS_VIEW_DESC {
+                Format: twin_uav_fmt,
+                ViewDimension: D3D12_UAV_DIMENSION_TEXTURE2DARRAY,
+                Anonymous: D3D12_UNORDERED_ACCESS_VIEW_DESC_0 {
+                    Texture2DArray: D3D12_TEX2D_ARRAY_UAV {
+                        MipSlice: mip,
+                        FirstArraySlice: slice,
+                        ArraySize: 1,
+                        PlaneSlice: 0,
+                    },
+                },
+            };
+            let w = (of.Width >> mip).max(1) as u32;
+            let h = (of.Height >> mip).max(1);
+            let words = [w, h];
+            // SAFETY: open list, live resources, valid ring descriptor slots.
+            unsafe {
+                host.device.CreateShaderResourceView(&depth.texture, Some(&srv), cpu_srv);
+                host.device.CreateUnorderedAccessView(&twin.colour.texture, None, Some(&uav), cpu_uav);
+                list.SetComputeRoot32BitConstants(0, 2, words.as_ptr().cast(), 0);
+                list.SetComputeRootDescriptorTable(1, gpu_table);
+                list.Dispatch(w.div_ceil(8), h.div_ceil(8), 1);
+            }
+        }
+    }
+    // Order the compute UAV writes to `twin.colour` ahead of subsequent title shaders.
+    let uav_barrier = D3D12_RESOURCE_BARRIER {
+        Type: D3D12_RESOURCE_BARRIER_TYPE_UAV,
+        Flags: D3D12_RESOURCE_BARRIER_FLAG_NONE,
+        Anonymous: D3D12_RESOURCE_BARRIER_0 {
+            UAV: std::mem::ManuallyDrop::new(D3D12_RESOURCE_UAV_BARRIER {
+                pResource: std::mem::ManuallyDrop::new(Some(
+                    // SAFETY: borrowed COM handle for synchronous `ResourceBarrier`.
+                    unsafe { std::mem::transmute_copy(&twin.colour.texture) },
+                )),
+            }),
+        },
+    };
+    // SAFETY: open list and live `twin.colour` resource.
+    unsafe { list.ResourceBarrier(&[uav_barrier]) };
+    true
+}
 
 /// Views of twins the pass reads, in a heap of ours used as a ring.
 /// shortcut: a view must last until its list has run; with a pass for
@@ -20151,17 +20334,34 @@ impl HostList {
             });
         }
         crate::cardzones::own(self, "layer: depth textures and their twins");
-        self.own_use(&twin.colour, if colour { COPY_DEST } else { COPY_SOURCE });
         let sub = if requested == sub && sync.is_some_and(|range| range.is_whole(depth.shape())) {
             crate::barriers::WHOLE
         } else {
             requested
         };
-        let copied = record_twin_copy(&self.list, depth, twin, sub, colour);
+    let mut copied_via_compute = false;
+    let copied = if colour
+            && twin.through.is_some()
+            && twin_compute_copy()
+            && record_stencil_twin_in_compute(&self.list, depth, twin, sub)
+        {
+            // Direct compute copy read `depth` stencil SRV -> wrote `twin.colour`
+            // directly in its resting `UNORDERED_ACCESS` state (zero `through`
+            // staging buffer traffic, zero extra transitions on `twin.colour`).
+            // Leave `pass_state` dirty so the next title draw/dispatch rebinds
+            // its descriptor heap, compute root signature, and PSO.
+            self.pass_state.store(true, Ordering::Relaxed);
+            copied_via_compute = true;
+            true
+        } else {
+            self.own_use(&twin.colour, if colour { COPY_DEST } else { COPY_SOURCE });
+            let copied = record_twin_copy(&self.list, depth, twin, sub, colour);
+            self.own_use(&twin.colour, UNORDERED_ACCESS);
+            copied
+        };
         if copied {
-            twin_diag::record_copy(depth, twin, sub, colour);
+            twin_diag::record_copy(depth, twin, sub, colour, copied_via_compute);
         }
-        self.own_use(&twin.colour, UNORDERED_ACCESS);
         if copied
             && let Some(entry) = known
         {
@@ -26776,6 +26976,16 @@ pub(crate) fn twin_versioning() -> bool {
     *ON.get_or_init(|| opt_flag("LARP_TWIN_VERSIONING"))
 }
 
+/// `LARP_TWIN_COMPUTE_COPY` (default on): copies the stencil plane of split
+/// depth-stencil textures (`R32G8X24` / `R24G8`) between `depth` and `colour`
+/// via a direct compute shader (`SRV(X32_TYPELESS_G8X24_UINT)` -> `UAV(R8_UINT)`
+/// on `twin_in`) instead of staging through a buffer with 2 full-screen copies
+/// and 3 barriers.
+fn twin_compute_copy() -> bool {
+    static ON: OnceLock<bool> = OnceLock::new();
+    *ON.get_or_init(|| opt_flag("LARP_TWIN_COMPUTE_COPY"))
+}
+
 /// Allow a wholly empty padded SRV to use the shared zero buffer.
 pub(crate) fn shadow_pad_elide() -> bool {
     static ON: OnceLock<bool> = OnceLock::new();
@@ -26869,6 +27079,7 @@ mod twin_diag {
     static SYNC_HITS: AtomicU64 = AtomicU64::new(0);
     static STRIP_HITS: AtomicU64 = AtomicU64::new(0);
     static THROUGH_COPIES: AtomicU64 = AtomicU64::new(0);
+    static COMPUTE_COPIES: AtomicU64 = AtomicU64::new(0);
     static INVAL_FULL: AtomicU64 = AtomicU64::new(0);
     static INVAL_WRITE: AtomicU64 = AtomicU64::new(0);
     static INVAL_RES: AtomicU64 = AtomicU64::new(0);
@@ -26936,6 +27147,7 @@ mod twin_diag {
         twin: &crate::resource::Twin,
         sub: [u32; 6],
         colour: bool,
+        via_compute: bool,
     ) {
         if !enabled() {
             return;
@@ -26945,8 +27157,10 @@ mod twin_diag {
         } else {
             TWIN_OUT.fetch_add(1, Relaxed);
         }
-        let through = twin.through.is_some();
-        if through {
+        let through = twin.through.is_some() && !via_compute;
+        if via_compute {
+            COMPUTE_COPIES.fetch_add(1, Relaxed);
+        } else if through {
             THROUGH_COPIES.fetch_add(1, Relaxed);
         }
         // SAFETY: live D3D12 depth texture owned by `depth`.
@@ -26986,6 +27200,7 @@ mod twin_diag {
         let sync_hits = SYNC_HITS.swap(0, Relaxed);
         let strip_hits = STRIP_HITS.swap(0, Relaxed);
         let through = THROUGH_COPIES.swap(0, Relaxed);
+        let compute_copies = COMPUTE_COPIES.swap(0, Relaxed);
         let inval_full = INVAL_FULL.swap(0, Relaxed);
         let inval_write = INVAL_WRITE.swap(0, Relaxed);
         let inval_res = INVAL_RES.swap(0, Relaxed);
@@ -27023,6 +27238,7 @@ mod twin_diag {
             sync_hits,
             strip_hits,
             through,
+            compute_copies,
             inval_full,
             inval_write,
             inval_res,
@@ -29191,6 +29407,16 @@ mod removal_report_tests {
         tracker.invalidate_resource(10);
         assert!(!tracker.covers(a_more));
         assert!(tracker.covers(b_whole));
+    }
+
+    #[test]
+    fn stencil_twin_in_compute_shader_compiles() {
+        let code = compile(
+            STENCIL_TWIN_IN_CS,
+            windows::core::s!("copy_stencil"),
+            windows::core::s!("cs_5_1"),
+        );
+        assert!(code.is_ok(), "STENCIL_TWIN_IN_CS failed to compile: {:?}", code.err());
     }
 
     #[test]
