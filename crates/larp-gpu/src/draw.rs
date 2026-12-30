@@ -5605,14 +5605,29 @@ fn ambient_count(which: usize) {
             *last = Some(now);
             let [direct, indirect, ran, failed] = [0, 1, 2, 3].map(|i| AMBIENT_COUNTS[i].swap(0, Ordering::Relaxed));
             tracing::info!(direct, indirect, ran, failed, "stand-in: the resolve's dispatches over 5 s");
-            let [[radiance_ran, radiance_failed], [air_ran, air_failed], [miss_ran, miss_failed]] =
-                [0, 1, 2].map(|r| [0, 1].map(|k| AMBIENT_ROLE_COUNTS[r][k].swap(0, Ordering::Relaxed)));
-            if radiance_ran + radiance_failed + air_ran + air_failed + miss_ran + miss_failed > 0 {
+            let [
+                [radiance_ran, radiance_failed],
+                [air_ran, air_failed],
+                [miss_ran, miss_failed],
+                [alpha_air_ran, alpha_air_failed],
+            ] = [0, 1, 2, 3].map(|r| [0, 1].map(|k| AMBIENT_ROLE_COUNTS[r][k].swap(0, Ordering::Relaxed)));
+            if radiance_ran
+                + radiance_failed
+                + air_ran
+                + air_failed
+                + miss_ran
+                + miss_failed
+                + alpha_air_ran
+                + alpha_air_failed
+                > 0
+            {
                 tracing::info!(
                     radiance_ran,
                     radiance_failed,
                     air_ran,
                     air_failed,
+                    alpha_air_ran,
+                    alpha_air_failed,
                     miss_ran,
                     miss_failed,
                     "stand-in: the other roles over 5 s"
@@ -5624,8 +5639,8 @@ fn ambient_count(which: usize) {
 }
 
 /// The other roles' stand-ins over the same 5 s, recorded and found no image:
-/// Radiance, Air and Miss in that order.
-static AMBIENT_ROLE_COUNTS: [[AtomicU64; 2]; 3] = [const { [const { AtomicU64::new(0) }; 2] }; 3];
+/// Radiance, Air, Miss, and AlphaAir in that order.
+static AMBIENT_ROLE_COUNTS: [[AtomicU64; 2]; 4] = [const { [const { AtomicU64::new(0) }; 2] }; 4];
 
 fn ambient_role_index(role: crate::ambient::Role) -> Option<usize> {
     use crate::ambient::Role;
@@ -5634,6 +5649,7 @@ fn ambient_role_index(role: crate::ambient::Role) -> Option<usize> {
         Role::Radiance => Some(0),
         Role::Air => Some(1),
         Role::Miss => Some(2),
+        Role::AlphaAir => Some(3),
     }
 }
 
@@ -10874,7 +10890,7 @@ impl State {
     /// Adapted to VODKA 0.9.2 promoted descriptor caches, `last_staged_heap` region
     /// tuples, and `persistent_fast` table storage.
     fn ambient(&self, list: &HostList, p: &HostPipeline, role: crate::ambient::Role) -> bool {
-        use crate::ambient::{AIR, DEPTH, LIGHT, MISS_DEPTH, MISS_LIGHT, MissNote, RADIANCE, Role, Views};
+        use crate::ambient::{AIR, ALPHA_AIR, DEPTH, LIGHT, MISS_DEPTH, MISS_LIGHT, MissNote, RADIANCE, Role, Views};
         let Some(stage) = p.stages.first() else {
             return false;
         };
@@ -11006,6 +11022,7 @@ impl State {
             Role::Radiance => RADIANCE,
             Role::Miss => MISS_LIGHT,
             Role::Air => AIR,
+            Role::AlphaAir => ALPHA_AIR,
         };
         let scan = |kind: ResourceType, fits: &dyn Fn(&D3D12_RESOURCE_DESC) -> bool| {
             t.used
@@ -11076,6 +11093,7 @@ impl State {
                 && crate::ambient::without_depth(list, &Views {
                     image,
                     image_res: Some(img_host_res),
+                    image_format: of.Format.0,
                     depth: image,
                     depth_res: 0,
                     size: [of.Width as u32, of.Height],
@@ -11131,16 +11149,21 @@ impl State {
             }
             return false;
         };
-        let format = if role == Role::Resolve { 42 } else { 26 };
+        let format_ok = match role {
+            Role::Resolve => of.Format.0 == 42,
+            Role::AlphaAir => matches!(of.Format.0, 26 | 10),
+            _ => of.Format.0 == 26,
+        };
         let volume = of.Dimension == D3D12_RESOURCE_DIMENSION_TEXTURE3D;
+        let volume_expected = matches!(role, Role::Air | Role::AlphaAir);
         let sizes = match role {
             Role::Miss => picture_depth(&seen, &of),
             _ => (seen.Width, seen.Height) == (of.Width, of.Height),
         };
-        if of.Format.0 != format || !sizes || volume != (role == Role::Air) {
+        if !format_ok || !sizes || volume != volume_expected {
             static TOLD: AtomicU64 = AtomicU64::new(0);
             if TOLD.fetch_add(1, Ordering::Relaxed) < 8 {
-                tracing::warn!(?role, program = %p.name, format = of.Format.0, image = ?(of.Width, of.Height), depth = ?(seen.Width, seen.Height, seen.Format.0), "no stand-in for the indirect light: another image");
+                tracing::warn!(?role, program = %p.name, format = of.Format.0, image = ?(of.Width, of.Height, of.DepthOrArraySize), depth = ?(seen.Width, seen.Height, seen.Format.0), "no stand-in for the indirect light: another image");
             }
             if without_depth(&of, image, img_host_res) {
                 crate::ambient::note_miss(MissNote::Bound);
@@ -11174,6 +11197,7 @@ impl State {
         let ran = crate::ambient::after(list, role, &Views {
             image,
             image_res: Some(img_host_res),
+            image_format: of.Format.0,
             depth,
             depth_res: depth_res as u64,
             size: [of.Width as u32, of.Height],
@@ -11182,6 +11206,19 @@ impl State {
         });
         if ran && RAN.fetch_add(1, Ordering::Relaxed) == 0 {
             tracing::info!(?role, width = of.Width, height = of.Height, "stand-in for the indirect light: first pass recorded");
+        }
+        if ran && role == Role::AlphaAir {
+            static ALPHA_AIR_SAID: std::sync::Once = std::sync::Once::new();
+            ALPHA_AIR_SAID.call_once(|| {
+                tracing::info!(
+                    program = %p.name,
+                    width = of.Width,
+                    height = of.Height,
+                    depth = of.DepthOrArraySize,
+                    format = of.Format.0,
+                    "stand-in for alpha GI (CS_SpatialFilterAlpha u63): first pass recorded"
+                );
+            });
         }
         if ran && role == Role::Miss {
             crate::ambient::note_miss(MissNote::Ran(layer));

@@ -98,6 +98,12 @@ pub(crate) enum Role {
     /// Adds the lamps' light to what the air scatters (the last program
     /// that writes that volume before it is summed up along the view).
     Air,
+    /// Post-temporal spatial filter of the Ray-Traced Alpha GI 3D froxel
+    /// volume (`CS_SpatialFilterAlpha`, `u63` L0 RGB SH irradiance). Without
+    /// hardware RT, `CS_GatherAlphaVBuffer_WithFar` misses walls/ceilings and
+    /// floods `u63` with daytime exterior sky cubemap radiance, making indoor
+    /// floating `ptfx` dust motes glow bright white.
+    AlphaAir,
     /// Gives the reflection rays that found nothing the sky's light
     /// (`CS_RayMiss`, not `CS_RayMiss_Volumetrics` nor the screen probes').
     Miss,
@@ -112,6 +118,8 @@ pub(crate) fn role(container: &[u8]) -> Option<Role> {
         Some(Role::Radiance)
     } else if has(b"CS_AccumulateLocalLightInscatteringVolume") {
         Some(Role::Air)
+    } else if has(b"CS_SpatialFilterAlpha") {
+        Some(Role::AlphaAir)
     } else if is_miss(container) {
         Some(Role::Miss)
     } else {
@@ -135,6 +143,14 @@ pub(crate) const DEPTH: (u8, u32) = (0, 464);
 pub(crate) const RADIANCE: (u8, u32) = (1, 16);
 /// Where the light the air scatters is.
 pub(crate) const AIR: (u8, u32) = (1, 32);
+/// Where `CS_SpatialFilterAlpha` (`0b922bb75dab88ed`) writes the Alpha GI 3D
+/// froxel L0 RGB volume (`u63`, slot 1, dw 24, byte `+96`).
+pub(crate) const ALPHA_AIR: (u8, u32) = (1, 24);
+/// SH L0 basis factor (`2 * sqrt(pi)`, `0x4062dfcf`) applied by `CS_ShadeAlpha`
+/// when encoding radiance into `u63` L0 RGB. Multiplying the room-radiance cap
+/// by this basis keeps outdoor daytime particles 1:1 while clamping indoor
+/// sky-miss leaks to room radiance.
+const SH_L0_BASIS: f32 = 3.544_907_7;
 /// Where the miss program writes the reflected light (R11G11B10, half the
 /// picture's size) and where it reads the depth it is given (a 32-bit depth
 /// of the picture's size).
@@ -270,6 +286,7 @@ pub(crate) fn on(role: Role) -> bool {
     }
     match role {
         Role::Air if air() <= 0.0 => return false,
+        Role::AlphaAir if alpha_air() <= 0.0 => return false,
         Role::Miss if specular().is_none() => return false,
         _ => {}
     }
@@ -337,6 +354,7 @@ fn watch_live() {
                                 }
                                 "once" => set_once_live(value == "1"),
                                 "air" => set_air_live(value),
+                                "alpha_air" => set_alpha_air_live(value),
                                 "specular" => set_specular_live(value),
                                 "chroma" => set_chroma_scrub_live(value == "1"),
                                 "hue" => set_hue_live(value),
@@ -637,6 +655,44 @@ pub(crate) fn set_air_live(spec: &str) {
     let val = parse_air(spec);
     air_cell().store(val.to_bits(), AtomicOrdering::Relaxed);
     tracing::info!(val, "ambient fog cap: updated live from F1 menu");
+}
+
+/// Parses `LARP_AMBIENT_ALPHA_AIR` / live `alpha_air=`:
+/// - unset / empty / `auto` / `default`: `-1.0` sentinel (follows `air()`).
+/// - `0` / `off` / `false`: `0.0` (explicitly disabled).
+/// - positive finite float: explicit multiplier (before [`SH_L0_BASIS`]).
+fn parse_alpha_air(spec: &str) -> f32 {
+    let s = spec.trim();
+    if s.is_empty() || s.eq_ignore_ascii_case("auto") || s.eq_ignore_ascii_case("default") {
+        return -1.0;
+    }
+    if matches!(s.to_ascii_lowercase().as_str(), "0" | "0.0" | "off" | "false" | "no") {
+        return 0.0;
+    }
+    s.parse::<f32>().ok().filter(|v| v.is_finite() && *v >= 0.0).unwrap_or(-1.0)
+}
+
+fn effective_alpha_air(setting: f32, air_val: f32) -> f32 {
+    if setting < 0.0 { air_val } else { setting }
+}
+
+fn alpha_air_cell() -> &'static AtomicU32 {
+    static SET: OnceLock<AtomicU32> = OnceLock::new();
+    SET.get_or_init(|| {
+        AtomicU32::new(parse_alpha_air(&std::env::var("LARP_AMBIENT_ALPHA_AIR").unwrap_or_default()).to_bits())
+    })
+}
+
+/// Effective multiplier for `Role::AlphaAir` (`CS_SpatialFilterAlpha` `u63`),
+/// before [`SH_L0_BASIS`]. Defaults to following [`air`] when unset.
+fn alpha_air() -> f32 {
+    effective_alpha_air(f32::from_bits(alpha_air_cell().load(AtomicOrdering::Relaxed)), air())
+}
+
+pub(crate) fn set_alpha_air_live(spec: &str) {
+    let val = parse_alpha_air(spec);
+    alpha_air_cell().store(val.to_bits(), AtomicOrdering::Relaxed);
+    tracing::info!(setting = val, effective = effective_alpha_air(val, air()), "ambient alpha GI cap: updated live");
 }
 
 fn chroma_scrub_cell() -> &'static AtomicBool {
@@ -1247,6 +1303,36 @@ void clear_air(uint3 at : SV_DispatchThreadID) {
 }
 #endif
 
+#ifdef AIR4
+RWTexture3D<float4> scattered4 : register(u0);
+// Same froxel sky-leak clamp as `clear_air` for 4-channel float 3D UAVs
+// (DXGI_FORMAT_R16G16B16A16_FLOAT = 10), preserving `.a` verbatim.
+[RootSignature(RS)]
+[numthreads(8, 8, 2)]
+void clear_air4(uint3 at : SV_DispatchThreadID) {
+    uint w, h, d;
+    scattered4.GetDimensions(w, h, d);
+    if (at.x >= w || at.y >= h || at.z >= d) return;
+    float3 room_c = max(cells[CELLS].rgb, 0.0);
+    room_c = any(isnan(room_c)) || any(isinf(room_c)) ? 0.0 : room_c;
+    float room_l = dot(room_c, LUMA);
+    float seen_l = room_l;
+    if (strength > 0.0) {
+        uint2 q = min(uint2((float2(at.xy) + 0.5) / float2(w, h) * float2(PX, PY)), uint2(PX - 1, PY - 1));
+        uint at0 = (q.y * PX + q.x) * 3;
+        float3 seen_there = float3(points[at0].w, points[at0 + 1].w, points[at0 + 2].w);
+        seen_there = any(isnan(seen_there)) || any(isinf(seen_there)) ? room_c : max(seen_there, 0.0);
+        seen_l = dot(seen_there, LUMA);
+    }
+    float far = float(at.z) / max(float(d), 1.0);
+    float cap = air * lerp(room_l, seen_l, far * far);
+    float4 raw = scattered4[at];
+    float3 c = any(isnan(raw.rgb)) || any(isinf(raw.rgb)) ? 0.0 : max(raw.rgb, 0.0);
+    float has = dot(c, LUMA);
+    if (has > cap) scattered4[at] = float4(c * (cap / max(has, 1e-6)), raw.a);
+}
+#endif
+
 #ifdef REFLECT
 RWTexture2D<float3> reflected : register(u0);
 // Each texel of the reflections' image (half the picture's size): keeps the
@@ -1692,6 +1778,7 @@ struct Pass {
     gather: ID3D12PipelineState,
     raise: ID3D12PipelineState,
     air: ID3D12PipelineState,
+    air4: ID3D12PipelineState,
     reflect: ID3D12PipelineState,
     /// `None`: it did not compile (the others stand all the same).
     bound: Option<ID3D12PipelineState>,
@@ -1732,6 +1819,7 @@ fn make(device: &ID3D12Device, buffer: impl Fn(u64) -> Option<ID3D12Resource>) -
     let gather = pipeline("GATHER", s!("gather"))?;
     let raise = pipeline("RAISE", s!("raise"))?;
     let air = pipeline("AIR", s!("clear_air"))?;
+    let air4 = pipeline("AIR4", s!("clear_air4"))?;
     let reflect = pipeline("REFLECT", s!("reflect_light"))?;
     let bound = pipeline("BOUND", s!("bound_light"))
         .inspect_err(|e| tracing::warn!(error = %e, "no stand-in for reflections without the scene's depth"))
@@ -1751,6 +1839,7 @@ fn make(device: &ID3D12Device, buffer: impl Fn(u64) -> Option<ID3D12Resource>) -
         gather,
         raise,
         air,
+        air4,
         reflect,
         bound,
         neutral,
@@ -2160,6 +2249,7 @@ pub(crate) fn neutral_after(list: &HostList, role: Role, desc: &D3D12_RESOURCE_D
         match role {
             Role::Radiance => "layer: ambient (Radiance)",
             Role::Air => "layer: ambient (Air)",
+            Role::AlphaAir => "layer: ambient (AlphaAir)",
             Role::Resolve => "layer: ambient (Resolve)",
             Role::Miss => "layer: ambient (Miss)",
         },
@@ -2467,6 +2557,8 @@ pub(crate) struct Views<'a> {
     /// Host `ID3D12Resource` backing `image` (when resolved), for targeted UAV
     /// barriers on `bound_light` instead of global full-GPU UAV flushes.
     pub(crate) image_res: Option<&'a ID3D12Resource>,
+    /// DXGI format integer of `image` (e.g. 26 = R11G11B10_FLOAT, 10 = R16G16B16A16_FLOAT).
+    pub(crate) image_format: i32,
     /// The scene's depth, for [`Role::Resolve`].
     pub(crate) depth: D3D12_GPU_DESCRIPTOR_HANDLE,
     /// Guest resource identity of `depth` (0 if none/unknown), so `Role::Miss`
@@ -2705,10 +2797,10 @@ fn gathered_for(views: &Views<'_>, ask: bool) -> bool {
 
 /// Returns `true` when `LARP_EXP_AMBIENT_CLEAN=1` should skip a tiny 2D
 /// secondary/PIP viewport so it cannot clobber the main camera's GI buffers.
-/// Never skips `Role::Air`: the volumetric froxel grid is intentionally low-res
-/// (e.g. 84x48xD at FSR 0.7) and `clear_air` never writes `cells` or `points`.
+/// Never skips `Role::Air` or `Role::AlphaAir`: both 3D froxel volumes are
+/// intentionally low-res (e.g. 84x48xD) and never write `cells` or `points`.
 fn should_skip_secondary_viewport(role: Role, size: [u32; 2]) -> bool {
-    role != Role::Air && is_small_secondary_viewport(size)
+    !matches!(role, Role::Air | Role::AlphaAir) && is_small_secondary_viewport(size)
 }
 
 /// After the title's program of that role, in `list` with the program's view
@@ -2745,6 +2837,9 @@ pub(crate) fn after(list: &HostList, role: Role, views: &Views<'_>) -> bool {
     if role == Role::Air && (constant > 0.0 || air() <= 0.0) {
         return false;
     }
+    if role == Role::AlphaAir && (constant > 0.0 || alpha_air() <= 0.0) {
+        return false;
+    }
     static SAID: Mutex<u32> = Mutex::new(0);
     {
         let mut said = SAID.lock().unwrap_or_else(|e| e.into_inner());
@@ -2757,7 +2852,7 @@ pub(crate) fn after(list: &HostList, role: Role, views: &Views<'_>) -> bool {
     list.keep(&pass.points);
     let [strength, radius] = shade();
     let miss_bound = role == Role::Miss && bound_asked() && pass.bound.is_some();
-    let targeted_image_only = miss_bound || role == Role::Air;
+    let targeted_image_only = miss_bound || matches!(role, Role::Air | Role::AlphaAir);
     if targeted_image_only && let Some(res) = views.image_res {
         list.keep(res);
     }
@@ -2776,7 +2871,11 @@ pub(crate) fn after(list: &HostList, role: Role, views: &Views<'_>) -> bool {
     words[7] = views.depth_size[1];
     words[8] = 0.04f32.to_bits();
     words[MOST] = most.to_bits();
-    words[10] = air().to_bits();
+    words[10] = if role == Role::AlphaAir {
+        (alpha_air() * SH_L0_BASIS).to_bits()
+    } else {
+        air().to_bits()
+    };
     words[11] = if once() { 1.0f32 } else { 0.0 }.to_bits();
     words[12] = u32::from(chroma_scrub());
     words[LEAST] = least.to_bits();
@@ -2792,6 +2891,7 @@ pub(crate) fn after(list: &HostList, role: Role, views: &Views<'_>) -> bool {
         match role {
             Role::Radiance => "layer: ambient (Radiance)",
             Role::Air => "layer: ambient (Air)",
+            Role::AlphaAir => "layer: ambient (AlphaAir)",
             Role::Resolve => "layer: ambient (Resolve)",
             Role::Miss => "layer: ambient (Miss)",
         },
@@ -2832,6 +2932,12 @@ pub(crate) fn after(list: &HostList, role: Role, views: &Views<'_>) -> bool {
             }
             Role::Air => {
                 l.SetPipelineState(&pass.air);
+                l.Dispatch(views.size[0].div_ceil(8), views.size[1].div_ceil(8), views.slices.div_ceil(2));
+                uav_barrier_for(l, views.image_res);
+            }
+            Role::AlphaAir => {
+                let pso = if views.image_format == 10 { &pass.air4 } else { &pass.air };
+                l.SetPipelineState(pso);
                 l.Dispatch(views.size[0].div_ceil(8), views.size[1].div_ceil(8), views.slices.div_ceil(2));
                 uav_barrier_for(l, views.image_res);
             }
@@ -2904,6 +3010,7 @@ mod tests {
             ("GATHER", s!("gather")),
             ("RAISE", s!("raise")),
             ("AIR", s!("clear_air")),
+            ("AIR4", s!("clear_air4")),
             ("REFLECT", s!("reflect_light")),
             ("BOUND", s!("bound_light")),
             ("NEUTRAL", s!("neutral_scene")),
@@ -2918,6 +3025,22 @@ mod tests {
         }
         assert!(crate::host::compile(NEUTRAL_SOURCE, s!("neutral"), s!("cs_5_1")).is_ok());
         assert!(crate::host::compile(FILL_UINT_SOURCE, s!("fill_uint"), s!("cs_5_1")).is_ok());
+    }
+
+    #[test]
+    fn alpha_air_role_and_parsing_match_contract() {
+        assert_eq!(role(b"\0CS_SpatialFilterAlpha\0"), Some(Role::AlphaAir));
+        assert!(!should_skip_secondary_viewport(Role::AlphaAir, [84, 48]));
+        assert!(!should_skip_secondary_viewport(Role::Air, [84, 48]));
+        assert!(should_skip_secondary_viewport(Role::Resolve, [80, 46]));
+        assert!((SH_L0_BASIS - 2.0 * std::f32::consts::PI.sqrt()).abs() < 1e-6);
+        assert_eq!(ALPHA_AIR, (1, 24));
+        // Unset/auto follows `air()`; `0`/`off` disables; positive overrides.
+        assert_eq!(effective_alpha_air(parse_alpha_air(""), 1.5), 1.5);
+        assert_eq!(effective_alpha_air(parse_alpha_air("auto"), 1.2), 1.2);
+        assert_eq!(effective_alpha_air(parse_alpha_air("0"), 1.5), 0.0);
+        assert_eq!(effective_alpha_air(parse_alpha_air("off"), 1.5), 0.0);
+        assert_eq!(effective_alpha_air(parse_alpha_air("0.8"), 1.5), 0.8);
     }
 
     #[test]
