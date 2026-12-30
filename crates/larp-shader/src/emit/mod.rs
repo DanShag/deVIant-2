@@ -2964,7 +2964,7 @@ mod mesh_prune_tests {
         }
     }
 
-    /// Offline verification on real title containers (`created-shaders.bin` + `g5b4/dxbc`):
+    /// Offline verification on real title containers (`LARP_CREATED_SHADERS_BIN`):
     /// - Verifies `link_mesh_depth_only` on depth-only mesh shaders (`9b330a4c`, `c98d45f9`,
     ///   `db875f50`, `eea21ef2`) in both `ms_6_6` and `LARP_NATIVE_CORNER_VS=1` modes through `dxil.dll`.
     /// - Verifies `2af15279e972b948` Toksvig sibling-ALU CSE (`LARP_SIBLING_ALU_CSE=1` vs `0`)
@@ -2973,7 +2973,7 @@ mod mesh_prune_tests {
     #[ignore = "requires local created-shaders.bin in LARP_CREATED_SHADERS_BIN"]
     fn real_title_p3_p4_offline_verification() {
         let bin_path = std::env::var("LARP_CREATED_SHADERS_BIN")
-            .unwrap_or_else(|_| r"H:\vodka-larp-092\cache\pipelines\created-shaders.bin".into());
+            .expect("set LARP_CREATED_SHADERS_BIN to a local created-shaders.bin fixture");
         let data = std::fs::read(&bin_path).expect("read created-shaders.bin");
         let mut by_prefix: std::collections::HashMap<String, Vec<u8>> = std::collections::HashMap::new();
         let wanted = ["2af15279e972b948", "9b330a4c", "c98d45f9", "db875f50", "eea21ef2"];
