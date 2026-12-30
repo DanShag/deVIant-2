@@ -1,5 +1,44 @@
 # Changelog
 
+## deVIant-2 v0.4.6
+
+Indoor lighting & floating dust-mote fix, phone screen readability fix, 8 GB VRAM stability hardening, Pascal HLSL wins, and depth-twin copy reduction release on **VODKA 0.9.2** — verified on NVIDIA GTX 1070 8 GB (`sm_61`) across matched Clean ABBA benchmarks and visual inspection (`0` errors, `0` refused pipelines, `0` crashes, `0` `DEVICE_HUNG`).
+
+### Highlights & changes since `v0.4.5`
+
+- **Indoor haze, white floating dust motes & localized overexposure fixed (`ambient.rs`, `draw.rs`, `ambient-live.txt`):**
+  - **Alpha GI froxel sky-leak clamp (`Role::AlphaAir`):** Hooks `CS_SpatialFilterAlpha` (`0b922bb75dab88ed`) on its 3D L0 RGB SH volume (`u63`, `32×16×64 R11G11B10_FLOAT` / `RGBA16F` via `clear_air4`, scaled by `SH_L0_BASIS = 2*sqrt(pi) = 3.5449077`, targeted UAV barrier). Eliminates glowing white indoor `ptfx` floating dust motes (`64/45 → 0/0` bright specks on dark interior walls) while keeping outdoor daytime particles untouched. Configurable via `alpha_air=` / `LARP_AMBIENT_ALPHA_AIR` (follows `air=` by default).
+  - **Volumetric fog cap unblocked & hardened (`Role::Air`):** Exempts the `84×48` 3D froxel volume from `LARP_EXP_AMBIENT_CLEAN=1`'s small 2D viewport skip, adds `points_fresh()` fallback, NaN/Inf sanitization, quadratic `far * far` depth anchoring, and resource-targeted UAV barriers.
+  - **Fractional `most` sky-leak clamp (`ambient-live.txt` defaults updated to `air=1.5`, `most=0.7`):** Unlocks fractional `most < least` on non-RT paths (clamped `top >= floor_c`) so unoccluded exterior sky leaks on indoor curtains, beds, and doorways drop sharply (`clipped >=235`: `1.35% → 0.43%`, `-68%`) while preserving outdoor daylight and night headlights (`luma_corr = 0.9961–0.9972`).
+- **Phone screen brightness fixed across all lighting conditions (`larp-shader` `phone_emissive.rs`):**
+  - Replaces the `max(1/L, L^1.5/65536)` ramp (which created a dark dead-zone valley at `L ∈ [25, 84]` in bright interiors and ran slightly bright at noon) with an exact constant floor **`max(1/L, 1/24)`** (`0x3D2AAAAB`, `s_max_u32`).
+  - Restores all six previously dropped `v_min_f32 .., 65000` clamps with zero `s_nop` padding, lifts bright interiors (`L = 40..84`) by `+0.74..+1.81 EV`, calms direct noon peak (`L = 256`) by `-0.58 EV`, and leaves night/dim rooms (`L <= 24`) untouched.
+- **Shadow compute bugfixes & dropped RT distant-shadow UAV clear (`shaders/replace/`, `ambient.rs`, `draw.rs`):**
+  - `5cf00dc39042edaf.compute.hlsl`: fixes off-by-one `4×8` half-res tile-edge clamp (`0..4`/`0..8 → 0..3`/`0..7`) eliminating `nLane` wraparound, and hoists `WaveReadLaneAt` outside the per-lane `activeMask` branch for uniform wave execution.
+  - `tiled_cascade_shadow_cbpppc.hlsli` (`20b78ee1` / `f133e35e`): fixes a Pass 0 → Pass 1 LDS data race on `wave_flags[0..7]` with zero extra barriers.
+  - Clears the packed half-res distant-shadow UAV (`tex_0_6e0`, `R16_UINT`) to the ray-miss lit sentinel `0x000000FF` (`vis=1.0, history=0, bit13=0`) when the four `RTDistantShadowTrace*` passes are dropped under `LARP_DROP_UNBUILT_RT=1` (`LARP_CLEAR_DROPPED_RT_SHADOW`, default ON).
+- **8 GB VRAM stability, F10 scale-switch drain & profiling (`poolheap.rs`, `cardmem/`, `heaps.rs`, `mips.rs`, `dlssfg.rs`, `cardzones.rs`):**
+  - **F10 scale-switch `AliasPool` drain (`LARP_ALIAS_DRAIN_ON_RESET=1`):** Settles in-flight GPU work, lander recycling, lagged `sweepfree` batches, expired alias-pool descriptor slots, and async reaper/release queues before allocating a replacement 1.3–1.7 GB `AliasPool` heap.
+  - **Effective 8 GB VRAM pressure trimming:** Releases all eligible idle DEFAULT heaps across card kinds at Critical (`5 s`) / Over (`1 s`) / OOM (`0 ms`) with accurate queued-byte accounting, and adds non-blocking bounded `Store::kept` pressure eviction (`64 MiB/pass` keeping a `64 MiB` hot floor at Critical `level >= 2`; `128 MiB/pass` at Over).
+  - Preserves cumulative session high-water marks across live F10 changes in `cardmem/observed.rs`, adds `layer: frame generation (MVFG)` `cardzones` timing (`1.15 ms`, separating MVFG out of `between lists`), adds opt-in `LARP_TWIN_DIAG=1`, and fixes the `ambient-live-default.txt` filename typo.
+- **Pascal HLSL & depth-twin performance wins (`usable=167 refused=0`):**
+  - `fe660f2d6d57de76.corner_vs.hlsl` (`VS_TransformSkinD` foliage trunks/bark): **`-0.269 ms` (`-35.5%`)** daytime and **`-0.483 ms`** indoors.
+  - `940c2635dc1312f4.compute.hlsl` (SSS/translucent FinalGather): Pascal `sm_61` hot-loop port from `2dc364df` — **`-0.075 ms` (`-12.4%`)**.
+  - **Depth-twin barrier coalescing & compute stencil copy (`barriers.rs`, `host.rs`, `LARP_TWIN_COMPUTE_COPY=1`):** Merges per-slice shadow-array barriers into whole copies (`twin_out: 40 → 12/f`, **`-70%`**), scopes discard invalidations per resource (`inval_full: 30 → 2/f`, **`-93%`**), and copies split depth-stencil planes directly via compute (`through: 3 → 2/f`, `0.71 → 0.65 ms`).
+  - **Selective Tier-1 ports from [ClemEsBot1/vodka-continued](https://git.gtahub.st/ClemEsBot1/vodka-continued) `v1.1.4` (GPL-3.0-or-later):** `#837` (`2eda0da7`, 2-bucket alternating `fedscatter` uploads) and `#835` (`e98a2cae`, DirectStorage initialized scratch buffer reuse).
+  - Fixed 12+ bugs in `volumetric_froxel_march.hlsli` (`#663/#675`); `6697dff15287e544.compute` intentionally stays retired in `retired_shaders.rs` pending nightclub fog verification.
+
+### Measured on GTX 1070 8 GB OC (`1920×1080`, FSR `0.7` / `soft` / `0.25`, MVFG `2×`, `air=1.5`, `most=0.7`, Clean `LARP_CARD_TIMES=0`, warm cache)
+- **Daytime open-world walk (ABBA 14w vs `v0.4.5`):** **`53.26 ms` (`18.78` real FPS)** — **`-0.30 ms` (`+0.11` FPS)**, `p99 -0.93 ms`, `1% low +0.25 FPS`, hitches `3 → 1`, **`-34 MB` VRAM** (`6144 → 6110 MB`).
+- **Night Station reference (ABBA 6w vs `v0.4.5`):** Draw-matched parity (`44.48–44.92 ms` at `4947–5026` draws; `luma_corr = 0.9961–0.9972`), **`-24 MB` VRAM** (`5643 → 5619 MB`), `dp95 -0.23 ms`.
+- **True Indoor (matched Clean 4w vs `v0.4.5`):** **`47.94 ms` (`20.86` real FPS)** — **`-1.50 ms` (`+0.63` FPS)**, `p99 -1.50 ms`, `1% low +0.38 FPS`, **`0 / 0`** bright dust motes, natural curtain/bed lighting.
+- **Shader/DXCache impact upgrading from `v0.4.5`:** Minimal (`+1.5 MB` NVIDIA DXCache; world PSO `blobs/` hit ~99.99% — only the phone PSO and 1 new `fe660f2d.corner_vs` override compile new blobs).
+
+### Known issues in `v0.4.6`
+- **Blocky / stair-stepped square lighting edges indoors:** Under direct sunlight streaming through doorways or windows into interiors, sharp axis-aligned 16×16 tile-shaped light/shadow squares can still appear along the edges of sunbeams (e.g. on countertops, furniture, or characters). Tracked for future investigation.
+
+> **Upgrading from `v0.4.5`:** Extract `v0.4.6` into a fresh folder, run `Install.cmd`, and keep your `data\` folder (saves/settings) and `cache\`. Only the updated phone shader and new `fe660f2d` Corner VS pipeline compile new blobs on first launch.
+
 ## deVIant-2 v0.4.5
 
 Full Pascal (`sm_61` / GTX 10) stability, VRAM, Corner VS, shader-compiler, and HLSL compute optimization release on **VODKA 0.9.2** — verified across controlled GTX 1070 8 GB ABBA benchmarks and a continuous 5-hour live gameplay session (`0` errors, `0` crashes, `0` `DEVICE_HUNG`, `0` WDDM VRAM evictions, `1.2B` native Corner VS draws with `0` indirect `meshemu` fallbacks).

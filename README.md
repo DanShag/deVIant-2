@@ -92,9 +92,11 @@ Open `Run-Pascal.cmd` in Notepad to adjust the main options (no rebuild needed):
 | `LARP_CORNER_VS_WAVE_FOLD` | `1` | Folds pure waterfall loops and uniform wave guards in `corner_vs.rs`, lowering 8 additional skipped mesh shaders (`-1.03 ms`, `-300+ MB` VRAM). |
 | `LARP_PHASEA_ADCE` | `1` | Strips dead control dependencies and vertex-unpacking chains in Corner VS Phase A (`larp-shader`). |
 | `LARP_DEPTH_ONLY_PRUNE` | `1` | Strips unused non-SV outputs from depth-only mesh/vertex pipelines (`1,024` pipelines pruned cleanly). |
-| `LARP_CORNER_REPLACE` | `1` | Enables Pascal-tuned native `corner_vs` HLSL overrides for the top open-world foliage mesh shaders (`89a6`, `adc5`, `a6a6`). |
+| `LARP_CORNER_REPLACE` | `1` | Enables Pascal-tuned native `corner_vs` HLSL overrides for top open-world foliage mesh shaders (`89a6`, `adc5`, `a6a6`, `fe66`). |
 | `LARP_RESIDENCY_TITLE_HEAP` | `1` | Keeps `TitleHeap` at high residency priority on 8 GB GPUs to prevent WDDM VRAM evictions during long sessions. |
-| `LARP_EXP_AMBIENT_CLEAN` | `1` | Skips small secondary/PIP viewports in the ambient pass. |
+| `LARP_ALIAS_DRAIN_ON_RESET` | `1` | Drains in-flight GPU work and retired `AliasPool` heaps before allocating a replacement pool on live F10 render-scale changes. |
+| `LARP_TWIN_COMPUTE_COPY` | `1` | Copies split depth-stencil planes directly via compute instead of staging buffers (`-70%` `twin_out` copies with per-slice barrier coalescing). |
+| `LARP_EXP_AMBIENT_CLEAN` | `1` | Skips small 2D secondary/PIP viewports in the ambient pass (3D froxel `Role::Air` and `Role::AlphaAir` always run). |
 | `LARP_FRAME_GENERATOR` | `mvfg` | Built-in D3D12 compute frame generator. |
 | `LARP_FG_TURN_RESET_RATE` | `400` | Resets MVFG when turning faster than `N` deg/sec (capped at `45°`/frame). |
 | `LARP_SWAPCHAIN_BUFFERS` / `LARP_SWAPCHAIN_MAX_LATENCY` | `4` / `4` | Waitable swapchain configuration keeping MVFG presentation pacing smooth (`~0.17 ms`). |
@@ -127,11 +129,12 @@ hue=1.6          # max per-channel saturation ratio vs luminance
 calm=0.75        # temporal smoothing (prevents brightness pumping while moving)
 knee=0.55        # soft highlight knee (reduces green tint and distant pop-in flashes)
 evsoft=1         # soft exposure response
-most=8           # upper clamp on leftover title lighting
+most=0.7         # fractional upper clamp curbing leaked exterior daytime sky indoors (clamped >= floor)
 night=0.18       # minimum ambient floor outdoors at night
 preset_day=6,0.9
 preset_night=1,0.01
 scene=4.0        # caps night floor relative to slow scene luminance so nights stay natural
+air=1.5          # caps volumetric fog (Role::Air) & Alpha GI particle froxels (Role::AlphaAir) indoors
 ```
 
 #### `settings.ini` and `bindings.ini`
@@ -167,14 +170,14 @@ On a **GTX 1070 8 GB** at **1080p** (FSR `0.7`, full Xbox Series S graphics defa
 | **OS / Driver** | Windows 11 x64 `26300`, NVIDIA Driver `582.78`, DirectX Agility SDK `1.620.2` |
 | **Profile & settings** | Xbox Series S (`--console series-s`), `1920×1080`, **FSR 3.1.6 `0.7` (`1344×752`)**, `soft` MIP bias + `RCAS 0.25`, **16× AF ON**, full native Series S LOD/cull/shadows/volumetrics/SSRO, `neutral=0` directional GI + `specular=1.0,0.0`, **MVFG 2×**, `LARP_NATIVE_CORNER_VS=1`, `LARP_CORNER_VS_WAVE_FOLD=1`, `LARP_PHASEA_ADCE=1`, `LARP_DEPTH_ONLY_PRUNE=1`, `LARP_CORNER_REPLACE=1`, `LARP_RESIDENCY_TITLE_HEAP=1`, RTSS off |
 
-#### Measured GTX 1070 8 GB results (`v0.4.5`, Clean `LARP_CARD_TIMES=0`, warm cache)
+#### Measured GTX 1070 8 GB results (`v0.4.6`, Clean `LARP_CARD_TIMES=0`, warm cache)
 
 | Scenario | Real FPS (frame time) | Displayed FPS (MVFG 2×) | Notes |
 | --- | --- | --- | --- |
-| **Daytime open-world walk** (end-to-end ABBA vs `ea3ffd7`) | **`19.14 FPS`** (`52.24 ms`; Houses `48.38`, Pier `51.53`, Leaves `57.71`) | **`38–41 FPS`** | **`-1.33 ms` raw (`-0.91 ms` FE OLS, `-1.06 ms` matched draws)**, `p99 -0.98 ms`, **`-304 MB` VRAM** (`6190 MB`, `+360 MB` room), `meshemu_corner_indirect: 327,680 → 0` |
-| **Night Station reference** (end-to-end ABBA vs `ea3ffd7`) | **`22.43 FPS`** (`44.58 ms`; `44.16 ms` Wave 4 ABBA) | **`45 FPS`** | **`-0.33 ms` raw (`-0.60 ms` OLS)**, `p99 -0.34 ms`, **`-274 MB` VRAM** (`5600 MB`, `+220 MB` room), `meshemu_corner_indirect: 131,072 → 0`, `MAE 1.86/255` |
-| **5-hour live playtest** (`235.6 min` gameplay, `2,827` windows) | **`20.71 FPS` mean** (`50.69 ms`, med `19.50 FPS`, max `49.5 FPS`) | **`~41 FPS` avg** | **`1,202,617,806` native Corner VS draws (`0` indirect `meshemu`)**, `0` errors, `0` crashes, `0` `DEVICE_HUNG`, `0` VRAM evictions (peak `7161 MB`), `usable=166 refused=0` |
-| **Interiors** (Wave 4 profiler on house interior) | **`23–28 FPS`** (Clean) | **`45–55+ FPS`** | `5cf00dc3` **`-29.7%`** (`1.814 → 1.276 ms`), `2dc364df` **`-5.5%`** (`0.938 → 0.886 ms`), `f133e35e` dropped below top-N, `1% low +0.53 FPS` |
+| **Daytime open-world walk** (ABBA 14w vs `v0.4.5`) | **`18.78 FPS`** (`53.26 ms`) | **`37–39 FPS`** | **`-0.30 ms` (`+0.11 FPS`)**, `p99 -0.93 ms`, `1% low +0.25 FPS`, hitches `3 → 1`, **`-34 MB` VRAM** (`6110 MB`), `fe660f2d` **`-35.5%`**, `940c2635` **`-12.4%`** |
+| **Night Station reference** (ABBA 6w vs `v0.4.5`) | **`22.3–22.5 FPS`** (`44.48–44.92 ms`) | **`45 FPS`** | Draw-matched parity (`luma_corr 0.9961–0.9972`), **`-24 MB` VRAM** (`5619 MB`), `dp95 -0.23 ms` |
+| **True Indoor** (matched Clean 4w vs `v0.4.5`) | **`20.86 FPS`** (`47.94 ms`; `23–28 FPS` in smaller rooms) | **`42–55+ FPS`** | **`-1.50 ms` (`+0.63 FPS`)**, `p99 -1.50 ms`, `1% low +0.38 FPS`, **`0 / 0`** bright indoor dust motes (`Role::AlphaAir`), `-68%` clipped highlights, `depth twins` `-70%` `twin_out` |
+| **5-hour live playtest** (`v0.4.5` baseline, `235.6 min` gameplay) | **`20.71 FPS` mean** (`50.69 ms`, med `19.50 FPS`, max `49.5 FPS`) | **`~41 FPS` avg** | **`1,202,617,806` native Corner VS draws (`0` indirect `meshemu`)**, `0` errors, `0` crashes, `0` `DEVICE_HUNG`, `0` VRAM evictions |
 | **Optional `FSR 0.75` (`1440×816`)** | **`~20 FPS`** (`~49.5–50.5 ms`) | **`40 FPS`** | Costs `~+2.5 ms` over `0.70`; recommended on GTX 1070 Ti / 1080 / 1080 Ti |
 
 </details>
@@ -217,13 +220,11 @@ On a **GTX 1070 8 GB** at **1080p** (FSR `0.7`, full Xbox Series S graphics defa
 
 ## Troubleshooting & known issues
 
-- **Indoor fog/smoke, bright floating dust motes & localized overexposure (Known issue in `v0.4.5`):** Outdoor visuals are clean, but inside certain dark or mixed-lighting interiors under `LARP_RT_MISS=1`, dense glowing haze/smoke, bright white floating dust particles, localized surface overexposure (bright windows/beds), and unnatural lighting can appear. This stems from unoccluded volumetric fog scattering (no `air=` fog cap active by default) and dropped ray-traced sun-leak plug passes (`CS_RTDistantShadowTraceLeakPlug*`). Tracked for the next release.
-- **Rare square lighting/shadow cutoffs (Known issue in `v0.4.5`):** Under certain light sources, lighting or shadows can occasionally clip along a sharp rectangular tile boundary. Tracked for investigation and bisection.
-- **In-game phone screen brightness inconsistency (Known issue in `v0.4.5`):** The phone screen can appear noticeably dark in bright interiors (e.g. brightly lit offices/banks where scene luminance falls into the mid-range dead zone of the current emissive curve) while still appearing slightly bright outdoors at noon. Tracked for the next release.
+- **Blocky / stair-stepped square lighting edges indoors (Known issue in `v0.4.6`):** Under direct sunlight streaming through doorways or windows into interiors, sharp axis-aligned 16×16 tile-shaped lighting/shadow squares can still appear along the edges of sunbeams (e.g. on countertops, furniture, or characters). Tracked for future investigation.
 - **Stuttery frame pacing with MSI Afterburner / RTSS running:** Exclude `vodka.exe` in RTSS. External latency markers interfere with NVIDIA Reflex pacing.
 - **FPS dips in heavy gunfights / dense intersections:** On a GTX 1070 8 GB, peak combat scenes can still dip toward `~15` real FPS. Lowering `LARP_UPSCALER_SCALE` to `0.6`–`0.65` helps; disabling MVFG (`LARP_FRAME_GENERATION=off`) gives raw mouse input if aiming feels heavy.
 - **Brief one-time hitch in brand-new areas:** Visiting an unseen area may compile a new graphics pipeline once, then save it to disk so future launches pre-warm it automatically.
-- **Upgrading from `v0.4.0rc` or `v0.3.0`:** Always extract `v0.4.5` into a fresh folder and run `Install.cmd` rather than overwriting older files (keep your `data\` folder for saves/settings). Expect a one-time shader/PSO warmup (~8–15 min) on first launch.
+- **Upgrading from `v0.4.5` or older:** Always extract `v0.4.6` into a fresh folder and run `Install.cmd` rather than overwriting older files (keep your `data\` folder for saves/settings and `cache\`). Upgrading from `v0.4.5` reuses ~99.99% of cached world PSOs; upgrading from `v0.4.0rc` or older runs a one-time shader/PSO warmup (~8–15 min).
 
 ---
 
