@@ -13,7 +13,7 @@ body:
     attributes:
       label: deVIant-2 version / commit
       description: Release tag or output of `vodka.exe --version`.
-      placeholder: v0.4.0rc
+      placeholder: v0.4.5
     validations:
       required: true
 

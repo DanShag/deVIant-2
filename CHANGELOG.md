@@ -1,5 +1,37 @@
 # Changelog
 
+## deVIant-2 v0.4.5
+
+Full Pascal (`sm_61` / GTX 10) stability, VRAM, Corner VS, shader-compiler, and HLSL compute optimization release on **VODKA 0.9.2** — verified across controlled GTX 1070 8 GB ABBA benchmarks and a continuous 5-hour live gameplay session (`0` errors, `0` crashes, `0` `DEVICE_HUNG`, `0` WDDM VRAM evictions, `1.2B` native Corner VS draws with `0` indirect `meshemu` fallbacks).
+
+### Highlights & changes since `v0.4.0rc`
+
+- **Indoor glass & reflective surface sky-leak fix (`ambient.rs`, `draw.rs`):** Clamps unoccluded exterior daytime sky leakage in `Role::Miss` reflections (`specular=1.0,0.0` in `ambient-live.txt`), replaces global UAV barriers with resource-targeted barriers on `views.image` (recovering `~0.37–0.55 ms` daytime GPU time), restores unconditional `Role::Resolve` gather under submit-ahead, adds `LAST_GATHER_FRAME` (`<= 2` frames) staleness expiry for live `F10` / `ambient-live.txt` switches, and disables `miss_replaced()` while `bound_light` is active.
+- **100% indirect mesh elimination on open-world/night scenes (`LARP_CORNER_VS_WAVE_FOLD=1`, `larp-shader`):** Folds pure waterfall select loops and uniform wave guards (`WaveAnyTrue`/`WaveActiveMin`/`WaveReadLaneFirst` with Pascal Rule 3 handle guards and multi-block loop-latch taint analysis) in `corner_vs.rs`, lowering **8 additional skipped mesh shaders** (`45f08139`, `0bd4d80a`, `170cce65`, `303fb5f0`, `42b65101`, `e448056c`, `08af929a`, `3e3a42ef`) directly onto native `vs_6_6` Corner VS. Cuts `meshemu_corner_indirect` from `327,680` to **`0`** (`-100%`), saves **`-1.03 ms`** daytime frame time and **`-304` to `-356 MB` VRAM** (`+220` to `+360 MB` extra VRAM headroom).
+- **Pascal-tuned compute HLSL replacements (`shaders/replace/`, `usable=166`):**
+  - `5cf00dc39042edaf` (`CS_GenerateShadowMasks_Checkerboard_NoHair`): `-60.2%` DXIL instructions, `-25.7%` live data, race-free `WaveReadLaneFirst` broadcast (`0` LDS, `0` barriers; ITS-safe on Volta/RTX+ as well as Pascal) — **`-29.7%` (`-0.538 ms`)** indoors and **`-19.9%` (`-0.146 ms`)** at night.
+  - `2dc364df5d3278b8` (`CS_FinalGather_0_1_1_0`): `-22.7%` live data — **`-11.9%`** daytime, **`-5.5%`** indoors, **`-4.5%`** night.
+  - `20b78ee12ecdb57d` & `f133e35efed2a48a` (`tiled_cascade_shadow_cbpppc.hlsli`): adapted from upstream VODKA (`ab5455fc` / `be6ce5d8` / `922e1d0e`) with exact 4-plane indoor PPPC volume culling (`-91%`/`-93%` instructions, `-97.5%` barriers; `f133e35e` drops below top-N indoors).
+- **Compiler & pipeline optimizations (`larp-shader`, `larp-gpu`):**
+  - **Depth-only dead-output pruning (`LARP_DEPTH_ONLY_PRUNE=1`):** Strips non-SV outputs from depth-only mesh/vertex pipelines (`1,024` pipelines pruned cleanly via isolated `Stage::host_override` + `inline_v2` fast guard). Color-linked component pruning (`LARP_LINK_MESH_PRUNE_THRESHOLD`) is kept opt-in (`default=0`) to avoid cold-startup cache bloat.
+  - **Pascal GP104 occupancy model (`LARP_PASCAL_OCCUPANCY=1`), IEEE-754 FP16 const/roundtrip folding (`LARP_FP16_FOLD=1`), sound `whole_quad` propagation (`LARP_WHOLE_QUAD_PROP=1`), and pressure-guarded sibling ALU CSE (`LARP_SIBLING_ALU_CSE=1`).**
+  - **Generalized road normal gradients (`LARP_ROAD_NORMAL_GRADIENTS=1`):** Ported from `ClemEsBot1/vodka-continued` (`34d99105`, adapting `@rison1337` VODKA `#1566`) across all 41 matching road pixel shaders.
+- **Selective Tier-1 memory, residency & stability ports from [ClemEsBot1/vodka-continued](https://git.gtahub.st/ClemEsBot1/vodka-continued) (GPL-3.0-or-later):**
+  - `LARP_RESIDENCY_TITLE_HEAP=1` (default ON, `d4c75bad`): raises `TitleHeap` residency priority on 8 GB GPUs (`0` WDDM evictions across 5h playtest peaking at `7,161 MB` VRAM).
+  - `poolheap::send` retired tile-mapping lifetime fix (`5b614d92`), FSR RCAS scratch trim (`dc055b61`), MVFG 10s idle input-pair free (`8238ea16`), per-pool `heapfeed`/`staging` arena reclaim (`0e10bed0`), `TextureReuse` trim (`bdef76f8`), `ptfx_CS_PreRenderViewportSprite` indirect dispatch clamp (`2ceec4ff`), verified title crash guards (`2bfc2617`), FSR/MVFG camera-cut & NaN/0 MV guards (`76289688`), 3rd hair strand-width table (`b6f2bd9c`), 256-stripe NVIDIA `FirstBind` (`1f1b23ae` + `06f72da4`), unlock before `relay_wait` (`f31f6643`), and `ReadbackMapping` RAII unmap (`b0724760`).
+
+### Measured on GTX 1070 8 GB OC (`1920×1080`, FSR `0.7` / `soft` / `0.25`, MVFG `2×`, `LARP_AMBIENT_SPECULAR=1.0,0`, Clean `LARP_CARD_TIMES=0`, warm cache)
+- **Daytime open-world walk (end-to-end ABBA vs `ea3ffd7`):** **`52.24 ms` (`19.14` real FPS, `~38–39` FPS MVFG 2×)** — **`-1.33 ms` raw (`+0.47` FPS)** / **`-0.91 ms` FE OLS** (`-1.06 ms` exact draw-matched), `p99 -0.98 ms`, **`-304 MB` VRAM** (`6494 → 6190 MB`, `+360 MB` headroom), `meshemu_corner_indirect: 327,680 → 0`.
+- **Night Station reference (end-to-end ABBA vs `ea3ffd7`):** **`44.58 ms` (`22.43` real FPS, `~45` FPS MVFG 2×)** — **`-0.33 ms` raw / `-0.60 ms` OLS**, `p99 -0.34 ms`, **`-274 MB` VRAM** (`5874 → 5600 MB`), `meshemu_corner_indirect: 131,072 → 0`.
+- **5-hour continuous live playtest (235.6 min active gameplay):** **`50.69 ms` mean (`20.71` real FPS, `~41` FPS MVFG 2×; min `20.2 ms` / `49.5` real FPS)**, `1,202,617,806` native Corner VS mesh draws (`0` indirect `meshemu` fallbacks), `0` errors, `0` crashes, `0` `DEVICE_HUNG`, `0` VRAM evictions.
+
+### Known issues in `v0.4.5`
+- **Indoor haze/smoke, bright floating dust motes & localized interior overexposure:** Outdoor visuals are clean, but inside certain dark or dimly lit interiors under non-RT (`LARP_RT_MISS=1`), thick glowing fog/smoke, bright white floating dust particles, localized surface overexposure (such as bright beds/windows), and unnatural ambient lighting can appear. Partially caused by unoccluded volumetric fog scattering (no default `air=` fog cap in `ambient-live.txt`) and dropped ray-traced sun-leak plug passes (`CS_RTDistantShadowTraceLeakPlug*`). Tracked for the next release.
+- **Rare axis-aligned square lighting/shadow cutoffs:** Under certain light sources (both indoors and outdoors), lighting or shadows can occasionally clip along a sharp rectangular tile edge. Tracked for investigation and bisection.
+- **In-game phone screen brightness inconsistency:** The phone screen can appear noticeably dark inside brightly lit interiors (where scene luminance `L` falls into the `15–84` dead zone of the `max(1/L, L^1.5/65536)` curve) while still looking slightly bright outdoors in direct noon daylight. Tracked for the next release.
+
+> **Upgrading from `v0.4.0rc` or `v0.3.0`:** Extract `v0.4.5` into a fresh folder (do not overwrite older folders) and keep your `data\` folder (saves/settings). Because `v0.4.5` updates `larp-shader` compiler passes and adds 3 new HLSL compute replacements (`usable=166`), the first launch runs a one-time shader/PSO warmup (~8–15 min depending on CPU); subsequent launches start fast from warm cache.
+
 ## deVIant-2 v0.4.0rc
 
 Major Pascal (`sm_61` / GTX 10) throughput, shader-compiler, latency, VRAM-stability, and lighting-quality release candidate on **VODKA 0.9.2** — preserving full console-grade visuals (`neutral=0`, 16× AF, full Series S LOD/cull/shadows/volumetrics/SSRO, working headlights/glass, `0` dropped meshes).

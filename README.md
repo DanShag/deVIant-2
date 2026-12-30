@@ -19,7 +19,7 @@ See [GitHub Releases](https://github.com/DanShag/deVIant-2/releases) and [CHANGE
 
 - **Console-grade visuals, no fake FPS shortcuts:** Full native Xbox Series S draw distance, LODs, shadows, volumetrics, `16×` anisotropic filtering, working car headlights/glass, and zero missing vehicle trim or world geometry.
 - **Real indirect lighting:** Uses directional bounce lighting instead of a flat gray fill, with live presets you can switch in-game and soft-knee highlight clamping (`ambient-live.txt`).
-- **Smooth frame pacing & lower latency on GTX 10:** Combines **AMD FSR 3.1.6** upscaling, a built-in Direct3D 12 frame generator (**MVFG 2×–4×**, no Tensor Cores needed), native vertex-shader lowering bypassing `meshemu` for almost every mesh shader (`-96.6%` indirect emulation draws), Pascal-optimized foliage/cloud shaders, background VRAM trimming, and `tickhold` latency reduction (~50% lower `tick→card` latency).
+- **Smooth frame pacing & lower latency on GTX 10:** Combines **AMD FSR 3.1.6** upscaling, a built-in Direct3D 12 frame generator (**MVFG 2×–4×**, no Tensor Cores needed), native vertex-shader lowering bypassing `meshemu` (`0` indirect `meshemu` fallbacks across 1.2B+ draws in a 5-hour playtest), Pascal-optimized foliage/cloud/shadow/GI compute shaders, `TitleHeap` residency priority + background VRAM trimming, and `tickhold` latency reduction (~50% lower `tick→card` latency).
 - **Easy to configure:** Change graphics, sharpening, lighting presets, and controls live inside the game with **`F10`**, or tweak a few plain-text lines in `Run-Pascal.cmd`.
 
 ---
@@ -88,9 +88,12 @@ Open `Run-Pascal.cmd` in Notepad to adjust the main options (no rebuild needed):
 | --- | --- | --- |
 | `LARP_UPSCALER` | `fsr` | `fsr` (AMD FSR 3.1.6, fastest and cleanest in motion on Pascal) or `xess` (needs `xess\libxess.dll`; slower and softer). Never use `dlss` on GTX 10. |
 | `LARP_SECONDARY_MIP_BIAS` | `soft` | AMD FSR 3.1-spec `-0.515` MIP bias (replaces `-1.515` over-sharpening and enables the native vectorized road shader). |
-| `LARP_NATIVE_CORNER_VS` | `1` | Lowers eligible mesh shaders directly to native 1-step `vs_6_6` Corner VS inside `larp-shader`, bypassing `meshemu` (`-96.6%` indirect emulation draws). Set `0` to fall back to `meshemu`. |
+| `LARP_NATIVE_CORNER_VS` | `1` | Lowers eligible mesh shaders directly to native 1-step `vs_6_6` Corner VS inside `larp-shader`, bypassing `meshemu` (`0` indirect `meshemu` draws in open-world/night scenes). Set `0` to fall back to `meshemu`. |
+| `LARP_CORNER_VS_WAVE_FOLD` | `1` | Folds pure waterfall loops and uniform wave guards in `corner_vs.rs`, lowering 8 additional skipped mesh shaders (`-1.03 ms`, `-300+ MB` VRAM). |
 | `LARP_PHASEA_ADCE` | `1` | Strips dead control dependencies and vertex-unpacking chains in Corner VS Phase A (`larp-shader`). |
+| `LARP_DEPTH_ONLY_PRUNE` | `1` | Strips unused non-SV outputs from depth-only mesh/vertex pipelines (`1,024` pipelines pruned cleanly). |
 | `LARP_CORNER_REPLACE` | `1` | Enables Pascal-tuned native `corner_vs` HLSL overrides for the top open-world foliage mesh shaders (`89a6`, `adc5`, `a6a6`). |
+| `LARP_RESIDENCY_TITLE_HEAP` | `1` | Keeps `TitleHeap` at high residency priority on 8 GB GPUs to prevent WDDM VRAM evictions during long sessions. |
 | `LARP_EXP_AMBIENT_CLEAN` | `1` | Skips small secondary/PIP viewports in the ambient pass. |
 | `LARP_FRAME_GENERATOR` | `mvfg` | Built-in D3D12 compute frame generator. |
 | `LARP_FG_TURN_RESET_RATE` | `400` | Resets MVFG when turning faster than `N` deg/sec (capped at `45°`/frame). |
@@ -103,7 +106,8 @@ Open `Run-Pascal.cmd` in Notepad to adjust the main options (no rebuild needed):
 
 - Do **not** enable `LARP_LAZY_PIPELINES=1` (causes heavy compile hitches while driving).
 - Do **not** enable `LARP_ASYNC_MESH=1` (drops thousands of mesh draws, causing missing buildings and pop-in).
-- Do **not** enable `LARP_HEAP_SCATTER=1` or `LARP_INLINE_GRAPHICS_BIND=1` (`+1.5` to `+2.2 ms` GPU regression on GP104).
+- Do **not** enable `LARP_HEAP_SCATTER=1`, `LARP_INLINE_GRAPHICS_BIND=1`, `LARP_COPY_SLAB_BUDGET=1`, or `LARP_CLAMP_HOIST=1` (tested on GP104 and proven neutral or slower).
+- Do **not** set `LARP_LINK_MESH_PRUNE_THRESHOLD=4` (triggers >16,000 color-linked re-translations and >20 min cold startup; kept opt-in `0`).
 - Do **not** set `LARP_MVFG_MAX_INFLIGHT=1` (causes alternating `17 ms / 85 ms` frame-pacing oscillation).
 - Do **not** re-add legacy `LARP_SKIP_PIPELINES=...` unless bisecting (breaks car headlights, glass, and indirect lighting).
 
@@ -116,7 +120,7 @@ ambient=6.0      # directional bounce GI strength (higher = brighter interiors/s
 neutral=0        # 0 = true directional bounce GI + AO (best visuals); 2 = flatter neutral fill
 chroma=1         # scrubs chromatic artifacts on foliage edges
 raymiss=1        # keeps sky reflection miss pass active
-specular=0       # 0 = off (enabling specular stand-in can leave dark ghosts on moving cars)
+specular=1.0,0.0 # bounds leaked exterior daytime sky in indoor reflections (Role::Miss targeted UAV barrier)
 replaced=0       # 0 = use native reflection path
 self=0.85        # feedback damping (prevents red/pink color runaway indoors)
 hue=1.6          # max per-channel saturation ratio vs luminance
@@ -143,9 +147,10 @@ scene=4.0        # caps night floor relative to slow scene luminance so nights s
 
 On a **GTX 1070 8 GB** at **1080p** (FSR `0.7`, full Xbox Series S graphics defaults, directional lighting, MVFG `2×`):
 
-- **Night reference scene (Station):** ~**22.5 real FPS** (`44.4 ms`, **45 FPS** displayed with MVFG 2×), 1% low above **20.2 real FPS**.
-- **Daytime open-world walk (foliage / houses / pier):** **18.5–19.9 real FPS** (`50.1–53.9 ms`, **37–40 FPS** displayed with MVFG 2×).
-- **Interiors (garages / shops):** **23–28 real FPS** (`35.8–44.4 ms`, **45–55+ FPS** displayed with MVFG 2×), with zero >120 ms freezes, ~50% lower `tick→card` latency (`~65–68 ms`), and clean VRAM headroom.
+- **5-hour continuous live playtest (open world, city, interiors, cutscenes):** **~20.7 real FPS mean** (`50.7 ms`, **~41 FPS** displayed with MVFG 2×; peaks up to **49.5 real FPS**), `0` crashes, `0` errors, `0` WDDM VRAM evictions, and `1.2B+` native Corner VS draws (`0` indirect `meshemu` fallbacks).
+- **Night reference scene (Station):** ~**22.4–22.7 real FPS** (`44.2–44.6 ms`, **45 FPS** displayed with MVFG 2×), 1% low **20.35–20.52 real FPS**, **`-274 MB` VRAM** (`5.60 GB` peak).
+- **Daytime open-world walk (foliage / houses / pier):** **19.1–20.7 real FPS** (`48.4–52.2 ms`, **38–41 FPS** displayed with MVFG 2×), **`-1.33 ms`** raw / **`-304 MB` VRAM** (`6.19 GB` peak) vs `v0.4.0rc` P0 baseline.
+- **Interiors:** **23–28 real FPS** (`35.8–44.4 ms`, **45–55+ FPS** displayed with MVFG 2×), with **`-29.7%`** faster checkerboard shadow masks (`5cf00dc3`) and faster final-gather GI (`2dc364df`).
 - **Stronger Pascal GPUs** (GTX 1070 Ti / 1080 / 1080 Ti) scale above these numbers and can comfortably try `LARP_UPSCALER_SCALE=0.75` (`1440×816`) or `0.8`.
 - **Need more FPS?** Lowering `LARP_UPSCALER_SCALE` to `0.6` (`1152×656`) or switching `ambient-live.txt` to `neutral=2` adds roughly **+3–6 real FPS**.
 
@@ -157,22 +162,20 @@ On a **GTX 1070 8 GB** at **1080p** (FSR `0.7`, full Xbox Series S graphics defa
 | Component | Specification |
 | --- | --- |
 | **CPU** | AMD Ryzen 7 5700X (8C/16T) |
-| **GPU** | ASUS ROG Strix GeForce GTX 1070 OC 8 GB (GP104 Pascal, `sm_61`, P0 `1949–1961 MHz` SM / `4568 MHz` VRAM, 160–170 W PL) |
+| **GPU** | ASUS ROG Strix GeForce GTX 1070 OC 8 GB (GP104 Pascal, `sm_61`, P0 `1949–1961 MHz` SM / `4551–4568 MHz` VRAM, 160–170 W PL) |
 | **RAM** | 32 GB DDR4-3600 (31 GiB usable) |
 | **OS / Driver** | Windows 11 x64 `26300`, NVIDIA Driver `582.78`, DirectX Agility SDK `1.620.2` |
-| **Profile & settings** | Xbox Series S (`--console series-s`), `1920×1080`, **FSR 3.1.6 `0.7` (`1344×752`)**, `soft` MIP bias + `RCAS 0.25`, **16× AF ON**, full native Series S LOD/cull/shadows/volumetrics/SSRO, `neutral=0` directional GI, **MVFG 2×**, `LARP_NATIVE_CORNER_VS=1`, `LARP_PHASEA_ADCE=1`, `LARP_CORNER_REPLACE=1`, RTSS off |
+| **Profile & settings** | Xbox Series S (`--console series-s`), `1920×1080`, **FSR 3.1.6 `0.7` (`1344×752`)**, `soft` MIP bias + `RCAS 0.25`, **16× AF ON**, full native Series S LOD/cull/shadows/volumetrics/SSRO, `neutral=0` directional GI + `specular=1.0,0.0`, **MVFG 2×**, `LARP_NATIVE_CORNER_VS=1`, `LARP_CORNER_VS_WAVE_FOLD=1`, `LARP_PHASEA_ADCE=1`, `LARP_DEPTH_ONLY_PRUNE=1`, `LARP_CORNER_REPLACE=1`, `LARP_RESIDENCY_TITLE_HEAP=1`, RTSS off |
 
-#### Measured GTX 1070 8 GB results (`v0.4.0rc`, Clean `LARP_CARD_TIMES=0`, warm cache)
+#### Measured GTX 1070 8 GB results (`v0.4.5`, Clean `LARP_CARD_TIMES=0`, warm cache)
 
 | Scenario | Real FPS (frame time) | Displayed FPS (MVFG 2×) | Notes |
 | --- | --- | --- | --- |
-| **Night Station reference** (`ABBA` Clean) | **`22.53 FPS`** (`44.39 ms`; `44.97 ms` cloud-verify pass) | **`45 FPS`** | **`20.25` real 1% low**, `−1.38 ms` vs pre-Goal-5 baseline, `SSIM 0.9969–0.9980`, `0` resets/errors |
-| **Daytime open-world walk** (Houses / Pier / Foliage) | **`18.5–19.9 FPS`** (`50.1–53.9 ms`; Foliage `58.4 ms` dense leaves) | **`37–40 FPS`** | **`−2.39 ms`** from Phase-A ADCE + native foliage Corner VS (`56.33 → 53.94 ms`), plus **`−0.20` to `−0.76 ms`** from unified cloud compute shaders (`−16.3%` GPU profiler on `8bbcbda6`+`776d835d`) |
-| **Interiors (garages & shops, 35-min live playtest)** | **`23–28 FPS`** (`35.8–44.4 ms`) | **`45–55+ FPS`** | `usable=163 refused=0`, `0` errors, `0` crashes, `0` `DEVICE_HUNG` |
-| **Dense city traffic stress** (`100%` traffic) | **`~20+ FPS`** (`~49.6 ms` baseline) | **`40–41 FPS`** | `pacer = 0.17 ms`, `tick→card` latency cut `~130 ms → ~65–68 ms`, `FgReserve = 0`, `freezes > 120 ms = 0` |
-| **Optional `FSR 0.75` (`1440×816`)** | **`19.8–20.2 FPS`** (`~49.5–50.5 ms`) | **`40 FPS`** | Costs `~+2.5 ms` over `0.70`; recommended on GTX 1070 Ti / 1080 / 1080 Ti |
-
-Compared to `v0.3.0`, `v0.4.0rc` lowers **394 additional multi-instance mesh shaders** onto Native Corner VS (`unique_skipped 469 → 23`, **`−96.6%`** `meshemu` indirect draws, cold warmup `10m50s → 7m53s`), adds Phase-A ADCE + native foliage Corner VS + unified cloud compute shaders (**`−1.4` to `−3.1 ms`** in open-world/night scenes), cuts `tick→card` latency by **~50%**, and integrates background VRAM trimming, crashguard, and NaN input sanitization.
+| **Daytime open-world walk** (end-to-end ABBA vs `ea3ffd7`) | **`19.14 FPS`** (`52.24 ms`; Houses `48.38`, Pier `51.53`, Leaves `57.71`) | **`38–41 FPS`** | **`-1.33 ms` raw (`-0.91 ms` FE OLS, `-1.06 ms` matched draws)**, `p99 -0.98 ms`, **`-304 MB` VRAM** (`6190 MB`, `+360 MB` room), `meshemu_corner_indirect: 327,680 → 0` |
+| **Night Station reference** (end-to-end ABBA vs `ea3ffd7`) | **`22.43 FPS`** (`44.58 ms`; `44.16 ms` Wave 4 ABBA) | **`45 FPS`** | **`-0.33 ms` raw (`-0.60 ms` OLS)**, `p99 -0.34 ms`, **`-274 MB` VRAM** (`5600 MB`, `+220 MB` room), `meshemu_corner_indirect: 131,072 → 0`, `MAE 1.86/255` |
+| **5-hour live playtest** (`235.6 min` gameplay, `2,827` windows) | **`20.71 FPS` mean** (`50.69 ms`, med `19.50 FPS`, max `49.5 FPS`) | **`~41 FPS` avg** | **`1,202,617,806` native Corner VS draws (`0` indirect `meshemu`)**, `0` errors, `0` crashes, `0` `DEVICE_HUNG`, `0` VRAM evictions (peak `7161 MB`), `usable=166 refused=0` |
+| **Interiors** (Wave 4 profiler on house interior) | **`23–28 FPS`** (Clean) | **`45–55+ FPS`** | `5cf00dc3` **`-29.7%`** (`1.814 → 1.276 ms`), `2dc364df` **`-5.5%`** (`0.938 → 0.886 ms`), `f133e35e` dropped below top-N, `1% low +0.53 FPS` |
+| **Optional `FSR 0.75` (`1440×816`)** | **`~20 FPS`** (`~49.5–50.5 ms`) | **`40 FPS`** | Costs `~+2.5 ms` over `0.70`; recommended on GTX 1070 Ti / 1080 / 1080 Ti |
 
 </details>
 
@@ -214,11 +217,13 @@ Compared to `v0.3.0`, `v0.4.0rc` lowers **394 additional multi-instance mesh sha
 
 ## Troubleshooting & known issues
 
-- **Overbright reflections / white-blue glare on indoor glass and glossy surfaces (Known issue in `v0.4.0rc`):** On non-RT GPUs (`LARP_RT_MISS=1`), missed ray-traced specular reflections currently fall back to an unoccluded daytime sky/environment probe indoors. Glass display cases in shops, car windows/clearcoat inside garages, and shiny metallic surfaces indoors can appear overly bright or pale blue-white. You can test alternative presets live via **`F10 → Lighting preset`** or tune `ambient-live.txt` (or try `neutral=2` from `ambient-live-defaut.txt`); a proper indoor reflection-attenuation fix is tracked for the next release.
+- **Indoor fog/smoke, bright floating dust motes & localized overexposure (Known issue in `v0.4.5`):** Outdoor visuals are clean, but inside certain dark or mixed-lighting interiors under `LARP_RT_MISS=1`, dense glowing haze/smoke, bright white floating dust particles, localized surface overexposure (bright windows/beds), and unnatural lighting can appear. This stems from unoccluded volumetric fog scattering (no `air=` fog cap active by default) and dropped ray-traced sun-leak plug passes (`CS_RTDistantShadowTraceLeakPlug*`). Tracked for the next release.
+- **Rare square lighting/shadow cutoffs (Known issue in `v0.4.5`):** Under certain light sources, lighting or shadows can occasionally clip along a sharp rectangular tile boundary. Tracked for investigation and bisection.
+- **In-game phone screen brightness inconsistency (Known issue in `v0.4.5`):** The phone screen can appear noticeably dark in bright interiors (e.g. brightly lit offices/banks where scene luminance falls into the mid-range dead zone of the current emissive curve) while still appearing slightly bright outdoors at noon. Tracked for the next release.
 - **Stuttery frame pacing with MSI Afterburner / RTSS running:** Exclude `vodka.exe` in RTSS. External latency markers interfere with NVIDIA Reflex pacing.
 - **FPS dips in heavy gunfights / dense intersections:** On a GTX 1070 8 GB, peak combat scenes can still dip toward `~15` real FPS. Lowering `LARP_UPSCALER_SCALE` to `0.6`–`0.65` helps; disabling MVFG (`LARP_FRAME_GENERATION=off`) gives raw mouse input if aiming feels heavy.
 - **Brief one-time hitch in brand-new areas:** Visiting an unseen area may compile a new graphics pipeline once, then save it to disk so future launches pre-warm it automatically.
-- **Upgrading from `v0.3.0`:** Always extract `v0.4.0rc` into a fresh folder and run `Install.cmd` rather than overwriting old `v0.3.0` files (keep your `data\` folder for saves/settings). Expect a one-time shader/PSO warmup (~8–15 min) on first launch.
+- **Upgrading from `v0.4.0rc` or `v0.3.0`:** Always extract `v0.4.5` into a fresh folder and run `Install.cmd` rather than overwriting older files (keep your `data\` folder for saves/settings). Expect a one-time shader/PSO warmup (~8–15 min) on first launch.
 
 ---
 
@@ -257,6 +262,7 @@ The compiled executable is written to `<CARGO_TARGET_DIR>\release\vodka.exe`. St
 `deVIant-2` stands on the shoulders of the open-source `VIctory` / `larp` / `VODKA` / Pascal community:
 
 - **[skuza / VODKA](https://github.com/skuza-oss/vodka)** (`v0.9.2`) — core Windows x64 runtime, CPU/GPU pipeline optimizations, `larp-shader` translator, FSR 3.1/XeSS/MVFG integration, and `F10` live settings UI.
+- **[ClemEsBot1 / vodka-continued](https://git.gtahub.st/ClemEsBot1/vodka-continued)** (and upstream contributors incl. `@rison1337` VODKA `#1566`) — selective Tier-1 memory/residency/stability ports (`LARP_RESIDENCY_TITLE_HEAP`, `poolheap` retirement fix, FSR/MVFG/staging/TextureReuse trims, crash guards, 256-stripe `FirstBind`, generalized 41-shader road normal gradients).
 - **[recompdev / Tequila](https://github.com/recompdev/tequila)** (`2dc2158`) — GP104 compiler passes (`FLM3`, bounded loops, 32-thread compute widening, LDS preload), VRAM trim, OOM give-back, `copyslab`/`cardawake`/`depthmem`/`tickhold`/`bubbles`, `crashguard`, NaN input sanitizer, and SM 6.6 shader replacements.
 - **CheatoOfficial / PascalVODKA** — original VODKA + GTX 10 integration, launcher workflows, `ambient-live.txt` presets, and Pascal tuning.
 - **[cicicitroen / pascal-gtx10](https://github.com/cicicitroen/pascal-gtx10)** — GTX 10 mesh-proxy integration, `LARP_RT_MISS` local-shadow miss forms, ambient stand-in, and Pascal fixes.
