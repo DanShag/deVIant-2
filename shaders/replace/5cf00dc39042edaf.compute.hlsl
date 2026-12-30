@@ -1368,15 +1368,17 @@ void main(uint3 gid : SV_GroupID, uint gti : SV_GroupIndex) {
 
                     [loop]
                     for (int dx = -1; dx <= 1; ++dx) {
-                        int nx = clamp(int(localX) + dx, 0, 4);
+                        int nx = clamp(int(localX) + dx, 0, 3);
                         [loop]
                         for (int dy = -1; dy <= 1; ++dy) {
                             if (dx == 0 && dy == 0) continue;
-                            int ny = clamp(int(localY) + dy, 0, 8);
-                            uint nLane = uint((ny << 2) + nx) & 31u;
+                            int ny = clamp(int(localY) + dy, 0, 7);
+                            uint nLane = uint((ny << 2) + nx);
+                            // Keep WaveReadLaneAt outside the per-lane activeMask branch so all
+                            // surviving lanes execute the shuffle uniformly (ITS / sm_70+ safe).
+                            float nZ = asfloat(WaveReadLaneAt(asuint(linearZ), nLane));
+                            uint nS = WaveReadLaneAt(sA_q, nLane);
                             if ((activeMask & (1u << nLane)) != 0u) {
-                                float nZ = asfloat(WaveReadLaneAt(asuint(linearZ), nLane));
-                                uint nS = WaveReadLaneAt(sA_q, nLane);
                                 float nErr = abs(1.0f - absOtherZ / abs(nZ));
                                 bool better = (nErr < bestErr);
                                 bestErr = min(nErr, bestErr);
