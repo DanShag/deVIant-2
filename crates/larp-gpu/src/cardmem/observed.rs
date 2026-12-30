@@ -120,6 +120,14 @@ struct Session {
     pressure: u32,
     samples: u64,
     over_target: u64,
+    /// Cumulative high-water marks across live F10 settings changes so
+    /// switching scale/quality mid-session never hides earlier VRAM pressure.
+    session_windows: u64,
+    session_peak_mb: u32,
+    session_max_pressure: u32,
+    session_over_target: u64,
+    session_samples: u64,
+    segments: u32,
 }
 
 fn median(values: &mut [u32]) -> u32 {
@@ -137,10 +145,34 @@ impl Session {
         driver: &str,
     ) -> Option<VramObserved> {
         if self.settings != settings {
-            *self = Self {
-                settings,
-                ..Self::default()
-            };
+            if !self.used.is_empty() {
+                tracing::info!(
+                    segment = self.segments,
+                    windows = self.used.len(),
+                    peak_used_mb = self.peak,
+                    max_pressure_level = self.pressure,
+                    over_target_samples = self.over_target,
+                    total_samples = self.samples,
+                    session_windows = self.session_windows,
+                    session_peak_mb = self.session_peak_mb,
+                    session_max_pressure = self.session_max_pressure,
+                    session_over_target = self.session_over_target,
+                    session_samples = self.session_samples,
+                    old_upscaler_mode = %self.settings.upscaler_mode,
+                    new_upscaler_mode = %settings.upscaler_mode,
+                    old_resolution = %self.settings.resolution,
+                    new_resolution = %settings.resolution,
+                    "vram-observed: settings changed; preserving cumulative session high-water marks and resetting per-profile window"
+                );
+            }
+            self.settings = settings;
+            self.used.clear();
+            self.budgets.clear();
+            self.peak = 0;
+            self.pressure = 0;
+            self.samples = 0;
+            self.over_target = 0;
+            self.segments = self.segments.saturating_add(1);
         }
         self.used.push(window.used);
         self.budgets.push(window.budget);
@@ -148,6 +180,11 @@ impl Session {
         self.pressure = self.pressure.max(window.pressure);
         self.samples += window.samples;
         self.over_target += window.over_target;
+        self.session_windows += 1;
+        self.session_peak_mb = self.session_peak_mb.max(window.peak);
+        self.session_max_pressure = self.session_max_pressure.max(window.pressure);
+        self.session_over_target += window.over_target;
+        self.session_samples += window.samples;
         if self.used.len() < 3 {
             return None;
         }
@@ -270,5 +307,48 @@ mod tests {
             )
             .is_none()
         );
+    }
+
+    #[test]
+    fn live_settings_change_preserves_cumulative_session_high_water() {
+        let mut s = Session::default();
+        let mut hot = Window::default();
+        hot.sample(
+            Figures {
+                system: 7200 << 20,
+                budget: 7200 << 20,
+                used: 7161 << 20,
+            },
+            4,
+        );
+        let mut calm = Window::default();
+        calm.sample(
+            Figures {
+                system: 7200 << 20,
+                budget: 7200 << 20,
+                used: 5200 << 20,
+            },
+            0,
+        );
+        let base = Settings::default();
+        for _ in 0..3 {
+            let _ = s.record(hot, base.clone(), "card", "driver");
+        }
+        assert_eq!(s.session_peak_mb, 7161);
+        assert_eq!(s.session_max_pressure, 4);
+        assert_eq!(s.session_windows, 3);
+        let changed = Settings {
+            upscaler_mode: "performance".into(),
+            ..base
+        };
+        assert!(s.record(calm, changed, "card", "driver").is_none());
+        // Per-profile window reset, but cumulative high-water marks survived.
+        assert_eq!(s.peak, 5200);
+        assert_eq!(s.pressure, 0);
+        assert_eq!(s.session_peak_mb, 7161);
+        assert_eq!(s.session_max_pressure, 4);
+        assert_eq!(s.session_windows, 4);
+        assert_eq!(s.session_over_target, 3);
+        assert_eq!(s.segments, 1);
     }
 }

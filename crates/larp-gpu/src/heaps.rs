@@ -942,21 +942,31 @@ fn trim_idle_spare(growth: Growth, empty: bool, empty_since: Option<u64>, now: u
 pub(crate) fn trim_idle_card_spare() {
     let Some(f) = crate::cardmem::figures() else { return };
     let Some(idle_ms) = card_spare_idle_ms(f, crate::cardmem::tight_budget()) else { return };
+    let _ = trim_idle_card_spares_for(idle_ms);
+}
+
+/// Releases all cold, fully empty DEFAULT heaps across [`CARD_KINDS`] idle
+/// for at least `idle_ms`, returning the total heap bytes accepted by the
+/// async release queue. Called by the background VRAM trimmer at
+/// `Tier::Critical` (`>= 88%`) and `Tier::Over`, as well as on urgent OOM.
+pub(crate) fn trim_idle_card_spares_for(idle_ms: u64) -> u64 {
     let now = crate::host::now_ms();
     // Start the worker outside the pool lock. Only a nonblocking offer
     // happens under it, so a refused spare never disappears from the pool.
-    let Some(queue) = crate::host::release_queue() else { return };
+    let Some(queue) = crate::host::release_queue() else { return 0 };
+    let mut queued = 0u64;
     for kind in CARD_KINDS {
         let mut pool = pool(kind);
         let growth = pool.growth;
-        offer_idle_spare(&mut pool.heaps, growth, now, idle_ms, |heap| {
+        queued = queued.saturating_add(offer_all_idle_spares(&mut pool.heaps, growth, now, idle_ms, |heap| {
             let bytes = heap.size;
             // Keep hostmem charged through destruction. On refusal remove
             // the heap before ReleaseBatch::drop can uncharge or destroy it.
             let batch = ReleaseBatch { heaps: vec![(kind, heap)], _reservation: None, relief: false };
             queue.offer(batch, bytes).map(|mut back| back.heaps.pop().unwrap().1)
-        });
+        }));
     }
+    queued
 }
 
 /// Offers one spare of each PC kind nobody used for [`UPLOAD_IDLE_MS`] to the
@@ -984,6 +994,32 @@ fn offer_idle_spare<H>(
     }
 }
 
+fn offer_all_idle_spares<H>(
+    heaps: &mut [Option<Heap<H>>],
+    growth: Growth,
+    now: u64,
+    idle_ms: u64,
+    mut offer: impl FnMut(Heap<H>) -> Option<Heap<H>>,
+) -> u64 {
+    let mut queued = 0u64;
+    for slot in heaps.iter_mut() {
+        let eligible = slot
+            .as_ref()
+            .is_some_and(|h| trim_idle_spare(growth, h.empty(), h.empty_since, now, idle_ms));
+        if !eligible {
+            continue;
+        }
+        let heap = slot.take().expect("checked eligible");
+        let bytes = heap.size;
+        if let Some(back) = offer(heap) {
+            *slot = Some(back);
+            break;
+        }
+        queued = queued.saturating_add(bytes);
+    }
+    queued
+}
+
 #[cfg(test)]
 mod tests {
     use super::*;
@@ -1007,6 +1043,45 @@ mod tests {
             free_bytes: FIXED_TILE_HEAP, empty_since: Some(0),
         };
         assert_eq!(free_mb(&[fragmented(), None, fragmented(), Some(spare)]), 1 + (FIXED_TILE_HEAP >> 20));
+    }
+
+    #[test]
+    fn offer_all_idle_spares_reclaims_every_eligible_heap_and_stops_on_refusal() {
+        let spare = |size: u64, since: u64| Some(Heap {
+            heap: (),
+            size,
+            free: BTreeMap::from([(0, size)]),
+            free_bytes: size,
+            empty_since: Some(since),
+        });
+        let busy = Some(Heap {
+            heap: (),
+            size: 16 << 20,
+            free: BTreeMap::new(),
+            free_bytes: 0,
+            empty_since: None,
+        });
+        let mut heaps = [spare(16 << 20, 0), busy, spare(32 << 20, 100), spare(8 << 20, 4_500)];
+        let queued = offer_all_idle_spares(&mut heaps, Growth::default(), 5_000, 1_000, |_| None);
+        assert_eq!(queued, 48 << 20);
+        assert!(heaps[0].is_none());
+        assert!(heaps[1].is_some());
+        assert!(heaps[2].is_none());
+        assert!(heaps[3].is_some(), "recent spare under idle_ms stays warm");
+
+        let mut heaps = [spare(16 << 20, 0), spare(16 << 20, 0)];
+        let mut accepted = 0;
+        let queued = offer_all_idle_spares(&mut heaps, Growth::default(), 10_000, 1_000, |h| {
+            if accepted == 0 {
+                accepted += 1;
+                None
+            } else {
+                Some(h)
+            }
+        });
+        assert_eq!(queued, 16 << 20);
+        assert!(heaps[0].is_none());
+        assert!(heaps[1].is_some(), "refused spare is returned to its pool slot");
     }
 
     #[test]

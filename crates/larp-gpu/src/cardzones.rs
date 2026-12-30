@@ -39,8 +39,9 @@
 //! them ([`layers_landed`]). The time between two lists' zones on a queue
 //! is the card idle, or lists that take no timestamps: the copy queue's
 //! (below), those of the layer's that are no flight's (the relay's fetch of card
-//! copies' pieces, frame generation's), and every list of a submission
-//! that was waited for at once, which lands nothing.
+//! copies' pieces, dedicated present-queue flips), and every list of a submission
+//! that was waited for at once, which lands nothing. Graphics-queue frame
+//! generation lists take timestamps through [`standalone_begin`]..[`standalone_landed`].
 //!
 //! The copy queue's lists take none. Its timestamps are a query heap of
 //! their own kind, and under vkd3d-proton the copy queue is the card's
@@ -337,6 +338,47 @@ pub(crate) fn close(list: &HostList) {
         return;
     }
     close_on(&list.list, &list.zones);
+}
+
+/// Begins a single-zone timestamp stretch on a standalone layer list (such as
+/// frame generation on the graphics queue) that is not part of a title flight.
+/// Zero-cost no-op when `LARP_CARD_TIMES` and Tracy are both off.
+pub(crate) fn standalone_begin(list: &ID3D12GraphicsCommandList, zones: &OnList, name: &'static str) {
+    let timed = times();
+    if !timed && !(larp_tracy::ON && larp_tracy::connected()) {
+        return;
+    }
+    zones.reset();
+    {
+        let mut m = zones.marks();
+        if m.stamps.is_none() {
+            m.stamps = stamps(3);
+        }
+    }
+    marked(list, zones, name.as_ptr() as u64 | 1, None, Cow::Borrowed(name), timed);
+}
+
+/// Closes a standalone list's timestamp stretch before `list.Close()`.
+pub(crate) fn standalone_end(list: &ID3D12GraphicsCommandList, zones: &OnList) {
+    if !on() {
+        return;
+    }
+    close_on(list, zones);
+}
+
+/// Captures the queue clock right before executing a standalone list on `queue`.
+pub(crate) fn standalone_sending(host: &crate::host::Host, queue: usize) -> Sending {
+    if times() { Sending::now(host, queue) } else { Sending::default() }
+}
+
+/// Lands a completed standalone list's timestamps once its fence has completed,
+/// resetting `zones` so repeated reaps never double-account the same run.
+pub(crate) fn standalone_landed(queue: usize, zones: &OnList, sent: Sending) {
+    if !on() {
+        return;
+    }
+    landed_on(queue, zones, sent);
+    zones.reset();
 }
 
 /// [`close`] of `list`, whose marks are `zones`.
@@ -1106,5 +1148,14 @@ mod tests {
             assert_eq!(text, expected);
             assert_eq!(text.as_ptr(), buffer);
         }
+    }
+
+    #[test]
+    fn standalone_landed_is_safe_and_idempotent_on_empty_zones() {
+        let zones = OnList::default();
+        standalone_landed(crate::queues::GRAPHICS, &zones, Sending::default());
+        assert_eq!(zones.marks().closed, 0);
+        zones.reset();
+        assert_eq!(zones.marks().closed, 0);
     }
 }

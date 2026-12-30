@@ -1719,6 +1719,9 @@ struct OwnList {
     allocator: ID3D12CommandAllocator,
     list: ID3D12GraphicsCommandList,
     sent: u64,
+    zones: crate::cardzones::OnList,
+    sent_at: crate::cardzones::Sending,
+    zones_landed: bool,
 }
 
 /// Number of picture slots in the dedicated-queue MVFG ring: covers up to 3
@@ -2167,6 +2170,21 @@ impl Presenting {
         if self.owner == Generator::Dlss {
             crate::framewarp::finish_private(&self.fence, done.0);
         }
+        if !self.lists.is_empty() {
+            let mut completed: Vec<usize> = self
+                .lists
+                .iter()
+                .enumerate()
+                .filter(|(_, l)| l.sent != 0 && l.sent <= done.0 && !l.zones_landed)
+                .map(|(i, _)| i)
+                .collect();
+            completed.sort_unstable_by_key(|&i| self.lists[i].sent);
+            for i in completed {
+                let l = &mut self.lists[i];
+                crate::cardzones::standalone_landed(crate::queues::GRAPHICS, &l.zones, l.sent_at);
+                l.zones_landed = true;
+            }
+        }
         retire_completed(&mut self.retiring, done);
         if self.owner == Generator::Dlss {
             crate::framewarp::trim_disabled();
@@ -2208,13 +2226,19 @@ impl Presenting {
     /// finished (a new one if none has), runs it on the graphics queue and
     /// signals our fence behind it. False if there was no list or it did
     /// not run.
-    fn run(&mut self, host: &Host, record: impl FnOnce(&ID3D12GraphicsCommandList)) -> bool {
-        self.run_if(host, record, |_| true)
-    }
-
-    fn run_if(
+    fn run_tagged(
         &mut self,
         host: &Host,
+        zone: &'static str,
+        record: impl FnOnce(&ID3D12GraphicsCommandList),
+    ) -> bool {
+        self.run_if_tagged(host, zone, record, |_| true)
+    }
+
+    fn run_if_tagged(
+        &mut self,
+        host: &Host,
+        zone: &'static str,
         record: impl FnOnce(&ID3D12GraphicsCommandList),
         submit: impl FnOnce(&Cadence) -> bool,
     ) -> bool {
@@ -2229,7 +2253,14 @@ impl Presenting {
                         let list: ID3D12GraphicsCommandList =
                             host.device.CreateCommandList(0, D3D12_COMMAND_LIST_TYPE_DIRECT, &allocator, None)?;
                         list.Close()?;
-                        Ok(OwnList { allocator, list, sent: 0 })
+                        Ok(OwnList {
+                            allocator,
+                            list,
+                            sent: 0,
+                            zones: crate::cardzones::OnList::default(),
+                            sent_at: crate::cardzones::Sending::default(),
+                            zones_landed: true,
+                        })
                     })()
                 };
                 match made {
@@ -2250,16 +2281,22 @@ impl Presenting {
             (|| -> windows::core::Result<()> {
                 own.allocator.Reset()?;
                 own.list.Reset(&own.allocator, None)?;
+                crate::cardzones::standalone_begin(&own.list, &own.zones, zone);
                 record(&own.list);
+                crate::cardzones::standalone_end(&own.list, &own.zones);
                 own.list.Close()
             })()
         };
         if let Err(error) = recorded {
+            own.zones.reset();
+            own.zones_landed = true;
             tracing::warn!(%error, "frame generation: a list of ours did not record");
             return false;
         }
         // Recording the back-buffer copy may itself have missed the spacing window.
         if !submit(&self.cadence) {
+            own.zones.reset();
+            own.zones_landed = true;
             return false;
         }
         // The queue may have accepted the list before signaling failed.
@@ -2267,6 +2304,7 @@ impl Presenting {
         let Some(next) = next_signal(self.sent) else {
             crate::host::fail(format_args!("{:?} signal exhausted at {}", self.owner, self.sent));
         };
+        let sent_at = crate::cardzones::standalone_sending(host, crate::queues::GRAPHICS);
         let submitted = time_hitch(HITCH_FG_SUBMIT, || {
             host.run_own(&own.list, &self.fence, next)
         });
@@ -2275,6 +2313,8 @@ impl Presenting {
         }
         self.sent = next;
         own.sent = self.sent;
+        own.sent_at = sent_at;
+        own.zones_landed = false;
         true
     }
 
@@ -2314,7 +2354,14 @@ impl Presenting {
                         let list: ID3D12GraphicsCommandList =
                             host.device.CreateCommandList(0, D3D12_COMMAND_LIST_TYPE_DIRECT, &allocator, None)?;
                         list.Close()?;
-                        Ok(OwnList { allocator, list, sent: 0 })
+                        Ok(OwnList {
+                            allocator,
+                            list,
+                            sent: 0,
+                            zones: crate::cardzones::OnList::default(),
+                            sent_at: crate::cardzones::Sending::default(),
+                            zones_landed: true,
+                        })
                     })()
                 };
                 match made {
@@ -2557,7 +2604,12 @@ impl Presenting {
                 .is_some()
             }
         } else {
-            self.run_if(host, |list| {
+            let zone = match self.owner {
+                Generator::Mvfg => "layer: frame generation present (MVFG)",
+                Generator::Fsr => "layer: frame generation present (FSR)",
+                Generator::Dlss => "layer: frame generation present (DLSS)",
+            };
+            self.run_if_tagged(host, zone, |list| {
                 let mut state = D3D12_RESOURCE_STATE_PRESENT;
                 let to = |state: &mut D3D12_RESOURCE_STATES, next: D3D12_RESOURCE_STATES| {
                     if *state != next {
@@ -3377,7 +3429,12 @@ pub(crate) fn present(
     {
         host.graphics_wait_fence(&p.present_fence, wait_pres);
     }
-    let ran = p.run(host, |list| {
+    let fg_zone = match generator {
+        Generator::Mvfg => "layer: frame generation (MVFG)",
+        Generator::Fsr => "layer: frame generation (FSR)",
+        Generator::Dlss => "layer: frame generation (DLSS)",
+    };
+    let ran = p.run_tagged(host, fg_zone, |list| {
         if feature.is_none() {
             made = Some(make_feature(wanted, generator).map(Arc::new));
             feature = made.clone().flatten();
@@ -3994,7 +4051,7 @@ fn streamline_frame(
     let mut field = p.warp_field.take();
     let mut field_recorded = false;
     let mut field_failed = false;
-    let ran = p.run(host, |list| {
+    let ran = p.run_tagged(host, "layer: frame generation (DLSS prep)", |list| {
         // SAFETY: an open list of ours; the title's picture read where its
         // layout holds a copy's read or bracketed to where one does; our
         // picture and input copies in their states of rest, left in them.

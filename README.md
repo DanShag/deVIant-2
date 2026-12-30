@@ -113,7 +113,7 @@ Open `Run-Pascal.cmd` in Notepad to adjust the main options (no rebuild needed):
 
 #### Live lighting (`ambient-live.txt`)
 
-`ambient-live.txt` is polled every 0.5 seconds while the game runs — edit, save, and see changes immediately (or switch presets in **`F10 → Lighting preset`**). A backup of the neutral-fill profile is kept in `ambient-live-defaut.txt`.
+`ambient-live.txt` is polled every 0.5 seconds while the game runs — edit, save, and see changes immediately (or switch presets in **`F10 → Lighting preset`**). A backup of the neutral-fill profile is kept in `ambient-live-default.txt`.
 
 ```ini
 ambient=6.0      # directional bounce GI strength (higher = brighter interiors/shadows)

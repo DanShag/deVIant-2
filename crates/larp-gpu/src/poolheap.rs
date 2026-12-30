@@ -171,6 +171,10 @@ struct State {
     /// tried again.
     refused: Vec<(usize, usize, u64)>,
     reset: ResetViews,
+    /// Set whenever a layout is retired (by `place` or `trim_layouts`) so the
+    /// next replacement layout drains old GPU/descriptor/reaper references
+    /// before allocating a new 1.3-1.7 GB AliasPool heap.
+    pending_reclaim: bool,
 }
 // SAFETY: D3D12 objects are free-threaded.
 unsafe impl Send for State {}
@@ -184,6 +188,16 @@ fn state() -> std::sync::MutexGuard<'static, Option<State>> {
 fn let_go() -> bool {
     static ON: std::sync::OnceLock<bool> = std::sync::OnceLock::new();
     *ON.get_or_init(|| crate::enabled_by_default("LARP_ALIAS_LET_GO"))
+}
+
+/// `LARP_ALIAS_DRAIN_ON_RESET` (default on): when an AliasPool layout is
+/// retired (e.g. F10 FSR scale change / frame reset), settle in-flight GPU
+/// submissions, clear expired alias-pool descriptor slots, and flush the
+/// async reaper/release queues before allocating the replacement AliasPool
+/// so old and new 1.3-1.7 GB pools never overlap in VRAM.
+fn drain_on_reset() -> bool {
+    static ON: std::sync::OnceLock<bool> = std::sync::OnceLock::new();
+    *ON.get_or_init(|| crate::enabled_by_default("LARP_ALIAS_DRAIN_ON_RESET"))
 }
 
 // Standalone targets can outlive a reset through slots the title never rewrites.
@@ -248,6 +262,7 @@ impl State {
                 }
             }
             self.reset.enqueue(layout.released.drain(), frame);
+            self.pending_reclaim = true;
             retired.push(layout);
         }
     }
@@ -384,6 +399,26 @@ impl ResetViews {
             return None;
         }
         self.after = 0;
+        let batch = std::mem::take(&mut self.keys);
+        if self.loose_bytes >= LOOSE_LEAST {
+            let keys = std::mem::take(&mut self.loose);
+            self.enqueue(keys, frame);
+        }
+        Some(batch)
+    }
+
+    /// Immediate drain for retired AliasPool view keys right before a
+    /// replacement layout is allocated: requires every GPU submission to have
+    /// finished (`started == finished`), drains retired layout `keys` without
+    /// waiting for the 3-frame recording grace, and leaves unrelated small
+    /// `loose` targets untouched.
+    fn take_for_alias_reset(&mut self, frame: u64, (started, finished): (u64, u64)) -> Option<HashSet<u64>> {
+        if self.keys.is_empty() || started != finished {
+            return None;
+        }
+        self.after = 0;
+        self.wait_submission = None;
+        self.last_drain = Some(frame);
         let batch = std::mem::take(&mut self.keys);
         if self.loose_bytes >= LOOSE_LEAST {
             let keys = std::mem::take(&mut self.loose);
@@ -695,6 +730,33 @@ fn same(a: &D3D12_RESOURCE_DESC, b: &D3D12_RESOURCE_DESC) -> bool {
         == (b.Dimension, b.Width, b.Height, b.DepthOrArraySize, b.MipLevels, b.Format, b.SampleDesc.Count, b.SampleDesc.Quality, b.Flags)
 }
 
+fn take_reset_views_for_alias_drain(frame: u64, submissions: (u64, u64)) -> Option<HashSet<u64>> {
+    let mut g = state();
+    let reset = &mut g.as_mut()?.reset;
+    let keys = reset.take_for_alias_reset(frame, submissions);
+    sync_reset_atomics(reset);
+    keys
+}
+
+fn reclaim_retired_layouts(retired_now: usize) {
+    let start = std::time::Instant::now();
+    let before_host_mb = crate::hostmem::now().total(crate::hostmem::Place::Card) >> 20;
+    let before_vram_mb = crate::cardmem::fresh_figures().map(|f| f.used >> 20);
+    let cleared_slots = crate::host::drain_for_alias_reset(take_reset_views_for_alias_drain);
+    let after_host_mb = crate::hostmem::now().total(crate::hostmem::Place::Card) >> 20;
+    let after_vram_mb = crate::cardmem::fresh_figures().map(|f| f.used >> 20);
+    tracing::info!(
+        retired_now,
+        cleared_slots,
+        before_host_mb,
+        after_host_mb,
+        before_vram_mb,
+        after_vram_mb,
+        elapsed_ms = start.elapsed().as_secs_f64() * 1000.0,
+        "alias pool: drained retired layout before allocating replacement"
+    );
+}
+
 fn place(address: usize, desc: &D3D12_RESOURCE_DESC) -> Option<Where> {
     let (placement, range) = crate::regions::pool_at(address)?;
     if !crate::cardmem::share_pool() {
@@ -725,11 +787,17 @@ fn place(address: usize, desc: &D3D12_RESOURCE_DESC) -> Option<Where> {
         }
         s.prune(placement, &live, crate::frame::current(), let_go(), &mut retired);
         sync_reset_atomics(&s.reset);
-        if !retired.is_empty() {
-            // Release the old heaps before budgeting a new layout. Recheck
+        if !retired.is_empty() || s.pending_reclaim {
+            let retired_now = retired.len();
+            s.pending_reclaim = false;
+            // Release the old heaps and drain in-flight GPU/view/reaper
+            // references before budgeting a replacement layout. Recheck
             // the reservation and owner after dropping and retaking STATE.
             drop(g);
             retired.clear();
+            if drain_on_reset() {
+                reclaim_retired_layouts(retired_now);
+            }
             g = state();
             continue;
         }
@@ -2204,6 +2272,25 @@ mod reset_tests {
         assert!(reset.take(13, (60, 59)).is_none());
         assert_eq!(reset.take(14, (60, 60)), Some(HashSet::from([42])));
         assert!(reset.take(15, (61, 61)).is_none());
+    }
+
+    #[test]
+    fn alias_reset_drain_takes_retired_keys_when_idle_without_waiting_grace() {
+        let mut reset = ResetViews::default();
+        reset.enqueue([101, 102], 10);
+        // A small loose target destroyed on a later frame stays in `loose`
+        // rather than joining frame 10's reset batch.
+        reset.enqueue_loose([201], 1 << 20, 11);
+        // Must still refuse while GPU submissions remain in flight.
+        assert!(reset.take_for_alias_reset(11, (50, 49)).is_none());
+        // Once settled (`started == finished`), drains immediately without waiting for frame 13.
+        assert_eq!(
+            reset.take_for_alias_reset(11, (50, 50)),
+            Some(HashSet::from([101, 102]))
+        );
+        // Unrelated small loose target views stay queued in `loose`.
+        assert_eq!(reset.loose, HashSet::from([201]));
+        assert!(reset.take_for_alias_reset(11, (50, 50)).is_none());
     }
 
     #[test]

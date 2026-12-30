@@ -2650,6 +2650,13 @@ fn bury(finished: u64) {
     drop_retired(done.into_iter().map(|(_, object)| object));
 }
 
+/// Drops all retired objects immediately while the GPU is completely idle
+/// (`started() == finished()`), including lagged `sweepfree` batches.
+fn bury_all_idle() {
+    sweepfree::bury_all_idle();
+    bury(u64::MAX);
+}
+
 /// Called after the submission tags for these objects have completed.
 /// Wrapped textures invalidate on Drop. Retire any new raw target separately
 /// so it is checked before the COM pointer can be reused, including in a sweep.
@@ -6518,6 +6525,7 @@ fn record_plane_pass(
             crate::resource::PLANES[0].fetch_add(1, Ordering::Relaxed);
         }
     }
+    twin_diag::record_plane_pass(&of, range);
 }
 
 /// Records into `list` the copy of the subresources `sub` (a barrier's
@@ -7395,6 +7403,8 @@ const RELEASE_PENDING_BATCHES: usize = 256;
 /// callers released themselves since the start because it was behind.
 static RELEASE_PENDING_BYTES: AtomicU64 = AtomicU64::new(0);
 static RELEASED_INLINE: AtomicU64 = AtomicU64::new(0);
+static RELEASE_IDLE_LOCK: Mutex<()> = Mutex::new(());
+static RELEASE_IDLE: std::sync::Condvar = std::sync::Condvar::new();
 
 type ReleaseBatch = (Box<dyn std::any::Any + Send>, u64);
 
@@ -7421,7 +7431,10 @@ impl ReleaseQueue {
                     } else {
                         drop(gone);
                     }
-                    pending.fetch_sub(bytes, Ordering::Release);
+                    if pending.fetch_sub(bytes, Ordering::AcqRel) == bytes {
+                        let _guard = RELEASE_IDLE_LOCK.lock().unwrap_or_else(|e| e.into_inner());
+                        RELEASE_IDLE.notify_all();
+                    }
                 }
             })
             .inspect_err(|e| tracing::warn!(error = %e, "could not start the release thread"))
@@ -7529,6 +7542,27 @@ pub(crate) fn release_queue() -> Option<&'static ReleaseQueue> {
     QUEUE.get_or_init(|| {
         ReleaseQueue::start(RELEASE_PENDING_MOST, RELEASE_PENDING_BATCHES, &RELEASE_PENDING_BYTES, &HOST_FAILING)
     }).as_ref()
+}
+
+/// Waits up to `timeout` for the background `larp-release` thread to finish
+/// dropping all queued heaps/resources. Returns `true` when drained.
+pub(crate) fn flush_release_queue(timeout: std::time::Duration) -> bool {
+    if RELEASE_PENDING_BYTES.load(Ordering::Acquire) == 0 {
+        return true;
+    }
+    let deadline = std::time::Instant::now() + timeout;
+    let mut guard = RELEASE_IDLE_LOCK.lock().unwrap_or_else(|e| e.into_inner());
+    while RELEASE_PENDING_BYTES.load(Ordering::Acquire) != 0 {
+        let Some(left) = deadline.checked_duration_since(std::time::Instant::now()) else {
+            return false;
+        };
+        if left.is_zero() {
+            return false;
+        }
+        let (next, _) = RELEASE_IDLE.wait_timeout(guard, left).unwrap_or_else(|e| e.into_inner());
+        guard = next;
+    }
+    true
 }
 
 fn release_batches<T: Send + 'static>(queue: Option<&ReleaseQueue>, batches: impl IntoIterator<Item = (T, u64)>) {
@@ -10653,11 +10687,35 @@ fn release(flight: &Flight) {
     }
 }
 
+thread_local! {
+    static SUBMIT_LOCK_DEPTH: std::cell::Cell<u32> = const { std::cell::Cell::new(0) };
+}
+
+struct SubmitDepthGuard;
+
+impl SubmitDepthGuard {
+    fn enter() -> Self {
+        SUBMIT_LOCK_DEPTH.with(|d| d.set(d.get().saturating_add(1)));
+        Self
+    }
+}
+
+impl Drop for SubmitDepthGuard {
+    fn drop(&mut self) {
+        SUBMIT_LOCK_DEPTH.with(|d| d.set(d.get().saturating_sub(1)));
+    }
+}
+
+fn holding_submission_lock() -> bool {
+    SUBMIT_LOCK_DEPTH.with(|d| d.get() > 0)
+}
+
 /// Split sends pass the same guard from group to group. Field drop order
 /// releases the submission lock first, including on early returns. Shadows
 /// stay on this thread. Only finished scatter uploads use the release queue.
 struct SubmissionGuard<'a, S = crate::shadow::Shadow> {
     marks: std::sync::MutexGuard<'a, [u64; 2]>,
+    _depth: SubmitDepthGuard,
     shadows: Vec<std::sync::Arc<S>>,
     scatter: IdleScatter,
 }
@@ -10666,6 +10724,7 @@ impl<'a, S> SubmissionGuard<'a, S> {
     fn lock(submitted: &'a Mutex<[u64; 2]>) -> Self {
         Self {
             marks: submitted.lock().unwrap_or_else(|e| e.into_inner()),
+            _depth: SubmitDepthGuard::enter(),
             shadows: Vec::new(),
             scatter: IdleScatter::default(),
         }
@@ -11355,6 +11414,10 @@ struct Line {
     /// back by the lander ([`lander`]), on no thread a settle or the frame
     /// waits for. Only the relay adds to it, once the card has run them.
     landed: Vec<(std::time::Instant, Vec<crate::list::Detached>, Vec<usize>)>,
+    /// True while [`lander`] is recycling a drained `landed` batch outside the
+    /// line lock, so an explicit AliasPool reset drain can wait for all
+    /// `HostList::keep` COM refs to drop.
+    landing: bool,
     /// With [`late`]: the bottom-of-pipe writes of the flights being
     /// landed (taken out of `line`, not done yet), for [`late_met`].
     in_hand: Vec<(usize, crate::queue::Written, usize)>,
@@ -11379,6 +11442,7 @@ static LINE: Mutex<Line> = Mutex::new(Line {
     settling: false,
     poke: false,
     landed: Vec::new(),
+    landing: false,
     in_hand: Vec::new(),
 });
 /// Told when a flight joins [`LINE`] or it is poked.
@@ -12666,6 +12730,59 @@ pub(crate) fn settle_now(why: usize) {
     host.settle(&mut submitted, why);
 }
 
+fn wait_lander_idle(timeout: std::time::Duration) -> bool {
+    let deadline = std::time::Instant::now() + timeout;
+    let mut line = line();
+    while !line.landed.is_empty() || line.landing {
+        let Some(left) = deadline.checked_duration_since(std::time::Instant::now()) else {
+            return false;
+        };
+        if left.is_zero() {
+            return false;
+        }
+        let (next, _) = LINE_LANDED.wait_timeout(line, left).unwrap_or_else(|e| e.into_inner());
+        line = next;
+    }
+    true
+}
+
+/// Drains in-flight GPU work, landed-list recycling, retired AliasPool
+/// shader-visible descriptor slots, lagged `sweepfree` batches, and async
+/// D3D12 resource/heap droppers before `poolheap::place` allocates a
+/// replacement AliasPool (e.g. on F10 FSR render-scale change). Safe to call
+/// whether or not the caller already holds `host.submitted`.
+pub(crate) fn drain_for_alias_reset(
+    take_views: impl FnOnce(u64, (u64, u64)) -> Option<std::collections::HashSet<u64>>,
+) -> u32 {
+    if HOST_FAILING.load(Ordering::Acquire) {
+        return 0;
+    }
+    let mut cleared = 0u32;
+    if let Some(host) = HOST.get().and_then(|h| h.as_ref().ok()) {
+        let held_by_caller = holding_submission_lock();
+        let _submitted = (!held_by_caller)
+            .then(|| host.submitted.lock().unwrap_or_else(|e| e.into_inner()));
+        let _depth = (!held_by_caller).then(SubmitDepthGuard::enter);
+        if late() {
+            relay_wait(WHY_SYNC, |line| line.line.is_empty() && !line.settling);
+            wait_lander_idle(std::time::Duration::from_millis(500));
+        }
+        let subs = submissions();
+        if subs.0 == subs.1 {
+            bury_all_idle();
+            if let Some(keys) = take_views(crate::frame::current(), subs) {
+                cleared = crate::descriptor::unmake_reset_views(&keys);
+                bury_all_idle();
+            }
+        }
+    } else {
+        bury_all_idle();
+    }
+    crate::renderopt::flush_reaper(std::time::Duration::from_millis(500));
+    flush_release_queue(std::time::Duration::from_millis(500));
+    cleared
+}
+
 /// [`settle_now`] for a fence the title blocks on.
 pub(crate) fn settle_for_fence() {
     settle_now(WHY_FENCE);
@@ -12814,12 +12931,20 @@ fn lander() {
                 let _noted = crate::stall::doing(crate::stall::Doing::Idle, 0);
                 line = LINE_LANDED.wait(line).unwrap_or_else(|e| e.into_inner());
             }
+            line.landing = true;
             std::mem::take(&mut line.landed)
         };
         let _zones = crate::submitzones::enter(crate::submitzones::Place::Land);
         for (at, lists, order) in landed {
             crate::list::recycle(lists, &order);
             LAND_STATS[1].fetch_max(at.elapsed().as_micros() as u64, Ordering::Relaxed);
+        }
+        {
+            let mut line = line();
+            line.landing = false;
+            if line.landed.is_empty() {
+                LINE_LANDED.notify_all();
+            }
         }
     }
 }
@@ -19554,6 +19679,7 @@ impl HostList {
             self.gpu_work.store(next, Ordering::Relaxed);
             if work == GPU_TWIN_SYNCED && self.has_dirty(DIRTY_SYNCED_TWIN) {
                 self.synced_twin.lock().unwrap_or_else(|e| e.into_inner()).clear();
+                twin_diag::inval_full();
             }
         }
     }
@@ -19564,11 +19690,16 @@ impl HostList {
     }
 
     pub(crate) fn invalidate_twin_contents(&self) {
-        if self.gpu_work.load(Ordering::Relaxed) == GPU_TWIN_SYNCED {
+        let was_synced = self.gpu_work.load(Ordering::Relaxed) == GPU_TWIN_SYNCED;
+        if was_synced {
             self.gpu_work.store(GPU_COMMANDS, Ordering::Relaxed);
         }
         if self.has_dirty(DIRTY_SYNCED_TWIN) {
-            self.synced_twin.lock().unwrap_or_else(|e| e.into_inner()).clear();
+            let mut tracker = self.synced_twin.lock().unwrap_or_else(|e| e.into_inner());
+            if !tracker.is_empty() {
+                tracker.clear();
+                twin_diag::inval_full();
+            }
         }
     }
 
@@ -19579,7 +19710,11 @@ impl HostList {
             return;
         }
         let mut tracker = self.synced_twin.lock().unwrap_or_else(|e| e.into_inner());
+        let before = tracker.entries.len();
         tracker.invalidate_resource(tex_raw);
+        if tracker.entries.len() != before {
+            twin_diag::inval_res();
+        }
         if tracker.is_empty() && self.gpu_work.load(Ordering::Relaxed) == GPU_TWIN_SYNCED {
             self.gpu_work.store(GPU_COMMANDS, Ordering::Relaxed);
         }
@@ -19592,7 +19727,13 @@ impl HostList {
 
     fn note_twin_write(&self, dest: usize) {
         self.note_gpu_commands(|| {
-            self.synced_twin.lock().unwrap_or_else(|e| e.into_inner()).retain_after_write(dest, self.tracks_twins())
+            let mut tracker = self.synced_twin.lock().unwrap_or_else(|e| e.into_inner());
+            let before = tracker.entries.len();
+            let keep = tracker.retain_after_write(dest, self.tracks_twins());
+            if tracker.entries.len() != before {
+                twin_diag::inval_write();
+            }
+            keep
         });
     }
 
@@ -19987,11 +20128,13 @@ impl HostList {
                 && *TRIM.get_or_init(|| opt_flag("LARP_TWIN_STRIPS"));
             let tracker = self.synced_twin.lock().unwrap_or_else(|e| e.into_inner());
             if tracker.covers(next) {
+                twin_diag::sync_hit();
                 return false;
             }
             if allow_strip
                 && let Some((union, strip)) = tracker.extend(next)
             {
+                twin_diag::strip_hit();
                 known = Some(union);
                 requested = strip;
             }
@@ -20015,6 +20158,9 @@ impl HostList {
             requested
         };
         let copied = record_twin_copy(&self.list, depth, twin, sub, colour);
+        if copied {
+            twin_diag::record_copy(depth, twin, sub, colour);
+        }
         self.own_use(&twin.colour, UNORDERED_ACCESS);
         if copied
             && let Some(entry) = known
@@ -26689,6 +26835,200 @@ impl TwinSyncTracker {
 
     fn invalidate_resource(&mut self, raw: usize) {
         self.entries.retain(|e| e.depth != raw && e.colour != raw);
+    }
+}
+
+/// Opt-in lightweight depth-twin diagnostics (`LARP_TWIN_DIAG=1`, `RUNTIME_ONLY`).
+/// Zero cost when disabled (single `OnceLock<bool>` check). Logs a 5 s summary
+/// of `twin_in`/`twin_out`/`record_plane_pass`, `TwinSync` hits/strips/invalidations,
+/// and the top `(WxHxMipsxSlices, fmt, flags, dir)` entries for Wave C profiling.
+mod twin_diag {
+    use std::collections::HashMap;
+    use std::sync::atomic::{AtomicU64, Ordering::Relaxed};
+    use std::sync::{Mutex, OnceLock};
+    use windows::Win32::Graphics::Direct3D12::D3D12_RESOURCE_DESC;
+
+    #[derive(Clone, Copy, PartialEq, Eq, Hash)]
+    struct Key {
+        w: u64,
+        h: u32,
+        mips: u32,
+        slices: u32,
+        planes: u32,
+        fmt: i32,
+        has_plane: bool,
+        through: bool,
+        whole: bool,
+        colour: bool,
+    }
+
+    static TWIN_IN: AtomicU64 = AtomicU64::new(0);
+    static TWIN_OUT: AtomicU64 = AtomicU64::new(0);
+    static PLANE_PASS: AtomicU64 = AtomicU64::new(0);
+    static PLANE_DRAWS: AtomicU64 = AtomicU64::new(0);
+    static SYNC_HITS: AtomicU64 = AtomicU64::new(0);
+    static STRIP_HITS: AtomicU64 = AtomicU64::new(0);
+    static THROUGH_COPIES: AtomicU64 = AtomicU64::new(0);
+    static INVAL_FULL: AtomicU64 = AtomicU64::new(0);
+    static INVAL_WRITE: AtomicU64 = AtomicU64::new(0);
+    static INVAL_RES: AtomicU64 = AtomicU64::new(0);
+    static LAST_LOG_MS: AtomicU64 = AtomicU64::new(0);
+    static ENTRIES: Mutex<Option<HashMap<Key, u64>>> = Mutex::new(None);
+
+    #[inline(always)]
+    pub(super) fn enabled() -> bool {
+        static ON: OnceLock<bool> = OnceLock::new();
+        *ON.get_or_init(|| {
+            std::env::var("LARP_TWIN_DIAG").is_ok_and(|v| {
+                matches!(v.trim().to_ascii_lowercase().as_str(), "1" | "on" | "true" | "yes")
+            })
+        })
+    }
+
+    #[inline(always)]
+    pub(super) fn sync_hit() {
+        if enabled() {
+            SYNC_HITS.fetch_add(1, Relaxed);
+        }
+    }
+
+    #[inline(always)]
+    pub(super) fn strip_hit() {
+        if enabled() {
+            STRIP_HITS.fetch_add(1, Relaxed);
+        }
+    }
+
+    #[inline(always)]
+    pub(super) fn inval_full() {
+        if enabled() {
+            INVAL_FULL.fetch_add(1, Relaxed);
+        }
+    }
+
+    #[inline(always)]
+    pub(super) fn inval_write() {
+        if enabled() {
+            INVAL_WRITE.fetch_add(1, Relaxed);
+        }
+    }
+
+    #[inline(always)]
+    pub(super) fn inval_res() {
+        if enabled() {
+            INVAL_RES.fetch_add(1, Relaxed);
+        }
+    }
+
+    #[inline(always)]
+    pub(super) fn record_plane_pass(_of: &D3D12_RESOURCE_DESC, range: [u32; 6]) {
+        if !enabled() {
+            return;
+        }
+        PLANE_PASS.fetch_add(1, Relaxed);
+        PLANE_DRAWS.fetch_add(u64::from(range[1]) * u64::from(range[3]), Relaxed);
+        maybe_log();
+    }
+
+    #[inline(always)]
+    pub(super) fn record_copy(
+        depth: &crate::resource::HostTexture,
+        twin: &crate::resource::Twin,
+        sub: [u32; 6],
+        colour: bool,
+    ) {
+        if !enabled() {
+            return;
+        }
+        if colour {
+            TWIN_IN.fetch_add(1, Relaxed);
+        } else {
+            TWIN_OUT.fetch_add(1, Relaxed);
+        }
+        let through = twin.through.is_some();
+        if through {
+            THROUGH_COPIES.fetch_add(1, Relaxed);
+        }
+        // SAFETY: live D3D12 depth texture owned by `depth`.
+        let desc = unsafe { depth.texture.GetDesc() };
+        let [mips, slices, planes] = depth.shape();
+        let key = Key {
+            w: desc.Width,
+            h: desc.Height,
+            mips,
+            slices,
+            planes,
+            fmt: desc.Format.0,
+            has_plane: twin.has_plane(),
+            through,
+            whole: sub == crate::barriers::WHOLE,
+            colour,
+        };
+        {
+            let mut guard = ENTRIES.lock().unwrap_or_else(|e| e.into_inner());
+            *guard.get_or_insert_with(HashMap::new).entry(key).or_insert(0) += 1;
+        }
+        maybe_log();
+    }
+
+    fn maybe_log() {
+        let now = super::now_ms();
+        let last = LAST_LOG_MS.load(Relaxed);
+        if now.saturating_sub(last) < 5_000
+            || LAST_LOG_MS.compare_exchange(last, now, Relaxed, Relaxed).is_err()
+        {
+            return;
+        }
+        let twin_in = TWIN_IN.swap(0, Relaxed);
+        let twin_out = TWIN_OUT.swap(0, Relaxed);
+        let plane_pass = PLANE_PASS.swap(0, Relaxed);
+        let plane_draws = PLANE_DRAWS.swap(0, Relaxed);
+        let sync_hits = SYNC_HITS.swap(0, Relaxed);
+        let strip_hits = STRIP_HITS.swap(0, Relaxed);
+        let through = THROUGH_COPIES.swap(0, Relaxed);
+        let inval_full = INVAL_FULL.swap(0, Relaxed);
+        let inval_write = INVAL_WRITE.swap(0, Relaxed);
+        let inval_res = INVAL_RES.swap(0, Relaxed);
+        let mut items: Vec<(Key, u64)> = {
+            let mut guard = ENTRIES.lock().unwrap_or_else(|e| e.into_inner());
+            guard.as_mut().map(|m| m.drain().collect()).unwrap_or_default()
+        };
+        items.sort_unstable_by_key(|&(_, n)| std::cmp::Reverse(n));
+        items.truncate(8);
+        let top = items
+            .into_iter()
+            .map(|(k, n)| {
+                format!(
+                    "{}x{}m{}s{}p{}(fmt={},plane={},thr={},{} {}):{}",
+                    k.w,
+                    k.h,
+                    k.mips,
+                    k.slices,
+                    k.planes,
+                    k.fmt,
+                    u8::from(k.has_plane),
+                    u8::from(k.through),
+                    if k.whole { "whole" } else { "part" },
+                    if k.colour { "in" } else { "out" },
+                    n,
+                )
+            })
+            .collect::<Vec<_>>()
+            .join(", ");
+        tracing::info!(
+            twin_in,
+            twin_out,
+            plane_pass,
+            plane_draws,
+            sync_hits,
+            strip_hits,
+            through,
+            inval_full,
+            inval_write,
+            inval_res,
+            top = %top,
+            "depth twins diag (5s)"
+        );
     }
 }
 

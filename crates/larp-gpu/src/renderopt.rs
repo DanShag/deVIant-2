@@ -241,14 +241,17 @@ struct Backlog {
     pending: VecDeque<Reaped>,
     objects: usize,
     bytes: u64,
+    draining: bool,
 }
 
 static BACKLOG: Mutex<Backlog> = Mutex::new(Backlog {
     pending: VecDeque::new(),
     objects: 0,
     bytes: 0,
+    draining: false,
 });
 static WAKE: Condvar = Condvar::new();
+static EMPTY: Condvar = Condvar::new();
 
 impl Reaped {
     pub(crate) fn new(resource: ID3D12Resource, desc: &D3D12_RESOURCE_DESC) -> Self {
@@ -281,6 +284,7 @@ fn reaper() {
             }
             let count = backlog.pending.len().min(SLICE);
             slice.extend(backlog.pending.drain(..count));
+            backlog.draining = true;
         }
         let count = slice.len();
         let bytes: u64 = slice.iter().map(|r: &Reaped| r.bytes).sum();
@@ -291,9 +295,33 @@ fn reaper() {
             let mut backlog = lock(&BACKLOG);
             backlog.objects -= count;
             backlog.bytes -= bytes;
+            backlog.draining = false;
+            if backlog.pending.is_empty() {
+                EMPTY.notify_all();
+            }
         }
         std::thread::yield_now();
     }
+}
+
+/// Waits up to `timeout` for the background D3D12 resource reaper to finish
+/// dropping all currently queued resources. Returns `true` when drained.
+/// Returns immediately if nothing is queued or in flight (including when the
+/// reaper thread was never started).
+pub(crate) fn flush_reaper(timeout: std::time::Duration) -> bool {
+    let deadline = std::time::Instant::now() + timeout;
+    let mut backlog = lock(&BACKLOG);
+    while !backlog.pending.is_empty() || backlog.draining {
+        let Some(left) = deadline.checked_duration_since(std::time::Instant::now()) else {
+            return false;
+        };
+        if left.is_zero() {
+            return false;
+        }
+        let (next, _) = EMPTY.wait_timeout(backlog, left).unwrap_or_else(|e| e.into_inner());
+        backlog = next;
+    }
+    true
 }
 
 /// Drop fence-complete resources on the worker whenever its backlog has
@@ -328,4 +356,26 @@ pub(crate) fn reap(items: Vec<Reaped>) {
         WAKE.notify_one();
     }
     drop(overflow);
+}
+
+#[cfg(test)]
+mod reaper_tests {
+    use super::*;
+
+    #[test]
+    fn flush_reaper_returns_immediately_when_idle_and_wakes_when_draining_ends() {
+        assert!(flush_reaper(std::time::Duration::from_millis(50)));
+        {
+            let mut backlog = lock(&BACKLOG);
+            backlog.draining = true;
+        }
+        let waiter = std::thread::spawn(|| flush_reaper(std::time::Duration::from_millis(500)));
+        std::thread::sleep(std::time::Duration::from_millis(10));
+        {
+            let mut backlog = lock(&BACKLOG);
+            backlog.draining = false;
+            EMPTY.notify_all();
+        }
+        assert!(waiter.join().unwrap());
+    }
 }

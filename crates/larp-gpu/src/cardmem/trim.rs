@@ -152,13 +152,27 @@ impl Sources for Live {
     fn release_empty_heaps(&mut self, tier: Tier) -> u64 {
         let card = || crate::hostmem::now().total(crate::hostmem::Place::Card);
         let before = card();
-        crate::heaps::trim_idle_card_spare();
+        let spare_idle_ms = if tier >= Tier::Over { 1_000 } else { 5_000 };
+        let queued_spares = crate::heaps::trim_idle_card_spares_for(spare_idle_ms);
         crate::mips::trim_read_pool();
         crate::detile_gpu::trim_idle();
+        let kept_reclaimed = if tier >= Tier::Over {
+            crate::mips::trim_kept_pressure(128 << 20, 0)
+        } else {
+            let figures = crate::cardmem::figures();
+            let high_pressure = crate::cardmem::pressure_level() >= 2
+                || figures.is_some_and(|f| f.budget != 0 && f.used >= f.target());
+            if high_pressure {
+                crate::mips::trim_kept_pressure(64 << 20, 64 << 20)
+            } else {
+                0
+            }
+        };
         if tier >= Tier::Over {
             crate::rt::trim_live_tables();
         }
-        before.saturating_sub(card())
+        let sync_dropped = before.saturating_sub(card());
+        sync_dropped.max(kept_reclaimed).saturating_add(queued_spares)
     }
 
     fn sweep(&mut self) {
@@ -170,7 +184,8 @@ impl Sources for Live {
 pub(super) fn trim_urgent() -> u64 {
     let mut live = Live;
     live.sweep();
-    live.release_empty_heaps(Tier::Over)
+    let immediate_spares = crate::heaps::trim_idle_card_spares_for(0);
+    immediate_spares.saturating_add(live.release_empty_heaps(Tier::Over))
 }
 
 #[derive(Default)]

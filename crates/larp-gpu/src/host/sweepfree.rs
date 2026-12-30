@@ -102,6 +102,21 @@ pub(super) fn bury(finished: u64) {
     super::drop_retired(due.into_iter().flat_map(|batch| batch.objects));
 }
 
+/// Drop every deferred sweep batch immediately. Caller must hold the
+/// submission lock with both GPU queues settled (`started() == finished()`),
+/// so the `LARP_BURY_LAG` margin is no longer needed for fence safety.
+pub(super) fn bury_all_idle() {
+    if !HAS_PENDING.load(Acquire) {
+        return;
+    }
+    let due: Vec<_> = {
+        let mut pending = PENDING.lock().unwrap_or_else(|e| e.into_inner());
+        HAS_PENDING.store(false, Release);
+        pending.drain(..).collect()
+    };
+    super::drop_retired(due.into_iter().flat_map(|batch| batch.objects));
+}
+
 #[cfg(test)]
 mod idle_sweep_tests {
     use super::*;
@@ -126,5 +141,23 @@ mod idle_sweep_tests {
         let mut retired = Vec::new();
         retire_idle_batch(vec![Arc::new(1), Arc::new(2)], |window| retired.push(*window));
         assert_eq!(retired, [1, 2]);
+    }
+
+    #[test]
+    fn bury_all_idle_releases_lagged_batches_immediately() {
+        let token = Arc::new(42u32);
+        let weak = Arc::downgrade(&token);
+        {
+            let mut pending = PENDING.lock().unwrap_or_else(|e| e.into_inner());
+            pending.push_back(Deferred {
+                tag: u64::MAX,
+                objects: vec![Retired(Box::new(token))],
+            });
+            HAS_PENDING.store(true, Release);
+        }
+        assert_eq!(weak.strong_count(), 1);
+        bury_all_idle();
+        assert_eq!(weak.strong_count(), 0);
+        assert!(!HAS_PENDING.load(Acquire));
     }
 }

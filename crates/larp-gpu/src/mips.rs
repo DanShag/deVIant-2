@@ -3131,6 +3131,18 @@ impl Store {
         }
     }
 
+    /// Bounded pressure-driven trim of oldest unshown kept textures, preserving
+    /// at least `keep_floor` bytes for near-term streaming reuse. Returns total
+    /// bytes dropped from `Store::kept`.
+    fn trim_kept_to(&mut self, frame: u64, max_reclaim: u64, keep_floor: u64) -> u64 {
+        let mut reclaimed = 0u64;
+        while kept_pressure_should_drop(self.kept_bytes, reclaimed, max_reclaim, keep_floor) {
+            let Some(bytes) = self.drop_oldest(frame) else { break };
+            reclaimed = reclaimed.saturating_add(bytes);
+        }
+        reclaimed
+    }
+
     /// The least recently kept texture leaves the store (counted): its
     /// bytes, none with nothing kept.
     /// The kept textures `which` picks leave the store (counted, as
@@ -3218,6 +3230,33 @@ fn parse_kept_cap(value: &str) -> Option<u64> {
 /// The bytes of the kept textures (`crate::hostmem`'s line), read lock-free.
 pub(crate) fn kept_bytes() -> u64 {
     KEPT_BYTES.load(Relaxed)
+}
+
+#[inline]
+fn kept_pressure_should_drop(kept_bytes: u64, reclaimed: u64, max_reclaim: u64, keep_floor: u64) -> bool {
+    reclaimed < max_reclaim && kept_bytes > keep_floor
+}
+
+/// Non-blocking pressure trim called by `cardmem::trim` at high VRAM pressure
+/// (`Tier::Critical` when `level >= 2` or `used >= target`, and `Tier::Over`).
+/// Leaves calm/normal play untouched (`credits_holes` remains active in
+/// `Store::trim_at`) and uses `try_write` so submission and storage workers
+/// never block on it.
+pub(crate) fn trim_kept_pressure(max_reclaim: u64, keep_floor: u64) -> u64 {
+    if !kept_pressure_should_drop(kept_bytes(), 0, max_reclaim, keep_floor) {
+        return 0;
+    }
+    let mut guard = match MIPS.try_write() {
+        Ok(guard) => guard,
+        Err(std::sync::TryLockError::Poisoned(e)) => e.into_inner(),
+        Err(std::sync::TryLockError::WouldBlock) => return 0,
+    };
+    let Some(m) = guard.as_mut() else { return 0 };
+    let dropped = m.store.trim_kept_to(crate::frame::current(), max_reclaim, keep_floor);
+    if dropped > 0 {
+        sync_kept_bytes(m);
+    }
+    dropped
 }
 
 /// The store's look at the card's memory once per frame (`Host::mips_send`,
@@ -5716,6 +5755,21 @@ mod kept_limit_tests {
         assert_eq!(kept_limit(u64::MAX, None), 512 << 20);
         assert_eq!(kept_limit(7680 << 20, Some(0)), 0);
         assert_eq!(kept_limit(7680 << 20, Some(1024 << 20)), 1024 << 20);
+    }
+
+    #[test]
+    fn pressure_trim_gate_respects_floor_and_per_pass_budget() {
+        let mib = 1u64 << 20;
+        // Calm/floor respected: never drains below 64 MiB hot floor at Critical.
+        assert!(!super::kept_pressure_should_drop(64 * mib, 0, 64 * mib, 64 * mib));
+        assert!(!super::kept_pressure_should_drop(32 * mib, 0, 64 * mib, 64 * mib));
+        assert!(super::kept_pressure_should_drop(283 * mib, 0, 64 * mib, 64 * mib));
+        // Per-pass cap stops once max_reclaim is reached.
+        assert!(super::kept_pressure_should_drop(220 * mib, 63 * mib, 64 * mib, 64 * mib));
+        assert!(!super::kept_pressure_should_drop(219 * mib, 64 * mib, 64 * mib, 64 * mib));
+        // Over-budget allows draining all the way to floor 0.
+        assert!(super::kept_pressure_should_drop(16 * mib, 0, 128 * mib, 0));
+        assert!(!super::kept_pressure_should_drop(0, 0, 128 * mib, 0));
     }
 }
 
