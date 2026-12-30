@@ -488,14 +488,26 @@ fn band_now() -> Option<Band> {
 /// The multiples of the estimate the title's leftover light is kept
 /// between ([`bounds_of`]).
 fn bounds() -> (f32, f32) {
-    let (least, most) = match band_now() {
-        Some(band) => bounds_of(Some(band), builder_runs()),
-        None => bounds_of(None, false),
-    };
     let set_least = f32::from_bits(least_cell().load(AtomicOrdering::Relaxed));
     let set_most = f32::from_bits(most_cell().load(AtomicOrdering::Relaxed));
+    bounds_for(band_now(), builder_runs(), set_least, set_most)
+}
+
+/// Resolves `(least, most)` from the active band and live overrides.
+/// Without rays, `raise` eases the floor by `lit_share()` (`knee / (knee + mean)`)
+/// and clamps `top` to `max(dot(found, LUMA) * most, dot(floor_c, LUMA))`, so a
+/// fractional `most < least` (e.g. `most=0.6..0.8` alongside `ambient=6.0` +
+/// `knee=0.55`) can cap exterior sky leaked indoors without ever inverting below
+/// the effective floor. With rays (`builder == true`), keep `most >= least`.
+fn bounds_for(band: Option<Band>, builder: bool, set_least: f32, set_most: f32) -> (f32, f32) {
+    let (least, most) = bounds_of(band, builder);
     let least = if set_least > 0.0 { set_least } else { least };
-    (least, if set_most > 0.0 { set_most.max(least) } else { most })
+    let most = if set_most > 0.0 {
+        if builder { set_most.max(least) } else { set_most.max(1e-3) }
+    } else {
+        most
+    };
+    (least, most)
 }
 
 /// `least=` / `most=` of the live file (`LARP_AMBIENT_LEAST`,
@@ -1205,21 +1217,33 @@ void gather(uint3 at : SV_DispatchThreadID, uint li : SV_GroupIndex) {
 RWTexture3D<float3> scattered : register(u0);
 // No more than a multiple of the light around: of the room as the last
 // seconds showed it, and of the surface seen in this direction (towards a
-// window the air outside may be as bright as the sky is).
+// window the air outside may be as bright as the sky is). Uses quadratic
+// depth weighting (`far * far`) so near/mid indoor froxels stay anchored to
+// the room mean even when looking toward a bright sunlit window, and falls
+// back to `room_l` whenever `points` are stale (`strength <= 0`).
 [RootSignature(RS)]
 [numthreads(8, 8, 2)]
 void clear_air(uint3 at : SV_DispatchThreadID) {
     uint w, h, d;
     scattered.GetDimensions(w, h, d);
     if (at.x >= w || at.y >= h || at.z >= d) return;
-    uint2 q = min(uint2((float2(at.xy) + 0.5) / float2(w, h) * float2(PX, PY)), uint2(PX - 1, PY - 1));
-    uint at0 = (q.y * PX + q.x) * 3;
-    float3 seen_there = float3(points[at0].w, points[at0 + 1].w, points[at0 + 2].w);
-    float far = float(at.z) / float(d);
-    float cap = air * lerp(dot(cells[CELLS].rgb, LUMA), dot(seen_there, LUMA), far);
+    float3 room_c = max(cells[CELLS].rgb, 0.0);
+    room_c = any(isnan(room_c)) || any(isinf(room_c)) ? 0.0 : room_c;
+    float room_l = dot(room_c, LUMA);
+    float seen_l = room_l;
+    if (strength > 0.0) {
+        uint2 q = min(uint2((float2(at.xy) + 0.5) / float2(w, h) * float2(PX, PY)), uint2(PX - 1, PY - 1));
+        uint at0 = (q.y * PX + q.x) * 3;
+        float3 seen_there = float3(points[at0].w, points[at0 + 1].w, points[at0 + 2].w);
+        seen_there = any(isnan(seen_there)) || any(isinf(seen_there)) ? room_c : max(seen_there, 0.0);
+        seen_l = dot(seen_there, LUMA);
+    }
+    float far = float(at.z) / max(float(d), 1.0);
+    float cap = air * lerp(room_l, seen_l, far * far);
     float3 c = scattered[at];
+    c = any(isnan(c)) || any(isinf(c)) ? 0.0 : max(c, 0.0);
     float has = dot(c, LUMA);
-    if (has > cap) scattered[at] = c * (cap / has);
+    if (has > cap) scattered[at] = c * (cap / max(has, 1e-6));
 }
 #endif
 
@@ -1562,8 +1586,11 @@ void raise(uint3 at : SV_DispatchThreadID) {
         if (was.r < 0.35 * min(was.g, was.b) && max(was.g, was.b) > 0.02) was = 0.0;
     }
     // What the program left counts as far as it can be true: the sky's light
-    // outdoors, not the blocks of other memory.
-    float top = max(dot(found, LUMA) * most, 1e-6);
+    // outdoors, not the blocks of other memory or exterior sky leaked indoors.
+    // Keep `top` at or above the knee-eased floor so a tight `most` (used with
+    // `ambient=6.0` + `knee=0.55`) never inverts below `floor_c` in dark rooms.
+    float3 floor_c = found * least * lit_share();
+    float top = max(max(dot(found, LUMA) * most, dot(floor_c, LUMA)), 1e-6);
     float has = dot(was, LUMA);
     was *= min(1.0, top / max(has, 1e-6));
     // Never under `least` times the estimate (1 without rays; the band's with
@@ -1571,7 +1598,7 @@ void raise(uint3 at : SV_DispatchThreadID) {
     // title's own light, steady, is kept instead of an estimate that follows
     // what the screen shows (driving, 7/12); the top above stays whole, for
     // rooms by day lit by the sky the rays find through walls.
-    float3 now = lift_luma(was, found * least * lit_share());
+    float3 now = lift_luma(was, floor_c);
     // A floor of its own, not from the screen (`night`): neutral-cool moonlight
     // (0.98, 0.99, 1.02) without green-cyan cast, applied by luminance lift.
     float night_floor = scene_bounded(night);
@@ -1933,6 +1960,154 @@ void neutral(uint3 at : SV_DispatchThreadID) {
     light[at.xy] = pack(float3(1.0, 0.98, 0.94) * level);
 }
 "#;
+
+const FILL_UINT_SOURCE: &str = r#"
+#define RS "RootConstants(num32BitConstants=3, b0), DescriptorTable(UAV(u0))"
+cbuffer Params : register(b0) { uint value; uint width; uint height; };
+RWTexture2D<uint> dst : register(u0);
+[RootSignature(RS)]
+[numthreads(8, 8, 1)]
+void fill_uint(uint3 at : SV_DispatchThreadID) {
+    if (at.x >= width || at.y >= height) return;
+    dst[at.xy] = value;
+}
+"#;
+
+/// The four `RTDistantShadowTrace*` compute shaders that write the half-res
+/// packed distant-shadow texture (`tex_0_6e0`, table 1 entry 10 / byte +320)
+/// via console BVH walks. When `LARP_DROP_UNBUILT_RT=1` drops them without
+/// initializing `tex_0_6e0`, downstream shadow passes (`tiled_cascade_shadow` /
+/// `ab5455fc`) read stale `AliasPool` bits (including bit 13 LeakPlug `0x2000`)
+/// or `0` on `(tile_flags & 0x2004u)` tiles, producing razor-sharp 16x16 black
+/// shadow cutouts. Filling `tex_0_6e0` with `0x000000FFu` (`vis = 1.0`,
+/// `history = 0`, `bit13 = 0`) cleanly represents a ray-miss shadow surface.
+pub(crate) const DISTANT_SHADOW_UAV: (u8, u32) = (1, 80);
+pub(crate) const DISTANT_SHADOW_MISS_VALUE: u32 = 0x0000_00FF;
+
+pub(crate) fn is_distant_shadow_trace_hash(hash: &str) -> bool {
+    matches!(
+        hash,
+        "a1b20bc47e3c9597" | "17829ac71aab4e8d" | "e8c962358d862e3f" | "afeea48bbb9913ad"
+    )
+}
+
+fn distant_shadow_clear_enabled() -> bool {
+    static ON: OnceLock<bool> = OnceLock::new();
+    *ON.get_or_init(|| {
+        let on = !std::env::var("LARP_CLEAR_DROPPED_RT_SHADOW").is_ok_and(|v| {
+            matches!(v.trim().to_ascii_lowercase().as_str(), "0" | "off" | "false")
+        });
+        tracing::info!(
+            active = on,
+            "dropped RTDistantShadowTrace UAV clear (LARP_CLEAR_DROPPED_RT_SHADOW)"
+        );
+        on
+    })
+}
+
+fn distant_shadow_image(desc: &D3D12_RESOURCE_DESC) -> bool {
+    use windows::Win32::Graphics::Dxgi::Common::{
+        DXGI_FORMAT_R16_TYPELESS, DXGI_FORMAT_R16_UINT, DXGI_FORMAT_R32_TYPELESS, DXGI_FORMAT_R32_UINT,
+    };
+    desc.Dimension == D3D12_RESOURCE_DIMENSION_TEXTURE2D
+        && matches!(
+            desc.Format,
+            DXGI_FORMAT_R16_UINT | DXGI_FORMAT_R16_TYPELESS | DXGI_FORMAT_R32_UINT | DXGI_FORMAT_R32_TYPELESS
+        )
+        && desc.SampleDesc.Count == 1
+        && desc.DepthOrArraySize == 1
+        && desc.Width > 0
+        && desc.Width <= u64::from(u32::MAX)
+        && desc.Height > 0
+}
+
+/// Validates that the `RTDistantShadowTrace*` output view is a 2D mip-0 plane-0
+/// unsigned-integer UAV (`R16_UINT` / `R32_UINT` or typeless resource default).
+pub(crate) fn distant_shadow_uav(words: Option<&[u32; 10]>) -> bool {
+    words.is_none_or(|d| {
+        matches!(crate::resource::pc_format(d[0]), 0 | 42 | 57) && d[1] == 4 && d[2] == 0 && d[3] == 0
+    })
+}
+
+pub(crate) fn distant_shadow_view(view: &crate::descriptor::View) -> bool {
+    match view {
+        crate::descriptor::View::Unordered(_, _, words) => distant_shadow_uav(words.as_ref()),
+        crate::descriptor::View::Placed(true, _, desc) => {
+            let mut words = [0u32; 10];
+            words.copy_from_slice(&desc[..10]);
+            distant_shadow_uav(Some(&words))
+        }
+        _ => false,
+    }
+}
+
+fn make_fill_uint(device: &ID3D12Device) -> windows::core::Result<NeutralPass> {
+    let code = crate::host::compile(FILL_UINT_SOURCE, s!("fill_uint"), s!("cs_5_1"))?;
+    // SAFETY: the shader contains its root signature; the code lives through creation.
+    unsafe {
+        let root: ID3D12RootSignature = device.CreateRootSignature(0, &code)?;
+        let desc = D3D12_COMPUTE_PIPELINE_STATE_DESC {
+            pRootSignature: std::mem::transmute_copy(&root),
+            CS: D3D12_SHADER_BYTECODE { pShaderBytecode: code.as_ptr().cast(), BytecodeLength: code.len() },
+            ..Default::default()
+        };
+        Ok(NeutralPass { root, pipeline: device.CreateComputePipelineState(&desc)? })
+    }
+}
+
+/// Fills the dropped `RTDistantShadowTrace*` output UAV (`tex_0_6e0`) with
+/// [`DISTANT_SHADOW_MISS_VALUE`] (`0x000000FF`: fully lit, zero history, bit 13
+/// LeakPlug clear) so downstream shadow shaders never read stale `AliasPool`
+/// garbage or `0` on `tile_flags & 0x2004` tiles.
+pub(crate) fn clear_distant_shadow_uav(
+    list: &HostList,
+    desc: &D3D12_RESOURCE_DESC,
+    image: D3D12_GPU_DESCRIPTOR_HANDLE,
+    image_res: Option<&ID3D12Resource>,
+) -> bool {
+    if !distant_shadow_clear_enabled() || !distant_shadow_image(desc) {
+        return false;
+    }
+    static PASS: OnceLock<Option<NeutralPass>> = OnceLock::new();
+    let Some(pass) = PASS.get_or_init(|| {
+        make_fill_uint(&host()?.device)
+            .inspect_err(|error| tracing::warn!(%error, "distant shadow miss-clear pass unavailable"))
+            .ok()
+    }) else {
+        return false;
+    };
+    if let Some(res) = image_res {
+        list.keep(res);
+    }
+    let words = [DISTANT_SHADOW_MISS_VALUE, desc.Width as u32, desc.Height];
+    list.note_gpu_work();
+    crate::cardzones::own(list, "layer: rt distant shadow miss clear");
+    let l = &list.list;
+    // SAFETY: an open compute list with the descriptor heap holding `image`
+    // already bound; the title's barrier transitioned `image_res` to UAV for
+    // `RTDistantShadowTrace*`, and `list.keep` retains `image_res` through reset.
+    unsafe {
+        uav_barrier_for(l, image_res);
+        l.SetComputeRootSignature(&pass.root);
+        l.SetComputeRoot32BitConstants(0, 3, words.as_ptr().cast(), 0);
+        l.SetComputeRootDescriptorTable(1, image);
+        l.SetPipelineState(&pass.pipeline);
+        l.Dispatch((desc.Width as u32).div_ceil(8), desc.Height.div_ceil(8), 1);
+        uav_barrier_for(l, image_res);
+    }
+    static COUNT: AtomicU64 = AtomicU64::new(0);
+    let n = COUNT.fetch_add(1, AtomicOrdering::Relaxed) + 1;
+    if n == 1 {
+        tracing::info!(
+            width = desc.Width,
+            height = desc.Height,
+            format = desc.Format.0,
+            value = format_args!("{DISTANT_SHADOW_MISS_VALUE:#010x}"),
+            "dropped RTDistantShadowTrace UAV cleared to ray-miss lit sentinel (LARP_CLEAR_DROPPED_RT_SHADOW)"
+        );
+    }
+    true
+}
 
 struct NeutralPass {
     root: ID3D12RootSignature,
@@ -2528,12 +2703,20 @@ fn gathered_for(views: &Views<'_>, ask: bool) -> bool {
     false
 }
 
+/// Returns `true` when `LARP_EXP_AMBIENT_CLEAN=1` should skip a tiny 2D
+/// secondary/PIP viewport so it cannot clobber the main camera's GI buffers.
+/// Never skips `Role::Air`: the volumetric froxel grid is intentionally low-res
+/// (e.g. 84x48xD at FSR 0.7) and `clear_air` never writes `cells` or `points`.
+fn should_skip_secondary_viewport(role: Role, size: [u32; 2]) -> bool {
+    role != Role::Air && is_small_secondary_viewport(size)
+}
+
 /// After the title's program of that role, in `list` with the program's view
 /// heap set. Replaces the list's compute root signature and pipeline; false
 /// if it recorded nothing.
 pub(crate) fn after(list: &HostList, role: Role, views: &Views<'_>) -> bool {
     use std::sync::atomic::Ordering;
-    if exp_ambient_clean() && is_small_secondary_viewport(views.size) {
+    if exp_ambient_clean() && should_skip_secondary_viewport(role, views.size) {
         return false;
     }
     let Some(pass) = pass() else {
@@ -2559,7 +2742,7 @@ pub(crate) fn after(list: &HostList, role: Role, views: &Views<'_>) -> bool {
         }
         return false;
     }
-    if role == Role::Air && (constant > 0.0 || air() == 0.0) {
+    if role == Role::Air && (constant > 0.0 || air() <= 0.0) {
         return false;
     }
     static SAID: Mutex<u32> = Mutex::new(0);
@@ -2574,10 +2757,11 @@ pub(crate) fn after(list: &HostList, role: Role, views: &Views<'_>) -> bool {
     list.keep(&pass.points);
     let [strength, radius] = shade();
     let miss_bound = role == Role::Miss && bound_asked() && pass.bound.is_some();
-    if miss_bound && let Some(res) = views.image_res {
+    let targeted_image_only = miss_bound || role == Role::Air;
+    if targeted_image_only && let Some(res) = views.image_res {
         list.keep(res);
     }
-    let strength_word = if miss_bound {
+    let strength_word = if targeted_image_only {
         if points_fresh() { 1.0f32 } else { 0.0 }
     } else {
         strength
@@ -2617,14 +2801,14 @@ pub(crate) fn after(list: &HostList, role: Role, views: &Views<'_>) -> bool {
     // program has just used both views, so their textures are in the states
     // these views need; buffers the list keeps.
     unsafe {
-        if miss_bound {
-            // `bound_light` only reads `pass.cells` and `pass.points`, which
-            // are already synchronized by the trailing UAV barriers of
-            // `Role::Radiance` (`keep`+`mean`) and `Role::Resolve`
-            // (`place`+`gather`). Only `views.image` has UAV RAW/WAW hazards
-            // with `CS_RayMiss` before and downstream reflection passes after,
-            // so targeting `views.image_res` saves 4 full-GPU UAV flushes/frame
-            // across `MISS_OPAQUE` and `MISS_ALPHA`.
+        if targeted_image_only {
+            // `bound_light` (`Role::Miss`) and `clear_air` (`Role::Air`) only
+            // read `pass.cells` and `pass.points`, which are already
+            // synchronized by the trailing UAV barriers of `Role::Radiance`
+            // (`keep`+`mean`) and `Role::Resolve` (`place`+`gather`). Only
+            // `views.image` has UAV RAW/WAW hazards with the preceding title
+            // pass and downstream consumers, so targeting `views.image_res`
+            // avoids full-GPU UAV flushes.
             uav_barrier_for(l, views.image_res);
         } else {
             uav_barrier(l);
@@ -2646,7 +2830,11 @@ pub(crate) fn after(list: &HostList, role: Role, views: &Views<'_>) -> bool {
                 run(&pass.mean, 1, 1, 1);
                 KEPT.store(true, Ordering::Relaxed);
             }
-            Role::Air => run(&pass.air, views.size[0].div_ceil(8), views.size[1].div_ceil(8), views.slices.div_ceil(2)),
+            Role::Air => {
+                l.SetPipelineState(&pass.air);
+                l.Dispatch(views.size[0].div_ceil(8), views.size[1].div_ceil(8), views.slices.div_ceil(2));
+                uav_barrier_for(l, views.image_res);
+            }
             Role::Resolve => {
                 // Always run `place`+`gather` for `Role::Resolve` when using
                 // the estimate (`constant == 0.0`): under submit-ahead, frame
@@ -2729,6 +2917,40 @@ mod tests {
             }
         }
         assert!(crate::host::compile(NEUTRAL_SOURCE, s!("neutral"), s!("cs_5_1")).is_ok());
+        assert!(crate::host::compile(FILL_UINT_SOURCE, s!("fill_uint"), s!("cs_5_1")).is_ok());
+    }
+
+    #[test]
+    fn distant_shadow_trace_hashes_and_uav_views_match_expected_contract() {
+        use crate::descriptor::View;
+        for hash in [
+            "a1b20bc47e3c9597",
+            "17829ac71aab4e8d",
+            "e8c962358d862e3f",
+            "afeea48bbb9913ad",
+        ] {
+            assert!(is_distant_shadow_trace_hash(hash));
+        }
+        assert!(!is_distant_shadow_trace_hash("06bb6e728c7c99bf"));
+        assert!(!is_distant_shadow_trace_hash(""));
+        assert_eq!(DISTANT_SHADOW_MISS_VALUE, 0x0000_00FF);
+        assert_eq!(DISTANT_SHADOW_MISS_VALUE & 0x2000, 0);
+
+        // R16_UINT (57), R32_UINT (42), and default format (0) Texture2D mip 0 plane 0 are accepted.
+        for fmt in [0u32, 42, 57] {
+            assert!(distant_shadow_view(&View::Unordered(7, 0, Some([fmt, 4, 0, 0, 0xdead_beef, 0, 0, 0, 0, 0]))));
+            let mut words = [0u32; 16];
+            words[0] = fmt;
+            words[1] = 4;
+            assert!(distant_shadow_view(&View::Placed(true, [0; 14], words)));
+        }
+        assert!(distant_shadow_view(&View::Unordered(7, 0, None)));
+        // Reject float formats, non-Texture2D dimensions, non-zero mip/plane, and SRVs.
+        assert!(!distant_shadow_view(&View::Unordered(7, 0, Some([28, 4, 0, 0, 0, 0, 0, 0, 0, 0]))));
+        assert!(!distant_shadow_view(&View::Unordered(7, 0, Some([57, 5, 0, 0, 0, 0, 0, 0, 0, 0]))));
+        assert!(!distant_shadow_view(&View::Unordered(7, 0, Some([57, 4, 1, 0, 0, 0, 0, 0, 0, 0]))));
+        assert!(!distant_shadow_view(&View::Unordered(7, 0, Some([57, 4, 0, 1, 0, 0, 0, 0, 0, 0]))));
+        assert!(!distant_shadow_view(&View::Shader(7, Some([57, 4, 0, 0, 0, 0, 0, 0, 0, 0]))));
     }
 
     #[test]
@@ -2931,6 +3153,37 @@ mod tests {
         assert!(!miss_replaced_for(true, blend_sky, false));
         assert!(!miss_replaced_for(false, zero_sky, false));
         assert!(!miss_replaced_for(true, None, false));
+    }
+
+    #[test]
+    fn secondary_viewport_guard_allows_air_3d_froxels_and_skips_tiny_2d() {
+        // Volumetric froxel grid is low-res (e.g. 84x48xD at FSR 0.7) and
+        // never writes GI cells/points, so it must never be skipped.
+        assert!(!should_skip_secondary_viewport(Role::Air, [84, 48]));
+        assert!(!should_skip_secondary_viewport(Role::Air, [64, 36]));
+        // Tiny 2D PIP/phone-camera viewports must still be skipped for GI roles.
+        assert!(should_skip_secondary_viewport(Role::Radiance, [80, 46]));
+        assert!(should_skip_secondary_viewport(Role::Resolve, [160, 90]));
+        assert!(should_skip_secondary_viewport(Role::Miss, [80, 46]));
+        // Normal full-res / half-res 2D viewports always run.
+        assert!(!should_skip_secondary_viewport(Role::Radiance, [672, 376]));
+        assert!(!should_skip_secondary_viewport(Role::Resolve, [1344, 752]));
+    }
+
+    #[test]
+    fn bounds_allow_fractional_most_without_rays_and_preserve_rt_band() {
+        // Defaults without rays: (1.0, 4.0).
+        assert_eq!(bounds_for(None, false, 0.0, 0.0), (1.0, 4.0));
+        // Non-RT path permits fractional `most < least` so `ambient=6.0` + `knee`
+        // can cap leaked exterior sky indoors (shader clamps `top >= floor_c`).
+        assert_eq!(bounds_for(None, false, 0.0, 0.6), (1.0, 0.6));
+        assert_eq!(bounds_for(None, false, 1.0, 0.5), (1.0, 0.5));
+        assert_eq!(bounds_for(None, false, 0.0, 1e-6), (1.0, 1e-3));
+        // Explicit RT band keeps `most >= least`.
+        let band = Some(Band { least: 0.7, most: 1.5 });
+        assert_eq!(bounds_for(band, true, 0.0, 0.0), (0.7, 1.5));
+        assert_eq!(bounds_for(band, true, 1.0, 0.6), (1.0, 1.0));
+        assert_eq!(bounds_for(band, true, 0.5, 2.0), (0.5, 2.0));
     }
 
     #[test]

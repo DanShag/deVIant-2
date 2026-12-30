@@ -9223,8 +9223,14 @@ impl State {
             }
             // A program that reads title memory by address and traces no host structure walks
             // the console's structures, which nothing builds: the dispatch is dropped
-            // (`LARP_DROP_UNBUILT_RT=0` runs it).
+            // (`LARP_DROP_UNBUILT_RT=0` runs it). For the four `RTDistantShadowTrace*`
+            // passes, fill their packed half-res shadow UAV (`tex_0_6e0`) with `0x000000FF`
+            // (fully lit, zero history, bit 13 LeakPlug clear) so downstream shadow passes
+            // never read stale `AliasPool` memory or `0` on `tile_flags & 0x2004` tiles.
             if plan.memory && !plan.structures && !crate::rt::walks_unbuilt(&stage.shader.hash) {
+                if compute && crate::ambient::is_distant_shadow_trace_hash(&stage.shader.hash) {
+                    self.clear_dropped_distant_shadow(list);
+                }
                 INDIRECT_FAILURE.set("unbuilt-rt");
                 return false;
             }
@@ -10806,6 +10812,62 @@ impl State {
         self.host_roots[1] = 0;
         inc_dispatched();
         true
+    }
+
+    /// Clears the packed half-res distant-shadow UAV (`tex_0_6e0`, table 1
+    /// entry 10 / dword offset 80) to `0x000000FF` when one of the four
+    /// `RTDistantShadowTrace*` compute shaders is dropped under
+    /// `LARP_DROP_UNBUILT_RT=1`. Prevents stale `AliasPool` bit-13 LeakPlug
+    /// garbage or zero values from producing 16x16 black shadow squares in
+    /// `tiled_cascade_shadow_cbpppc` / `ab5455fc`.
+    fn clear_dropped_distant_shadow(&mut self, list: &HostList) {
+        let (slot, offset) = crate::ambient::DISTANT_SHADOW_UAV;
+        let Some(&Root::Table(table)) = self.roots_ref(true).get(usize::from(slot)) else {
+            return;
+        };
+        let handle = table.wrapping_add(u64::from(offset) * 4);
+        let Some(heap) = self.heap_of(handle).filter(|h| !h.samplers()) else {
+            return;
+        };
+        let Some(host) = heap.host() else {
+            return;
+        };
+        let Some(index) = heap.index(handle) else {
+            return;
+        };
+        if self.heaps[0] == 0 || !std::ptr::eq(heap, crate::descriptor::heap(self.heaps[0] as This)) {
+            return;
+        }
+        let Some((raw_view, gpu_slot)) = (if index < host.count() {
+            host.mirror(index, handle, true).map(|v| (v, index))
+        } else {
+            // Past the NVIDIA host heap cap: resolve from the view record and
+            // place a dynamic UAV slot in the bound heap so the clear still runs.
+            let view = crate::descriptor::view(handle);
+            view.and_then(|v| {
+                let heap_key = std::ptr::from_ref(heap) as usize;
+                let dyn_slot = self.held_view(heap_key, host, &v).ok()??;
+                Some((v, dyn_slot))
+            })
+        }) else {
+            return;
+        };
+        let view = crate::descriptor::host::placed_texture(&raw_view).unwrap_or(raw_view);
+        if !crate::ambient::distant_shadow_view(&view) {
+            return;
+        }
+        let View::Unordered(resource, ..) = view else {
+            return;
+        };
+        let Some(res) = crate::resource::host_resource(resource as This) else {
+            return;
+        };
+        // SAFETY: `res` is a live host texture resource.
+        let desc = unsafe { res.GetDesc() };
+        if crate::ambient::clear_distant_shadow_uav(list, &desc, host.gpu_handle(gpu_slot), Some(res)) {
+            self.host_pipeline = 0;
+            self.host_roots[1] = 0;
+        }
     }
 
     /// The stand-in for the indirect light after a dispatch of `p` (`crate::ambient`).

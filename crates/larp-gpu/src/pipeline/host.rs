@@ -2228,7 +2228,7 @@ impl HostPipeline {
                             tracing::info!(
                                 mesh = %first.hash,
                                 pixel = %pixel.hash,
-                                "phone screen: daylight emissive /65536 applied to this pipeline only"
+                                "phone screen: daylight emissive floor 1/24 applied to this pipeline only"
                             );
                             Some(Arc::from(h.dxil))
                         }
