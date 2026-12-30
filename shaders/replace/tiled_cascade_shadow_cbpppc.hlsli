@@ -1922,7 +1922,10 @@ void main(uint3 group_id : SV_GroupID, uint gi : SV_GroupIndex)
                 if (w_lo != 0xffffffffu) InterlockedMin(xs_min[cw], w_lo);
                 if (w_hi != 0u)          InterlockedMax(xs_max[cw], w_hi);
             }
-            // Reset LDS exchange slots for Pass 1 while syncing xs_min/xs_max.
+            // Sync xs_min/xs_max AND guarantee all 4 host waves finished reading wave_flags[]
+            // from Pass 0's contact-shadow tail before resetting LDS exchange slots for Pass 1.
+            GroupMemoryBarrierWithGroupSync();
+
             if (gi < 8u)
             {
                 xs_first[gi]   = 64u;
@@ -1932,7 +1935,6 @@ void main(uint3 group_id : SV_GroupID, uint gi : SV_GroupIndex)
                 tint_flags[gi] = 0u;
 #endif
             }
-            GroupMemoryBarrierWithGroupSync();
 
             bool need_p1 = false;
             if (in_bounds)
